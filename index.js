@@ -132,11 +132,16 @@ async function rateEmbed(c) {
   const hs = await histPts(c.code, 30), pts = hs.map(h => h.rate), last = hs.at(-1), zero = !(c.rate > 0);
   const d = pts.length > 1 ? pct(c.rate, pts.at(-2)) : 0, tr = pts.length > 1 ? pct(c.rate, pts[0]) : 0;
   let det = null; try { det = last?.detail ? JSON.parse(last.detail) : null; } catch { /* ignore */ }
-  const e = new EmbedBuilder().setColor(zero ? COL.gray : d >= 0 ? COL.up : COL.down).setTitle(`${c.code} · ${c.name}`)
+  const previousRate = pts.length > 1 ? pts.at(-2) : null;
+  const changeShown = pts.length > 1
+    ? (previousRate > 0 ? pct(c.rate, previousRate) : previousRate === 0 && Number.isFinite(Number(det?.ch)) ? Number(det.ch) : d)
+    : d;
+  const e = new EmbedBuilder().setColor(zero ? COL.gray : changeShown >= 0 ? COL.up : COL.down).setTitle(`${c.code} · ${c.name}`)
     .setDescription(`**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(c.rate)} USD` +
-      (zero ? "\n⚠️ สกุลเงินนี้สูญเสียมูลค่าทั้งหมด" : `\n1 USD = ${fmt(1 / c.rate)} ${c.code}`) + (c.locked ? "\n🔒 ล็อก" : ""))
+      (zero ? "\n⚠️ สกุลเงินนี้สูญเสียมูลค่าทั้งหมด" : `\n1 USD = ${fmt(1 / c.rate)} ${c.code}`) +
+      (det?.recovery ? `\n↗️ ฟื้นคืน ${sgn(changeShown)} ของฐานบวกก่อนล่มสลาย (${fmt(det.recoveryBase)} USD)` : "") + (c.locked ? "\n🔒 ล็อก" : ""))
     .addFields(
-      { name: "📊 เปลี่ยนแปลงจากรอบก่อน", value: `${arrow(d)} ${sgn(d)}`, inline: true },
+      { name: "📊 เปลี่ยนแปลงจากรอบก่อน", value: det?.recovery ? `↗️ ${sgn(changeShown)} ของฐานเดิม` : `${arrow(changeShown)} ${sgn(changeShown)}`, inline: true },
       { name: "📈 แนวโน้ม 30 จุด", value: sgn(tr), inline: true },
       { name: "🏳️ ประเทศ", value: c.country || "-", inline: true });
   const showFc = !zero && last?.forecast > 0 && Math.abs(last.forecast - c.rate) > 1e-12;
@@ -377,6 +382,8 @@ const promptBatch = (world, overview, rel, batch) => `คุณคือนั�
 - ข้อมูลอื่นให้ confidence (0 ถึง 1) = ความน่าเชื่อถือ × ความเกี่ยวข้อง × ผลกระทบจริง ระบบจะลดผลตามค่านี้
 - ปฏิกิริยาสนับสนุน/คัดค้านเป็นหลักฐานประกอบ ไม่ใช่การรับรอง ห้ามให้ค่าเปลี่ยนเพราะจำนวนปฏิกิริยาอย่างเดียว
 - สกุลที่ไม่ถูกกระทบ ให้ none และ 0 ห้ามคัดลอกค่าเดิมโดยไม่พิจารณา
+- ถ้า rate=0 และมี recovery_rate เป็นบวก แปลว่าเคยล่มสลายและระบบเก็บมูลค่าบวกครั้งล่าสุดไว้เป็นฐานอ้างอิง หากประเด็นระบุชัดว่ากำลังฟื้นคืน/ยุติสถานะล่มสลาย ให้ประเมิน change_pct เป็นบวกตามหลักฐานได้ หากไม่มีหลักฐานการฟื้นคืนให้ 0
+- สำหรับสกุลที่ rate=0 การเพิ่มเปอร์เซ็นต์ไม่สามารถคำนวณจากศูนย์โดยตรง ระบบจะใช้ recovery_rate เป็นฐานคำนวณเฉพาะเมื่อคุณประเมินผลบวกจากเหตุการณ์ฟื้นคืนอย่างชัดเจนเท่านั้น
 - ห้ามนับซ้ำกับสิ่งที่ปรับไปแล้วในรอบก่อนหรือ [AWB EVENT]
 - forecast_pct = คาดการณ์การเปลี่ยนแปลงใน 7 วันข้างหน้าเทียบ rate ใหม่ (−50 ถึง +50)
 
@@ -386,7 +393,7 @@ const promptBatch = (world, overview, rel, batch) => `คุณคือนั�
 
 // ================= ตัดสินและคำนวณอัตราใหม่ (กฎอยู่ในโค้ด) =================
 function decide(c, x) {
-  if (!x) return { ch: 0, sev: "none", conf: 1, nr: c.rate, fc: c.rate, reason: "ไม่มีเหตุการณ์ใหม่ที่เกี่ยวข้อง", factors: [] };
+  if (!x) return { ch: 0, sev: "none", conf: 1, nr: c.rate, fc: c.rate, reason: "ไม่มีเหตุการณ์ใหม่ที่เกี่ยวข้อง", factors: [], recovery: false, recoveryBase: 0 };
   const sev = typeof x.severity === "string" && x.severity in UPCAP ? x.severity : "minor";
   const factors = (Array.isArray(x.factors) ? x.factors : []).slice(0, 6).map(f => ({
     src: String(f.src || "world").slice(0, 12), label: String(f.label || "").slice(0, 80),
@@ -401,21 +408,48 @@ function decide(c, x) {
     if (!owner) ch *= conf;
     ch = Math.max(ch, -80);
   }
-  let nr = zero ? 0 : p8(Math.max(0, c.rate * (1 + ch / 100)));
+  // สกุลที่ rate=0 คำนวณเปอร์เซ็นต์จากศูนย์ไม่ได้: คืนมูลค่าได้เฉพาะเมื่อ AI ระบุผลบวกจากเหตุการณ์ฟื้นคืน
+  const recoveryBase = Number(c.rate) > 0 ? 0 : Number(c.recovery_rate) > 0 ? Number(c.recovery_rate) : 0;
+  const recovery = !zero && !(Number(c.rate) > 0) && recoveryBase > 0 && ch > 0 && sev !== "collapse";
+  const baseRate = recovery ? recoveryBase : Number(c.rate) || 0;
+  // ค่าเดิมเป็นศูนย์ จึงตีความเปอร์เซ็นต์บวกเป็นสัดส่วนมูลค่าเริ่มฟื้นคืนของฐานบวกก่อนล่มสลาย ไม่ใช่ 0 × (1 + %)
+  let nr = zero ? 0 : recovery
+    ? p8(recoveryBase * ch / 100)
+    : p8(Math.max(0, baseRate * (1 + ch / 100)));
+  if (!recovery && !(Number(c.rate) > 0)) nr = 0;
   if (nr < 1e-9) nr = 0;
   const fp = clamp(Number(x.forecast_pct) || 0, -50, 50);
+  const baseReason = String(x.reason || "").slice(0, 125);
+  const reason = `${baseReason}${recovery ? ` · คืนมูลค่าเริ่มต้น ${fmt(ch)}% ของฐานก่อนล่มสลาย (${fmt(recoveryBase)} USD)` : ""}`.slice(0, 200);
   return { ch: +ch.toFixed(3), sev, conf: +conf.toFixed(2), nr, fc: nr > 0 ? p8(nr * (1 + fp / 100)) : 0, owner,
-    reason: String(x.reason || "").slice(0, 200), factors };
+    recovery, recoveryBase: recovery ? recoveryBase : 0, reason, factors };
 }
 // เขียนซ้ำกี่ครั้งก็ได้ผลเท่าเดิม (insert or ignore + ใช้ค่าจากบันทึกรอบเป็นตัวตั้ง)
 function rowSQL(runId, c, d) {
   const C = sq(c.code);
-  const detail = sq(JSON.stringify({ sev: d.sev, conf: d.conf, ch: d.ch, owner: !!d.owner, factors: d.factors }));
+  const detail = sq(JSON.stringify({ sev: d.sev, conf: d.conf, ch: d.ch, owner: !!d.owner, recovery: !!d.recovery, recoveryBase: Number(d.recoveryBase) || 0, factors: d.factors }));
   return [
     `insert or ignore into analysis_log (run_id,code,old_rate,change_pct,new_rate,forecast,severity,confidence,reason,factors) values (${runId},${C},${c.rate},${d.ch},${d.nr},${d.fc},${sq(d.sev)},${d.conf},${sq(d.reason)},${detail});`,
     `update currencies set rate=(select new_rate from analysis_log where run_id=${runId} and code=${C}) where code=${C} and locked=0 and exists (select 1 from analysis_log where run_id=${runId} and code=${C});`,
     `insert into rate_history (code,rate,forecast,reason,detail,run_id) select code,new_rate,forecast,reason,factors,run_id from analysis_log where run_id=${runId} and code=${C} and exists (select 1 from currencies where code=${C} and locked=0) and not exists (select 1 from rate_history h where h.run_id=${runId} and h.code=${C});`,
   ];
+}
+
+// จับคู่เป้าหมายที่ AI ส่งมา ทั้งรหัสสกุล ชื่อประเทศ และชื่อสกุล เพื่อไม่ให้ประเด็นของประเทศถูกมองข้าม
+function normTarget(value) {
+  return String(value ?? "").normalize("NFKC").toLocaleLowerCase("th").replace(/[\s\p{P}\p{S}]+/gu, "");
+}
+function issueMatchesCurrency(issue, currency) {
+  const refs = [...(Array.isArray(issue.affected) ? issue.affected : []), ...(Array.isArray(issue.related) ? issue.related : [])].map(String).filter(Boolean);
+  if (!refs.length) return true;
+  const candidates = [currency.code, currency.country, currency.name].map(normTarget).filter(x => x.length >= 2);
+  const matches = value => {
+    const target = normTarget(value);
+    return !!target && candidates.some(candidate => target === candidate || (Math.min(target.length, candidate.length) >= 3 && (target.includes(candidate) || candidate.includes(target))));
+  };
+  if (refs.some(matches)) return true;
+  const description = normTarget(`${issue.headline || ""} ${issue.detail || ""} ${issue.by || ""}`);
+  return candidates.some(candidate => candidate.length >= 3 && description.includes(candidate));
 }
 
 // ================= รอบวิเคราะห์ =================
@@ -439,36 +473,60 @@ async function runAnalysis(key, kind) {
 }
 
 async function processRun(run) {
-  const all = await q("select code,name,country,rate,locked from currencies order by code");
+  const all = await q(`select c.code,c.name,c.country,c.rate,c.locked,
+      (select h.rate from rate_history h where h.code=c.code and h.rate>0 order by h.id desc limit 1) as recovery_rate
+    from currencies c order by c.code`);
   const done = new Set((await q("select code from analysis_log where run_id=?", [run.id])).map(r => r.code));
-  const todo = all.filter(c => !c.locked && c.rate > 0 && !done.has(c.code));
+  const todo = all.filter(c => !c.locked && (Number(c.rate) > 0 || Number(c.recovery_rate) > 0) && !done.has(c.code));
   let issues = [], world = (await getMeta("world")) || "(ยังไม่มี)", counts = {};
   if (run.issues) { issues = JSON.parse(run.issues); world = run.world || world; counts = JSON.parse(run.sources || "{}"); }
   else {
     const reps = await loadReps(), inp = await collect(run, reps);
     counts = inp.count;
+    const prev = JSON.parse((await getMeta("issues_ongoing")) || "[]");
     if (inp.story || inp.react) {
       const catalog = all.filter(c => !c.locked).map(c => `${c.country}=${c.code}`).join(", ");
-      const prev = JSON.parse((await getMeta("issues_ongoing")) || "[]");
       const o = await askGroq(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react));
       issues = (Array.isArray(o.issues) ? o.issues : []).slice(0, 30);
       world = String(o.summary || world).slice(0, 4000);
       await setMeta("world", world);
       await setMeta("issues_ongoing", JSON.stringify(issues.filter(x => x.ongoing).slice(0, 20)));
+    } else {
+      // ข้อความที่เคยสกัดเป็นประเด็นแล้วอาจถูกทำเครื่องหมาย analyzed ไป แต่ยังต้องใช้กับสกุลที่เพิ่งแก้กฎให้ฟื้นมูลค่าได้
+      issues = Array.isArray(prev) ? prev.filter(x => x && x.ongoing) : [];
+      const recoverable = all.filter(c => !c.locked && !(Number(c.rate) > 0) && Number(c.recovery_rate) > 0);
+      const alreadyRelevant = issues.some(issue => recoverable.some(currency => issueMatchesCurrency(issue, currency)));
+      if (recoverable.length && !alreadyRelevant) {
+        // หากประเด็นที่ถูกเก็บว่า ongoing ไม่มีเป้าหมายของสกุลไร้มูลค่า ให้ค้นหาประเด็นล่าสุดในบันทึกรอบก่อน เพื่อกู้คืนงานที่เคยถูกข้าม
+        const priorRuns = await q("select id,issues from analysis_runs where id<? and issues is not null order by id desc limit 30", [run.id]);
+        for (const prior of priorRuns) {
+          let priorIssues = [];
+          try { priorIssues = JSON.parse(prior.issues || "[]"); } catch { /* ignore malformed historical run */ }
+          if (!Array.isArray(priorIssues)) continue;
+          const relevant = priorIssues.filter(issue => issue && recoverable.some(currency => issueMatchesCurrency(issue, currency)));
+          if (!relevant.length) continue;
+          const signatures = new Set(issues.map(issue => `${issue.id ?? ""}|${issue.headline ?? ""}|${issue.detail ?? ""}`));
+          issues.push(...relevant.filter(issue => !signatures.has(`${issue.id ?? ""}|${issue.headline ?? ""}|${issue.detail ?? ""}`)));
+          break;
+        }
+      }
     }
     await q("update analysis_runs set issues=?, world=?, sources=? where id=?", [JSON.stringify(issues), world, JSON.stringify(counts), run.id]);
   }
-  const overview = all.map(c => `${c.code}:${fmt(c.rate)}`).join(" ");
+  const overview = all.map(c => `${c.code}:${fmt(c.rate)}${Number(c.rate) > 0 ? "" : Number(c.recovery_rate) > 0 ? `(ไร้มูลค่า; ฐานฟื้นคืน ${fmt(c.recovery_rate)})` : "(ไร้มูลค่า; ไม่มีฐานฟื้นคืน)"}`).join(" ");
   let failed = 0, ai = false;
   for (let k = 0; k < todo.length; k += 20) {
-    const slice = todo.slice(k, k + 20), codes = new Set(slice.map(c => c.code));
-    const rel = issues.filter(s => !(s.affected || []).length || [...(s.affected || []), ...(s.related || [])].some(a => codes.has(String(a).toUpperCase())));
+    const slice = todo.slice(k, k + 20);
+    const rel = issues.filter(issue => slice.some(currency => issueMatchesCurrency(issue, currency)));
     try {
       let out = [];
       if (rel.length) {
         if (ai) await sleep(7000);
         ai = true;
-        const o = await askGroq(promptBatch(world, overview, rel, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate }))));
+        const o = await askGroq(promptBatch(world, overview, rel, slice.map(c => ({
+          code: c.code, name: c.name, country: c.country, rate: c.rate,
+          ...(Number(c.rate) > 0 ? {} : Number(c.recovery_rate) > 0 ? { recovery_rate: c.recovery_rate } : {})
+        }))));
         out = Array.isArray(o) ? o : o.results || [];
       }
       const stmts = slice.flatMap(c => rowSQL(run.id, c, decide(c, out.find(x => String(x.code).toUpperCase() === c.code))));
@@ -481,7 +539,7 @@ async function processRun(run) {
     await q("delete from events where analyzed=1 and created_at < datetime('now','-7 day')");
     await q("delete from reactions where analyzed=1 and created_at < datetime('now','-14 day')");
   }
-  const changes = await q("select code,old_rate as o,new_rate as n,severity,reason from analysis_log where run_id=?", [run.id]);
+  const changes = await q("select code,old_rate as o,new_rate as n,change_pct,severity,reason from analysis_log where run_id=?", [run.id]);
   await q("update analysis_runs set status=?, finished_at=datetime('now'), n=?, failed=? where id=?", [failed ? "partial" : "done", changes.length, failed, run.id]);
   return { run, n: changes.length, events: counts.messages || 0, failed, changes, world: issues.length ? world : "", issues, counts };
 }
@@ -526,7 +584,10 @@ async function announce(payload) {
 }
 
 function reportEmbed(r, title) {
-  const ch = r.changes.map(x => ({ ...x, p: pct(x.n, x.o) }));
+  const ch = r.changes.map(x => ({ ...x,
+    p: x.change_pct !== undefined && x.change_pct !== null && Number.isFinite(Number(x.change_pct)) ? Number(x.change_pct) : pct(x.n, x.o),
+    recovery: !(Number(x.o) > 0) && Number(x.n) > 0
+  }));
   const up = ch.filter(x => x.p > 0.05).length, dn = ch.filter(x => x.p < -0.05 && x.n > 0).length, zero = ch.filter(x => x.n === 0).length;
   const top = [...ch].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.05).slice(0, 12);
   const e = new EmbedBuilder().setColor(COL.blue).setTitle(`📊 ${title}`)
@@ -534,7 +595,7 @@ function reportEmbed(r, title) {
     .setFooter({ text: `AWB · ดูเหตุผลรายสกุลด้วย /audit run:${r.run.id}` }).setTimestamp();
   if (r.world && r.world !== "(ยังไม่มี)") e.addFields({ name: "🌍 สถานการณ์โลก", value: r.world.slice(0, 900) });
   if (top.length) {
-    e.addFields({ name: "🔥 เปลี่ยนมากสุด", value: top.slice(0, 5).map(x => `${arrow(x.p)} **${x.code}** ${sgn(x.p)} → ${fmt(x.n)} USD · ${(x.reason || "").slice(0, 60)}`).join("\n").slice(0, 1000) });
+    e.addFields({ name: "🔥 เปลี่ยนมากสุด", value: top.slice(0, 5).map(x => `${x.recovery ? "↗️ ฟื้นคืน" : arrow(x.p)} **${x.code}** ${x.recovery ? `${sgn(x.p)} ของฐานเดิม` : sgn(x.p)} → ${fmt(x.n)} USD · ${(x.reason || "").slice(0, 60)}`).join("\n").slice(0, 1000) });
     e.setImage(barURL(top.map(x => x.code), top.map(x => +x.p.toFixed(2))));
   }
   return e;
@@ -542,16 +603,17 @@ function reportEmbed(r, title) {
 
 async function notifyChanges(changes) {
   try {
-    const big = changes.filter(x => Math.abs(pct(x.n, x.o)) >= ALERT_PCT);
+    const appliedPct = x => x.change_pct !== undefined && x.change_pct !== null && Number.isFinite(Number(x.change_pct)) ? Number(x.change_pct) : pct(x.n, x.o);
+    const big = changes.filter(x => Math.abs(appliedPct(x)) >= ALERT_PCT);
     if (!big.length) return;
     const own = Object.fromEntries((await q("select code,owner_id from currencies where owner_id is not null")).map(r => [r.code, r.owner_id]));
     let sent = 0;
     for (const x of big) {
       if (!own[x.code] || sent >= 20) continue;
-      const p = pct(x.n, x.o), pts = (await histPts(x.code, 20)).map(h => h.rate);
+      const p = appliedPct(x), pts = (await histPts(x.code, 20)).map(h => h.rate);
       const ok = await dm(own[x.code], { embeds: [new EmbedBuilder().setColor(x.n > 0 ? (p >= 0 ? COL.up : COL.down) : COL.gray)
-        .setTitle(`🔔 ค่าเงิน ${x.code} เปลี่ยนแปลงมาก`)
-        .setDescription(`**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(x.n)} USD\n${arrow(p)} **${sgn(p)}** (เดิม ${fmt(x.o)})\n${(x.reason || "").slice(0, 200)}`)
+        .setTitle(!(Number(x.o) > 0) && Number(x.n) > 0 ? `🔔 ค่าเงิน ${x.code} เริ่มฟื้นคืนมูลค่า` : `🔔 ค่าเงิน ${x.code} เปลี่ยนแปลงมาก`)
+        .setDescription(`**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(x.n)} USD\n${!(Number(x.o) > 0) && Number(x.n) > 0 ? `↗️ คืนมูลค่าเริ่มต้น ${sgn(p)} ของฐานบวกก่อนล่มสลาย` : `${arrow(p)} **${sgn(p)}** (เดิม ${fmt(x.o)})`}\n${(x.reason || "").slice(0, 200)}`)
         .setImage(lineURL(pts, null, p >= 0, 560, 220)).setFooter({ text: "ปิดการแจ้งเตือนด้วย /notify · ตรวจเหตุผลด้วย /audit" })] });
       if (ok) { sent++; await sleep(1000); }
     }
@@ -798,11 +860,19 @@ async function onCommand(i) {
       return c ? say({ embeds: [await rateEmbed(c)] }) : say("ไม่พบสกุลเงินนี้");
     }
     if (n === "market") {
-      const rs = await q("select c.code,c.name,c.rate,(select h.rate from rate_history h where h.code=c.code order by h.id desc limit 1 offset 1) as prev from currencies c where c.code!='USD'");
+      const rs = await q(`select c.code,c.name,c.rate,
+        (select h.rate from rate_history h where h.code=c.code order by h.id desc limit 1 offset 1) as prev,
+        (select h.detail from rate_history h where h.code=c.code order by h.id desc limit 1) as last_detail
+        from currencies c where c.code!='USD'`);
       if (!rs.length) return say("ยังไม่มีสกุลเงินในตลาด");
-      const ms = rs.map(r => ({ ...r, p: r.prev ? pct(r.rate, r.prev) : 0 })).sort((a, b) => b.p - a.p);
+      const ms = rs.map(r => {
+        let recoveryPct = null;
+        try { const d = JSON.parse(r.last_detail || "{}"); if (d.recovery && Number.isFinite(Number(d.ch))) recoveryPct = Number(d.ch); } catch { /* ignore */ }
+        const recovery = Number(r.prev) === 0 && recoveryPct !== null;
+        return { ...r, recovery, p: Number(r.prev) > 0 ? pct(r.rate, r.prev) : recovery ? recoveryPct : 0 };
+      }).sort((a, b) => b.p - a.p);
       const top = [...ms.slice(0, 6), ...ms.slice(-6)].filter((x, k, arr) => arr.findIndex(y => y.code === x.code) === k);
-      const line = x => `${arrow(x.p)} **${x.code}** ${fmt(x.rate)} USD (${sgn(x.p)})`;
+      const line = x => `${x.recovery ? "↗️ ฟื้นคืน" : arrow(x.p)} **${x.code}** ${fmt(x.rate)} USD (${x.recovery ? `${sgn(x.p)} ของฐานเดิม` : sgn(x.p)})`;
       const e = new EmbedBuilder().setColor(COL.blue).setTitle("📊 ตลาดสกุลเงิน AWB")
         .setDescription(`มีทั้งหมด **${rs.length}** สกุล · ไร้มูลค่า ${rs.filter(r => !(r.rate > 0)).length} สกุล`)
         .addFields(
@@ -882,11 +952,22 @@ async function onCommand(i) {
     if (n === "audit") {
       if (sub === "code") {
         const code = i.options.getString("code").toUpperCase();
-        const hs = (await q("select rate,reason,run_id,created_at from rate_history where code=? order by id desc limit 10", [code])).reverse();
+        const hs = (await q("select rate,reason,detail,run_id,created_at from rate_history where code=? order by id desc limit 10", [code])).reverse();
         if (!hs.length) return say("ไม่พบประวัติของสกุลนี้");
-        const ch = hs.map((h, k) => (k ? pct(h.rate, hs[k - 1].rate) : 0));
+        const ch = hs.map((h, k) => {
+          if (!k) return 0;
+          if (Number(hs[k - 1].rate) > 0) return pct(h.rate, hs[k - 1].rate);
+          try { const d = JSON.parse(h.detail || "{}"); if (d.recovery && Number.isFinite(Number(d.ch))) return Number(d.ch); } catch { /* ignore */ }
+          return 0;
+        });
         return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`🧾 บันทึกการเปลี่ยนแปลง · ${code}`)
-          .setDescription(hs.map((h, k) => k ? `<t:${unix(h.created_at)}:d> ${arrow(ch[k])} **${sgn(ch[k])}** → ${fmt(h.rate)} USD${h.run_id ? ` (รอบ ${h.run_id})` : ""}\n> ${(h.reason || "").slice(0, 90)}` : null).filter(Boolean).reverse().slice(0, 8).join("\n") || "ยังไม่มีการเปลี่ยนแปลง")
+          .setDescription(hs.map((h, k) => {
+            if (!k) return null;
+            let recovered = false;
+            try { recovered = Number(hs[k - 1].rate) === 0 && Number(h.rate) > 0 && !!JSON.parse(h.detail || "{}").recovery; } catch { /* ignore */ }
+            const movement = recovered ? `↗️ ฟื้นคืน ${sgn(ch[k])} ของฐานเดิม` : `${arrow(ch[k])} **${sgn(ch[k])}**`;
+            return `<t:${unix(h.created_at)}:d> ${movement} → ${fmt(h.rate)} USD${h.run_id ? ` (รอบ ${h.run_id})` : ""}\n> ${(h.reason || "").slice(0, 90)}`;
+          }).filter(Boolean).reverse().slice(0, 8).join("\n") || "ยังไม่มีการเปลี่ยนแปลง")
           .setImage(barURL(hs.slice(1).map(h => h.created_at.slice(5, 10)), ch.slice(1).map(v => +v.toFixed(2))))
           .setFooter({ text: "แหล่งข้อมูลและน้ำหนักปัจจัยของแต่ละรอบดูได้จาก /audit run (แอดมิน)" })] });
       }
@@ -894,7 +975,7 @@ async function onCommand(i) {
         const id = i.options.getInteger("id");
         const [r] = id ? await q("select * from analysis_runs where id=?", [id]) : await q("select * from analysis_runs order by id desc limit 1");
         if (!r) return say("ไม่พบรอบวิเคราะห์");
-        const lg = (await q("select code,old_rate as o,new_rate as n,severity,confidence,reason from analysis_log where run_id=?", [r.id])).map(x => ({ ...x, p: pct(x.n, x.o) }));
+        const lg = (await q("select code,old_rate as o,new_rate as n,change_pct,severity,confidence,reason from analysis_log where run_id=?", [r.id])).map(x => ({ ...x, p: x.change_pct !== undefined && x.change_pct !== null && Number.isFinite(Number(x.change_pct)) ? Number(x.change_pct) : pct(x.n, x.o) }));
         const top = [...lg].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.05).slice(0, 10);
         let iss = []; try { iss = JSON.parse(r.issues || "[]"); } catch { /* ignore */ }
         const e = new EmbedBuilder().setColor(COL.blue).setTitle(`🧾 รอบวิเคราะห์ที่ ${r.id} · ${r.key}`)
