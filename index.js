@@ -421,7 +421,7 @@ function rowSQL(runId, c, d) {
 // ================= รอบวิเคราะห์ =================
 let running = false;
 async function runAnalysis(key, kind) {
-  if (running) throw new Error("กำลังวิเคราะห์อยู่ รอสักครู่");
+  if (running) return { busy: true };
   running = true;
   try {
     await flush();
@@ -490,7 +490,7 @@ async function ensureDaily() {
   try {
     if ((await getMeta("real_sync")) !== today()) { await syncReal().catch(e => console.error("syncReal:", e.message)); await setMeta("real_sync", today()); }
     const r = await runAnalysis("d:" + today(), "daily");
-    if (r.skipped) return;
+    if (r.busy || r.skipped) return;
     console.log("วิเคราะห์อัตโนมัติ:", r.n, "สกุล ล้มเหลว", r.failed);
     await announce({ embeds: [reportEmbed(r, "รายงานตลาดประจำวัน")] });
     notifyChanges(r.changes);
@@ -917,6 +917,7 @@ async function onCommand(i) {
       lastRun = Date.now();
       await say("⏳ กำลังวิเคราะห์ อาจใช้เวลาหลายนาทีถ้ามีสกุลเงินมาก...");
       const r = await runAnalysis("m:" + Date.now(), "manual");
+      if (r.busy) return say("⏳ มีรอบวิเคราะห์อีกงานกำลังทำงานอยู่ กรุณารอให้เสร็จก่อนแล้วลองใหม่");
       if (r.skipped) return say("ไม่มีรอบที่ต้องประมวลผล");
       const emb = reportEmbed(r, "วิเคราะห์ด่วนโดยแอดมิน");
       if (i.channelId !== (await getMeta("announce"))) announce({ embeds: [emb] });
