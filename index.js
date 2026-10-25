@@ -280,22 +280,61 @@ async function collect(run, reps) {
     count: { messages: ev.length, used: n, reactions: rx.length, notes, system: sys } };
 }
 
-// ================= Gemini =================
-async function askGemini(prompt, json = true) {
+// ================= Groq AI =================
+// ตั้งค่า GROQ_API_KEY และ (ไม่บังคับ) GROQ_MODEL ใน Environment Variables
+// ใช้ Groq OpenAI-compatible Chat Completions API โดยไม่ต้องเพิ่ม dependency
+async function askGroq(prompt, json = true) {
+  if (!E.GROQ_API_KEY) throw new Error("Groq: ไม่พบ GROQ_API_KEY ใน Environment Variables");
+
   let err;
   for (let t = 0; t < 3; t++) {
     try {
-      const r = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${E.GEMINI_MODEL || "gemini-3.6-flash"}:generateContent`,
-        { method: "POST",
-          headers: { "Content-Type": "application/json", "x-goog-api-key": E.GEMINI_KEY },
-          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: json ? { responseMimeType: "application/json", maxOutputTokens: 8192 } : { maxOutputTokens: 8192 } }) });
-      const j = await r.json();
-      const raw = j.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("");
-      if (!raw) throw new Error("Gemini: " + JSON.stringify(j.error || j.promptFeedback || j).slice(0, 200));
-      return json ? JSON.parse(raw.replace(/^[`\s]*(json)?/i, "").replace(/[`\s]+$/, "")) : raw.trim();
-    } catch (e) { err = e; await sleep(15000 * (t + 1)); }
+      const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${E.GROQ_API_KEY}`,
+        },
+        body: JSON.stringify({
+          model: E.GROQ_MODEL || "llama-3.3-70b-versatile",
+          messages: [{ role: "user", content: prompt }],
+          max_completion_tokens: 8192,
+          temperature: 0.2,
+          ...(json ? { response_format: { type: "json_object" } } : {}),
+        }),
+      });
+
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        const detail = j.error?.message || j.message || JSON.stringify(j).slice(0, 300) || r.statusText;
+        const apiError = new Error(`Groq HTTP ${r.status}: ${detail}`);
+        apiError.status = r.status;
+        const retryAfter = Number(r.headers.get("retry-after"));
+        if (Number.isFinite(retryAfter) && retryAfter > 0) apiError.retryAfterMs = retryAfter * 1000;
+        throw apiError;
+      }
+
+      const raw = j.choices?.[0]?.message?.content;
+      if (typeof raw !== "string" || !raw.trim()) {
+        throw new Error("Groq: ไม่พบข้อความตอบกลับจากโมเดล " + JSON.stringify(j).slice(0, 300));
+      }
+      if (!json) return raw.trim();
+
+      const cleaned = raw.trim().replace(/^[`\s]*(json)?/i, "").replace(/[`\s]+$/, "");
+      try {
+        return JSON.parse(cleaned);
+      } catch {
+        throw new Error("Groq: โมเดลส่ง JSON ไม่ถูกต้อง: " + cleaned.slice(0, 250));
+      }
+    } catch (e) {
+      err = e;
+      // อย่ารอซ้ำเมื่อเป็นปัญหาการตั้งค่า/key/model ที่แก้ไม่ได้ด้วยการ retry
+      if (e.status && e.status < 500 && e.status !== 429) throw e;
+      if (t < 2) {
+        const delay = e.retryAfterMs || (e.status === 429 ? 15000 * (t + 1) : 2000 * (t + 1));
+        await sleep(Math.min(delay, 60000));
+      }
+    }
   }
   throw err;
 }
@@ -342,8 +381,8 @@ const promptBatch = (world, overview, rel, batch) => `คุณคือนั�
 - forecast_pct = คาดการณ์การเปลี่ยนแปลงใน 7 วันข้างหน้าเทียบ rate ใหม่ (−50 ถึง +50)
 
 สกุลที่ต้องประเมิน: ${JSON.stringify(batch)}
-ตอบเป็น JSON array ครบทุกสกุล:
-[{"code":"XYZ","change_pct":-12.5,"severity":"moderate","confidence":0.8,"forecast_pct":-3,"reason":"ไม่เกิน 120 ตัวอักษร","factors":[{"src":"owner|rep|public|reaction|system|world","label":"สั้นๆ","effect_pct":-10,"weight":0.7}]}]`;
+ตอบเป็น JSON object โดยใส่รายการทุกสกุลไว้ใน key "results":
+{"results":[{"code":"XYZ","change_pct":-12.5,"severity":"moderate","confidence":0.8,"forecast_pct":-3,"reason":"ไม่เกิน 120 ตัวอักษร","factors":[{"src":"owner|rep|public|reaction|system|world","label":"สั้นๆ","effect_pct":-10,"weight":0.7}]}]}`;
 
 // ================= ตัดสินและคำนวณอัตราใหม่ (กฎอยู่ในโค้ด) =================
 function decide(c, x) {
@@ -411,7 +450,7 @@ async function processRun(run) {
     if (inp.story || inp.react) {
       const catalog = all.filter(c => !c.locked).map(c => `${c.country}=${c.code}`).join(", ");
       const prev = JSON.parse((await getMeta("issues_ongoing")) || "[]");
-      const o = await askGemini(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react));
+      const o = await askGroq(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react));
       issues = (Array.isArray(o.issues) ? o.issues : []).slice(0, 30);
       world = String(o.summary || world).slice(0, 4000);
       await setMeta("world", world);
@@ -429,7 +468,7 @@ async function processRun(run) {
       if (rel.length) {
         if (ai) await sleep(7000);
         ai = true;
-        const o = await askGemini(promptBatch(world, overview, rel, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate }))));
+        const o = await askGroq(promptBatch(world, overview, rel, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate }))));
         out = Array.isArray(o) ? o : o.results || [];
       }
       const stmts = slice.flatMap(c => rowSQL(run.id, c, decide(c, out.find(x => String(x.code).toUpperCase() === c.code))));
