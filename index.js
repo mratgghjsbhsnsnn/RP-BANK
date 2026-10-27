@@ -276,22 +276,70 @@ async function collect(run, reps) {
 }
 
 // ================= Gemini =================
+
 async function askGemini(prompt, json = true) {
   let err;
+
   for (let t = 0; t < 3; t++) {
     try {
       const r = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${E.GEMINI_MODEL || "gemini-3.6-flash"}:generateContent`,
-        { method: "POST",
-          headers: { "Content-Type": "application/json", "x-goog-api-key": E.GEMINI_KEY },
-          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: json ? { responseMimeType: "application/json", maxOutputTokens: 8192 } : { maxOutputTokens: 8192 } }) });
+        "https://api.groq.com/openai/v1/chat/completions",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${E.GROQ_API_KEY}`
+          },
+          body: JSON.stringify({
+            model: "openai/gpt-oss-20b",
+            messages: [
+              {
+                role: "user",
+                content: prompt
+              }
+            ],
+            max_tokens: 8192,
+            ...(json
+              ? { response_format: { type: "json_object" } }
+              : {})
+          })
+        }
+      );
+
       const j = await r.json();
-      const raw = j.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("");
-      if (!raw) throw new Error("Gemini: " + JSON.stringify(j.error || j.promptFeedback || j).slice(0, 200));
-      return json ? JSON.parse(raw.replace(/^[`\s]*(json)?/i, "").replace(/[`\s]+$/, "")) : raw.trim();
-    } catch (e) { err = e; await sleep(15000 * (t + 1)); }
+
+      if (!r.ok) {
+        throw new Error(
+          "Groq: " +
+          JSON.stringify(j.error || j).slice(0, 300)
+        );
+      }
+
+      const raw = j.choices?.[0]?.message?.content;
+
+      if (!raw) {
+        throw new Error(
+          "Groq: ไม่พบข้อความตอบกลับ " +
+          JSON.stringify(j).slice(0, 200)
+        );
+      }
+
+      return json
+        ? JSON.parse(
+            raw.replace(/^[`\s]*(json)?/i, "")
+               .replace(/[`\s]+$/, "")
+          )
+        : raw.trim();
+
+    } catch (e) {
+      err = e;
+
+      if (t < 2) {
+        await sleep(15000 * (t + 1));
+      }
+    }
   }
+
   throw err;
 }
 
