@@ -1,7 +1,7 @@
 // เครื่องมือจัดการ: แก้ไขข้อมูลสกุลเงินโดยผู้สร้าง โอนความเป็นเจ้าของ แจ้งเตือนราคา
 // และเครื่องมือผู้ดูแลระบบสำหรับการทดสอบ (รีเซ็ตเป็นค่าเริ่มต้น โหมดทดสอบ ลบผลเฉพาะรอบ)
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
-import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix } from "./lib.js";
+import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, today } from "./lib.js";
 
 const RESERVED = new Set(["USD", "XAU"]);
 const EDITABLE = new Set(["rp", "union"]);
@@ -93,6 +93,9 @@ export const commands = [
     .addStringOption(codeOpt())
     .addBooleanOption(o => o.setName("clear_history").setDescription("ลบประวัติหลังจุดเริ่มต้นของสกุลเงินด้วย (ค่าเริ่มต้น ไม่ลบ)"))
     .addBooleanOption(o => o.setName("confirm").setDescription("ยืนยัน (จำเป็นเมื่อไม่ระบุรหัส = รีเซ็ตทุกสกุลเงิน)")),
+  new SlashCommandBuilder().setName("resetall").setDescription("รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง: ค่าเงิน ประวัติ ข้อความ การวิเคราะห์ (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
+    .addStringOption(o => o.setName("confirm_text").setDescription("พิมพ์ RESET ALL เพื่อยืนยัน (ย้อนกลับไม่ได้)").setRequired(true))
+    .addBooleanOption(o => o.setName("keep_chat").setDescription("เก็บประวัติข้อความและปฏิกิริยาไว้ (ค่าเริ่มต้น ลบทั้งหมด)")),
   new SlashCommandBuilder().setName("test").setDescription("โหมดทดสอบ บันทึกสถานะเริ่มต้นและรีเซ็ตกลับได้ (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
     .addSubcommand(s => s.setName("start").setDescription("บันทึกสถานะปัจจุบันเป็นจุดเริ่มต้นของการทดสอบ"))
     .addSubcommand(s => s.setName("status").setDescription("แสดงสถานะเทียบกับจุดเริ่มต้น"))
@@ -227,6 +230,29 @@ export async function handle(i, say, deps) {
     }
     await chunk(st);
     return say(`รีเซ็ตอัตราเป็นค่าเริ่มต้นเมื่อสร้างสกุลเงินแล้ว ${done} สกุลเงิน${clear ? " (ลบประวัติหลังจุดเริ่มต้นแล้ว)" : " (เก็บประวัติเดิมไว้และบันทึกการรีเซ็ต)"}`);
+  }
+
+  if (n === "resetall") {
+    if (i.options.getString("confirm_text") !== "RESET ALL") return say("ยกเลิก: ต้องพิมพ์ RESET ALL (ตัวพิมพ์ใหญ่ มีเว้นวรรค) ในช่อง confirm_text เพื่อยืนยัน การรีเซ็ตนี้ย้อนกลับไม่ได้");
+    await deps.flush?.();                                  // เขียนข้อความที่ค้างในหน่วยความจำก่อน เพื่อไม่ให้ไหลเข้ามาหลังรีเซ็ต
+    const cs = await q("select code from currencies where coalesce(kind,'rp') in ('rp','union')"), st = [];
+    let restored = 0;
+    for (const c of cs) {
+      const [f] = await q("select id,rate from rate_history where code=? order by id asc limit 1", [c.code]);
+      if (!f || !(f.rate > 0)) continue;
+      st.push(`update currencies set rate=${f.rate} where code=${sq(c.code)};`, `delete from rate_history where code=${sq(c.code)} and id>${f.id};`);
+      restored++;
+    }
+    st.push("delete from analysis_log;", "delete from analysis_runs;", "delete from awb_events;", "delete from gold_log;", "update gold_state set premium=0;",
+      "delete from union_proposals;", "delete from snapshots;",
+      "delete from meta where k in ('world','issues_ongoing','test_mode') or k like 'union\\_%\\_seen:%' escape '\\';");
+    if (!i.options.getBoolean("keep_chat")) st.push("delete from events;", "delete from reactions;");
+    else st.push("update events set analyzed=1;", "update reactions set analyzed=1;");      // เก็บไว้แต่ไม่ให้นำกลับมาวิเคราะห์
+    // กันรอบวิเคราะห์รายวันของวันนี้ทำงานซ้ำทันทีหลังรีเซ็ต
+    st.push(`insert or ignore into analysis_runs (key,kind,to_id,status) values (${sq("d:" + today())},'daily',0,'done');`);
+    await chunk(st);
+    return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("รีเซ็ตทั้งระบบเรียบร้อยแล้ว")
+      .setDescription(`คืนอัตรา ${restored} สกุลเงิน เป็นค่าเริ่มต้นเมื่อสร้างสกุลเงิน และลบประวัติอัตราหลังจุดเริ่มต้น\nลบรอบวิเคราะห์ บันทึกการวิเคราะห์ สรุปสถานการณ์โลก ประเด็นค้าง เหตุการณ์ AWB ข้อเสนอสหภาพ และบันทึกราคาทองคำท้องถิ่น (ส่วนต่างราคาทองกลับเป็น 0)\n${i.options.getBoolean("keep_chat") ? "เก็บประวัติข้อความไว้ แต่ทำเครื่องหมายว่าวิเคราะห์แล้ว จะไม่ถูกนำมาคำนวณ" : "ลบประวัติข้อความและปฏิกิริยาทั้งหมด"}\n\nสิ่งที่ยังอยู่: สกุลเงิน เจ้าของ ผู้แทน สัญญา สมาชิกสหภาพ การแจ้งเตือนราคา ช่องที่ติดตาม และสกุลเงินจริง/ราคาทองโลก`).setFooter(foot())] });
   }
 
   if (n === "test") {
