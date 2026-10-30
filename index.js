@@ -9,6 +9,8 @@ import { filterInput } from "./chatfilter.js";
 import * as gold from "./gold.js";
 import * as union from "./union.js";
 import * as admin from "./admin.js";
+import * as multi from "./multi.js";
+import { autocomplete as acHandler, multiOpt } from "./targets.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
 const CONTRACT_TEXT = `**สัญญารับรองอัตราแลกเปลี่ยนสำหรับการโรลเพลย์ · ธนาคารโลกอนิจิน (AWB)**
 คู่สัญญา: เจ้าของสกุลเงิน และ AWB
@@ -499,7 +501,10 @@ const chOpt = o => o.setName("channel").setDescription("ห้อง หมว�
 const usdOpt = o => o.setName("usd").setDescription("อัตราแลกเปลี่ยนต่อ 1 หน่วย เป็นดอลลาร์สหรัฐ").setRequired(true).setMinValue(0.0001).setMaxValue(10000);
 const commands = [
   new SlashCommandBuilder().setName("help").setDescription("แสดงคู่มือการใช้งานระบบ AWB"),
-  new SlashCommandBuilder().setName("rate").setDescription("ตรวจสอบอัตราแลกเปลี่ยนและแนวโน้มของสกุลเงิน").addStringOption(codeOpt),
+  new SlashCommandBuilder().setName("rate").setDescription("ตรวจสอบอัตราแลกเปลี่ยนและแนวโน้ม (เลือกได้หลายสกุลหรือทั้งตลาด)")
+    .addStringOption(multiOpt(false, "สกุลเงิน หลายสกุลได้ เช่น THB,JPY หรือ ALL (เว้นว่าง = ทั้งตลาด)"))
+    .addStringOption(o => o.setName("sort").setDescription("เรียงลำดับเมื่อแสดงหลายสกุล").addChoices({ name: "การเปลี่ยนแปลงมากสุด", value: "change" }, { name: "รหัส", value: "code" }, { name: "อัตรา", value: "rate" }, { name: "แนวโน้ม 7 วัน", value: "week" }))
+    .addIntegerOption(o => o.setName("limit").setDescription("จำนวนที่แสดง 5 ถึง 40 (ค่าเริ่มต้น 25)").setMinValue(5).setMaxValue(40)),
   new SlashCommandBuilder().setName("market").setDescription("แสดงภาวะตลาดสกุลเงินโดยสรุป"),
   new SlashCommandBuilder().setName("convert").setDescription("แปลงสกุลเงินพร้อมแสดงแนวโน้มของคู่สกุลเงิน")
     .addNumberOption(o => o.setName("amount").setDescription("จำนวนเงิน").setRequired(true))
@@ -510,8 +515,9 @@ const commands = [
     .addStringOption(o => o.setName("name").setDescription("ชื่อสกุลเงิน").setRequired(true).setMaxLength(40))
     .addStringOption(o => o.setName("country").setDescription("ประเทศ").setRequired(true).setMaxLength(40))
     .addNumberOption(usdOpt),
-  new SlashCommandBuilder().setName("mycurrency").setDescription("แสดงข้อมูลสกุลเงิน สถิติเหตุการณ์ และสถานะสัญญาของท่าน"),
-  new SlashCommandBuilder().setName("events").setDescription("แสดงเหตุการณ์ล่าสุดที่เจ้าของสกุลเงินยอมรับแล้ว"),
+  new SlashCommandBuilder().setName("mycurrency").setDescription("แสดงข้อมูลสกุลเงิน สถิติเหตุการณ์ และสถานะสัญญาของท่าน").addStringOption(multiOpt(false, "สกุลเงินที่จะดู หลายสกุลได้ หรือ ALL = สรุปทุกสกุลของท่าน")),
+  new SlashCommandBuilder().setName("events").setDescription("แสดงเหตุการณ์ล่าสุดที่เจ้าของสกุลเงินยอมรับแล้ว").addStringOption(multiOpt(false, "กรองตามสกุลเงิน หลายสกุลได้ (เว้นว่าง = ทั้งหมด)"))
+    .addStringOption(o => o.setName("status").setDescription("สถานะเหตุการณ์ (ค่าเริ่มต้น ที่ยอมรับแล้ว)").addChoices({ name: "ยอมรับแล้ว", value: "accepted" }, { name: "ปฏิเสธ", value: "declined" }, { name: "สิ้นสุดระยะเวลา", value: "expired" }, { name: "รอตอบรับ", value: "pending" }, { name: "ทั้งหมด", value: "all" })),
   new SlashCommandBuilder().setName("situation").setDescription("บันทึกสถานการณ์หรือประกาศเพื่อประกอบการวิเคราะห์")
     .addStringOption(o => o.setName("text").setDescription("ข้อความสถานการณ์หรือประกาศ").setRequired(true).setMaxLength(1500)),
   new SlashCommandBuilder().setName("notify").setDescription("ตั้งค่าการรับการแจ้งเตือนทางข้อความส่วนตัว")
@@ -524,9 +530,12 @@ const commands = [
       .addBooleanOption(o => o.setName("reprocess").setDescription("คืนข้อความและปฏิกิริยาของรอบนั้นเข้าคิวเพื่อวิเคราะห์ใหม่"))),
   new SlashCommandBuilder().setName("analyze").setDescription("สั่งวิเคราะห์และปรับอัตราแลกเปลี่ยนทันที (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
   new SlashCommandBuilder().setName("setrate").setDescription("กำหนดอัตราแลกเปลี่ยนโดยตรง (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
-    .addStringOption(codeOpt)
-    .addNumberOption(o => o.setName("usd").setDescription("อัตราต่อ 1 หน่วย เป็นดอลลาร์สหรัฐ (0 = สูญเสียมูลค่าทั้งหมด)").setRequired(true).setMinValue(0).setMaxValue(10000))
-    .addBooleanOption(o => o.setName("lock").setDescription("ล็อกอัตราไม่ให้ระบบวิเคราะห์ปรับเปลี่ยน")),
+    .addStringOption(multiOpt(true, "สกุลเงินที่จะปรับ หลายสกุลได้ เช่น THB,JPY หรือ ALL (ALL -THB = ยกเว้น)"))
+    .addNumberOption(o => o.setName("usd").setDescription("อัตราใหม่ต่อ 1 หน่วยเป็นดอลลาร์ (0 = สูญเสียมูลค่า) ใช้กับสกุลเดียว").setMinValue(0).setMaxValue(10000))
+    .addNumberOption(o => o.setName("percent").setDescription("หรือปรับเป็นร้อยละ เช่น -10 หรือ 5 (ใช้กับหลายสกุลได้)").setMinValue(-100).setMaxValue(1000))
+    .addBooleanOption(o => o.setName("lock").setDescription("ล็อกอัตราไม่ให้ระบบวิเคราะห์ปรับเปลี่ยน"))
+    .addStringOption(o => o.setName("reason").setDescription("เหตุผลที่บันทึกในประวัติ").setMaxLength(100))
+    .addBooleanOption(o => o.setName("confirm").setDescription("ยืนยันเมื่อปรับมากกว่า 5 สกุลเงิน")),
   new SlashCommandBuilder().setName("delcurrency").setDescription("ยกเลิกสกุลเงิน (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN).addStringOption(codeOpt),
   new SlashCommandBuilder().setName("addreal").setDescription("เพิ่มสกุลเงินจริงจาก Frankfurter (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN).addStringOption(codeOpt),
   new SlashCommandBuilder().setName("rep").setDescription("ยืนยันผู้แทนของประเทศหรือองค์กร (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
@@ -542,7 +551,7 @@ const commands = [
   new SlashCommandBuilder().setName("announce").setDescription("กำหนดช่องประกาศข่าวและรายงานตลาด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
     .addChannelOption(o => o.setName("channel").setDescription("ช่องประกาศ (เว้นว่าง = ยกเลิก)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)),
   new SlashCommandBuilder().setName("event").setDescription("ควบคุมระบบเหตุการณ์ (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
-    .addSubcommand(s => s.setName("trigger").setDescription("ส่งข้อเสนอเหตุการณ์ให้สกุลเงินที่ระบุทันที").addStringOption(codeOpt))
+    .addSubcommand(s => s.setName("trigger").setDescription("ส่งข้อเสนอเหตุการณ์ให้สกุลเงินที่ระบุทันที (หลายสกุลหรือทั้งหมดได้)").addStringOption(multiOpt(true, "สกุลเงินที่จะส่งข้อเสนอ หลายสกุลได้ หรือ ALL")).addBooleanOption(o => o.setName("confirm").setDescription("ยืนยันเมื่อส่งมากกว่า 5 สกุลเงิน")))
     .addSubcommand(s => s.setName("toggle").setDescription("เปิดหรือปิดการสุ่มเหตุการณ์").addBooleanOption(o => o.setName("on").setDescription("เปิดระบบ").setRequired(true)))
     .addSubcommand(s => s.setName("status").setDescription("แสดงสถานะระบบเหตุการณ์")),
   new SlashCommandBuilder().setName("watch").setDescription("กำหนดห้องที่ระบบใช้เป็นแหล่งข้อมูล (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
@@ -574,8 +583,8 @@ async function onCommand(i) {
     ? { content: c.slice(0, 1990), allowedMentions: { parse: [] } }
     : { content: null, ...c, allowedMentions: { parse: [] } });
   try {
-    const deps = { sendContract, noteMember, flush };
-    for (const m of [gold, union, admin]) if ((await m.handle(i, say, deps)) !== false) return;
+    const deps = { sendContract, noteMember, flush, rateEmbed, createOffer };
+    for (const m of [multi, gold, union, admin]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
         .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุกวันเวลา 00.00 น. และเมื่อผู้ดูแลระบบสั่งการ")
@@ -586,7 +595,8 @@ async function onCommand(i) {
           { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/event`\n`/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น · `/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง" },
           { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟ\nราคาโลกเป็นข้อมูลจริง ส่วนต่างราคาท้องถิ่นระบบสุ่มตามสกุลเงินและสถานการณ์โลก" },
           { name: "สกุลเงินรวม (สหภาพ/ทวีป/ใช้ร่วมหลายประเทศ)", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` ลงทะเบียนประเทศสมาชิกด้วย Discord ID\n`/union propose` `/union votes` `/union cohesion`\nปฏิกิริยา ✅ เพิ่มน้ำหนัก ❌ ลดน้ำหนัก สมาชิกที่ผู้สร้างรับรองมีน้ำหนักเท่ากัน บุคคลภายนอกมีน้ำหนักต่ำมาก" },
-          { name: "จัดการข้อมูลของท่าน", value: "`/editcurrency` แก้ชื่อ รหัส หรือประเทศ · `/editlog` ประวัติการแก้ไข\n`/transfer` โอนเจ้าของ · `/alert add|list|remove` แจ้งเตือนเมื่อราคาถึงเป้าหมาย" })
+          { name: "จัดการข้อมูลของท่าน", value: "`/editcurrency` แก้ชื่อ รหัส หรือประเทศ · `/editlog` ประวัติการแก้ไข\n`/transfer` โอนเจ้าของ · `/alert add|list|remove` แจ้งเตือนเมื่อราคาถึงเป้าหมาย" },
+          { name: "เลือกหลายสกุลเงิน", value: "`/rate` `/events` `/gold price` `/setrate` `/event trigger` `/resetrate` รองรับหลายสกุล เช่น `THB,JPY` หรือ `ALL` `RP` `UNION` `MINE` และ `ALL -THB` เพื่อยกเว้น พิมพ์แล้วบอทจะแนะนำรหัสให้" })
         .setFooter(foot())] });
     }
     if (n === "rate") {
@@ -642,7 +652,9 @@ async function onCommand(i) {
         : r.msg);
     }
     if (n === "mycurrency") {
-      const [c] = await q("select * from currencies where owner_id=? order by coalesce(kind,'rp')='union', code", [i.user.id]);
+      const want = i.options.getString("code")?.trim().toUpperCase() || null;
+      const [c] = await q("select * from currencies where owner_id=? and (? is null or code=?) order by coalesce(kind,'rp')='union', code", [i.user.id, want, want]);
+      if (!c && want) return say(`ท่านไม่ได้เป็นเจ้าของสกุลเงิน ${want}`);
       if (!c) return say("ท่านยังไม่มีสกุลเงิน สามารถยื่นคำขอได้ด้วยคำสั่ง /createcurrency");
       const e = await rateEmbed(c);
       const st = await q("select status,count(*) as n from awb_events where code=? group by status", [c.code]);
@@ -939,6 +951,7 @@ bot.on(Events.InteractionCreate, async i => {
       if (kind === "ct" && (i.guildId === E.GUILD_ID || !i.guildId)) return await onContract(i, act, arg);
       return;
     }
+    if (i.isAutocomplete?.()) { if (i.guildId === E.GUILD_ID) await acHandler(i); return; }
     if (!i.isChatInputCommand() || i.guildId !== E.GUILD_ID) return;
     await onCommand(i);
   } catch (e) {

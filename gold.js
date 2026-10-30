@@ -6,6 +6,7 @@
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { E, q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, lineURL, barURL, clamp } from "./lib.js";
 import { checkAlerts } from "./admin.js";
+import { resolveTargets, problems, multiOpt } from "./targets.js";
 
 const OZ_G = 31.1034768, BAHT_G = 15.244;
 const GOLD_URL = E.GOLD_API_URL || "https://api.gold-api.com/price/XAU";
@@ -126,21 +127,41 @@ const unitOpt = o => o.setName("unit").setDescription("หน่วยน้ำ�
 export const commands = [
   new SlashCommandBuilder().setName("gold").setDescription("ราคาทองคำ ราคาโลกจริงและราคาในสกุลเงินต่าง ๆ")
     .addSubcommand(s => s.setName("price").setDescription("ราคาทองคำในสกุลเงินที่ระบุ")
-      .addStringOption(o => o.setName("currency").setDescription("รหัสสกุลเงิน (เว้นว่าง = USD)"))
+      .addStringOption(o => o.setName("currency").setDescription("สกุลเงิน หลายสกุลได้ เช่น THB,JPY หรือ ALL (เว้นว่าง = USD)").setAutocomplete(true))
       .addNumberOption(o => o.setName("amount").setDescription("จำนวน (ค่าเริ่มต้น 1)").setMinValue(0.0001).setMaxValue(1e9))
       .addStringOption(unitOpt)
       .addStringOption(o => o.setName("purity").setDescription("ความบริสุทธิ์").addChoices(...Object.entries(PURITY).map(([v, x]) => ({ name: x.l, value: v })))))
     .addSubcommand(s => s.setName("market").setDescription("ภาพรวมตลาดทองคำ ราคาโลก และสกุลเงินที่ทองแพง/ถูกที่สุด"))
-    .addSubcommand(s => s.setName("history").setDescription("กราฟราคาทองคำในสกุลเงินที่ระบุ").addStringOption(o => o.setName("currency").setDescription("รหัสสกุลเงิน (เว้นว่าง = USD)"))),
+    .addSubcommand(s => s.setName("history").setDescription("กราฟราคาทองคำในสกุลเงินที่ระบุ").addStringOption(o => o.setName("currency").setDescription("รหัสสกุลเงิน (เว้นว่าง = USD)").setAutocomplete(true))),
   new SlashCommandBuilder().setName("goldadmin").setDescription("ควบคุมระบบทองคำ (ผู้ดูแลระบบ)").setDefaultMemberPermissions(1n << 3n)
     .addSubcommand(s => s.setName("refresh").setDescription("ดึงราคาโลกใหม่ทันที"))
     .addSubcommand(s => s.setName("setpremium").setDescription("กำหนดส่วนต่างราคาทองท้องถิ่นของสกุลเงิน")
-      .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน").setRequired(true))
+      .addStringOption(multiOpt(true))
       .addNumberOption(o => o.setName("percent").setDescription("ส่วนต่างร้อยละ (−10 ถึง 30)").setRequired(true).setMinValue(-10).setMaxValue(30)))
-    .addSubcommand(s => s.setName("reset").setDescription("รีเซ็ตส่วนต่างราคาทองท้องถิ่นของทุกสกุลเงินเป็น 0"))
+    .addSubcommand(s => s.setName("reset").setDescription("รีเซ็ตส่วนต่างราคาทองท้องถิ่นเป็น 0 (เว้นว่าง = ทุกสกุลเงิน)").addStringOption(multiOpt(false)))
     .addSubcommand(s => s.setName("toggle").setDescription("เปิดหรือปิดการสุ่มราคาทองท้องถิ่น").addBooleanOption(o => o.setName("on").setDescription("เปิดการสุ่ม").setRequired(true)))
     .addSubcommand(s => s.setName("status").setDescription("สถานะระบบทองคำ")),
 ];
+
+const chunkQ = async (st, n = 60) => { for (let k = 0; k < st.length; k += n) await q(st.slice(k, k + n).join("\n")); };
+const readOpts = i => { const uk = i.options.getString("unit") || "baht"; return { unit: UNITS[uk], pur: PURITY[i.options.getString("purity") || (uk === "baht" ? "965" : "9999")], amt: i.options.getNumber("amount") ?? 1 }; };
+
+// ราคาทองหลายสกุลเงินพร้อมกัน: ดึงข้อมูลทั้งชุดด้วย SQL เดียว
+async function multiPrice(i, say, R) {
+  const w = await syncGold();
+  if (!(w.usd > 0)) return say("ไม่สามารถดึงราคาทองคำตลาดโลกได้ในขณะนี้ กรุณาลองใหม่ภายหลัง");
+  await ensureState();
+  const sts = new Map((await q(`select code,premium from gold_state where code in (${R.rows.map(r => sq(r.code)).join(",")})`)).map(x => [x.code, x.premium]));
+  const { unit, pur, amt } = readOpts(i);
+  const rows = R.rows.filter(r => r.rate > 0).map(r => { const sim = ["rp", "union"].includes(r.kind), v = view(r, sim ? { premium: sts.get(r.code) ?? 0 } : null, w.usd); return { r, v, sim, base: amt * unit.g * pur.p * v.gram }; }).sort((a, b) => b.v.prem - a.v.prem);
+  const lost = R.rows.filter(r => !(r.rate > 0)).map(r => r.code);
+  const e = new EmbedBuilder().setColor(COL.gold).setTitle(`ราคาทองคำ · ${R.rows.length} สกุลเงิน`)
+    .setDescription(`**${fmt(amt)} ${unit.l} · ${pur.l}**\nราคาโลก ${fmt(w.usd)} USD ต่อทรอยออนซ์${w.stale ? " (ค่าล่าสุดที่บันทึกไว้)" : ""}\n\n` +
+      rows.slice(0, 30).map(x => `**${x.r.code}** ${fmt(x.base * x.v.sell)} ${x.sim ? `· ส่วนต่าง ${sgn(x.v.prem)}` : "· ราคาจริง"}`).join("\n") +
+      (rows.length > 30 ? `\n… และอีก ${rows.length - 30} สกุลเงิน` : "") + (lost.length ? `\nสูญเสียมูลค่า: ${lost.join(", ")}` : ""))
+    .setFooter({ text: "AWB · เรียงตามส่วนต่างราคาท้องถิ่นจากมากไปน้อย · ราคาขายออก" }).setTimestamp();
+  return say({ embeds: [e] });
+}
 
 export async function handle(i, say) {
   const n = i.commandName, sub = i.options.getSubcommand(false);
@@ -162,7 +183,11 @@ export async function handle(i, say) {
       }
       return say({ embeds: [e.setFooter({ text: `AWB · ราคาโลกอ้างอิง ${w.src || "-"} · ราคาท้องถิ่นเป็นค่าจำลอง` }).setTimestamp()] });
     }
-    const code = (i.options.getString("currency") || "USD").toUpperCase();
+    const input = i.options.getString("currency") || "USD";
+    const R = await resolveTargets(input, { all: ["rp", "union", "real"], allow: ["rp", "union", "real", "base"], userId: i.user.id });
+    if (!R.rows.length) return say(problems(R) || "ไม่พบสกุลเงินที่ระบุในระบบ");
+    if (R.rows.length > 1) return sub === "history" ? say("กราฟราคาทองแสดงได้ทีละสกุลเงิน กรุณาระบุสกุลเงินเดียว") : multiPrice(i, say, R);
+    const code = R.rows[0].code;
     const c = code === "USD" ? { code: "USD", name: "ดอลลาร์สหรัฐ", rate: 1, kind: "base" } : await resolve(code);
     if (!c || c.kind === "gold") return say("ไม่พบสกุลเงินที่ระบุในระบบ");
     if (!(c.rate > 0)) return say(`สกุลเงิน ${c.code} สูญเสียมูลค่าทั้งหมด ไม่สามารถคำนวณราคาทองคำได้`);
@@ -180,8 +205,7 @@ export async function handle(i, say) {
         .setDescription(`**ราคาปัจจุบัน**\n# ${fmt(v.oz)} ${c.code} ต่อทรอยออนซ์\n${dir(tr)} ${sgn(tr)} ในช่วงข้อมูลที่แสดง`)
         .setImage(lineURL(pts, tr >= 0)).setFooter(foot()).setTimestamp()] });
     }
-    const uk = i.options.getString("unit") || "baht", unit = UNITS[uk];
-    const pur = PURITY[i.options.getString("purity") || (uk === "baht" ? "965" : "9999")], amt = i.options.getNumber("amount") ?? 1;
+    const { unit, pur, amt } = readOpts(i);
     const base = amt * unit.g * pur.p * v.gram;    // ราคากลางของปริมาณทองที่ระบุ
     const pts = sim ? (await q("select local_oz from gold_log where code=? order by created_at desc, rowid desc limit 30", [c.code])).reverse().map(x => x.local_oz).filter(x => x > 0) : [];
     const tr = pts.length > 1 ? pct(v.oz, pts[0]) : 0;
@@ -201,18 +225,23 @@ export async function handle(i, say) {
       return say(w.usd > 0 && !w.stale ? `ดึงราคาโลกสำเร็จ: ${fmt(w.usd)} USD ต่อทรอยออนซ์ (${w.src})` : "ไม่สามารถดึงราคาโลกได้ กรุณาตรวจสอบ GOLD_API_URL หรือการเชื่อมต่อ");
     }
     if (sub === "setpremium") {
-      const code = i.options.getString("code").toUpperCase(), p = i.options.getNumber("percent");
-      const c = await resolve(code);
-      if (!c || !["rp", "union"].includes(c.kind) || code === "USD") return say("กำหนดได้เฉพาะสกุลเงินในโลกโรลเพลย์หรือสกุลเงินรวม");
+      const p = i.options.getNumber("percent"), R = await resolveTargets(i.options.getString("code"), { all: ["rp", "union"], allow: ["rp", "union"] });
+      const rows = R.rows.filter(r => r.code !== "USD");
+      if (!rows.length) return say(problems(R) || "กำหนดได้เฉพาะสกุลเงินในโลกโรลเพลย์หรือสกุลเงินรวม");
       await ensureState();
-      await q(`update gold_state set premium=${p}, updated_at=datetime('now') where code=${sq(code)};`);
-      const w = await fetchWorldGold();
-      if (w.usd > 0 && c.rate > 0) await q("insert or replace into gold_log (key,code,world_usd,premium,local_oz) values (?,?,?,?,?)", [`adm:${Date.now()}`, code, w.usd, p, p8(w.usd / c.rate * (1 + p / 100))]);
-      return say(`กำหนดส่วนต่างราคาทองคำของ ${code} เป็น ${sgn(p)} เรียบร้อยแล้ว (ระบบสุ่มจะค่อย ๆ ดึงค่ากลับสู่ภาวะปกติในรอบถัดไป)`);
+      const w = await fetchWorldGold(), st = [`update gold_state set premium=${p}, updated_at=datetime('now') where code in (${rows.map(r => sq(r.code)).join(",")});`];
+      const key = sq(`adm:${Date.now()}`);
+      if (w.usd > 0) for (const c of rows) if (c.rate > 0) st.push(`insert or replace into gold_log (key,code,world_usd,premium,local_oz) values (${key},${sq(c.code)},${w.usd},${p},${p8(w.usd / c.rate * (1 + p / 100))});`);
+      await chunkQ(st);
+      return say(`กำหนดส่วนต่างราคาทองคำเป็น ${sgn(p)} ให้ ${rows.length === 1 ? rows[0].code : rows.length + " สกุลเงิน"} เรียบร้อยแล้ว (ระบบสุ่มจะค่อย ๆ ดึงค่ากลับสู่ภาวะปกติในรอบถัดไป)${problems(R) ? "\n" + problems(R) : ""}`);
     }
     if (sub === "reset") {
-      await q("update gold_state set premium=0, updated_at=datetime('now')");
-      return say("รีเซ็ตส่วนต่างราคาทองคำท้องถิ่นของทุกสกุลเงินเป็น 0 เรียบร้อยแล้ว");
+      const input = i.options.getString("code");
+      if (!input) { await q("update gold_state set premium=0, updated_at=datetime('now')"); return say("รีเซ็ตส่วนต่างราคาทองคำท้องถิ่นของทุกสกุลเงินเป็น 0 เรียบร้อยแล้ว"); }
+      const R = await resolveTargets(input, { all: ["rp", "union"], allow: ["rp", "union"] });
+      if (!R.rows.length) return say(problems(R) || "ไม่พบสกุลเงินที่ระบุ");
+      await q(`update gold_state set premium=0, updated_at=datetime('now') where code in (${R.rows.map(r => sq(r.code)).join(",")})`);
+      return say(`รีเซ็ตส่วนต่างราคาทองคำของ ${R.rows.length === 1 ? R.rows[0].code : R.rows.length + " สกุลเงิน"} เป็น 0 เรียบร้อยแล้ว`);
     }
     if (sub === "toggle") {
       const on = i.options.getBoolean("on");

@@ -1,6 +1,7 @@
 // เครื่องมือจัดการ: แก้ไขข้อมูลสกุลเงินโดยผู้สร้าง โอนความเป็นเจ้าของ แจ้งเตือนราคา
 // และเครื่องมือผู้ดูแลระบบสำหรับการทดสอบ (รีเซ็ตเป็นค่าเริ่มต้น โหมดทดสอบ ลบผลเฉพาะรอบ)
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
+import { resolveTargets, problems, multiOpt } from "./targets.js";
 import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, today } from "./lib.js";
 
 const RESERVED = new Set(["USD", "XAU"]);
@@ -90,9 +91,9 @@ export const commands = [
     .addSubcommand(s => s.setName("list").setDescription("แสดงการแจ้งเตือนของท่าน"))
     .addSubcommand(s => s.setName("remove").setDescription("ยกเลิกการแจ้งเตือน").addIntegerOption(o => o.setName("id").setDescription("เลขการแจ้งเตือน").setRequired(true))),
   new SlashCommandBuilder().setName("resetrate").setDescription("รีเซ็ตอัตราเป็นค่าเริ่มต้นเมื่อสร้างสกุลเงิน (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
-    .addStringOption(codeOpt())
+    .addStringOption(multiOpt(false, "สกุลเงินที่จะรีเซ็ต หลายสกุลได้ หรือ ALL (เว้นว่าง = ทุกสกุลเงิน)"))
     .addBooleanOption(o => o.setName("clear_history").setDescription("ลบประวัติหลังจุดเริ่มต้นของสกุลเงินด้วย (ค่าเริ่มต้น ไม่ลบ)"))
-    .addBooleanOption(o => o.setName("confirm").setDescription("ยืนยัน (จำเป็นเมื่อไม่ระบุรหัส = รีเซ็ตทุกสกุลเงิน)")),
+    .addBooleanOption(o => o.setName("confirm").setDescription("ยืนยัน (จำเป็นเมื่อรีเซ็ตมากกว่า 5 สกุลเงินหรือทุกสกุลเงิน)")),
   new SlashCommandBuilder().setName("resetall").setDescription("รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง: ค่าเงิน ประวัติ ข้อความ การวิเคราะห์ (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
     .addStringOption(o => o.setName("confirm_text").setDescription("พิมพ์ RESET ALL เพื่อยืนยัน (ย้อนกลับไม่ได้)").setRequired(true))
     .addBooleanOption(o => o.setName("keep_chat").setDescription("เก็บประวัติข้อความและปฏิกิริยาไว้ (ค่าเริ่มต้น ลบทั้งหมด)")),
@@ -214,10 +215,10 @@ export async function handle(i, say, deps) {
   }
 
   if (n === "resetrate") {
-    const code = i.options.getString("code")?.toUpperCase(), clear = !!i.options.getBoolean("clear_history");
-    if (!code && !i.options.getBoolean("confirm")) return say("การรีเซ็ตทุกสกุลเงินต้องระบุ confirm เป็น true (หรือระบุรหัสสกุลเงินเพื่อรีเซ็ตรายสกุล)");
-    const cs = await q(`select code,rate from currencies where coalesce(kind,'rp') in ('rp','union') ${code ? "and code=?" : ""}`, code ? [code] : []);
-    if (!cs.length) return say("ไม่พบสกุลเงินที่สามารถรีเซ็ตได้ (รีเซ็ตได้เฉพาะสกุลเงินโรลเพลย์และสกุลเงินรวม)");
+    const input = i.options.getString("code"), clear = !!i.options.getBoolean("clear_history");
+    const R = await resolveTargets(input, { all: ["rp", "union"], allow: ["rp", "union"], emptyMeansAll: true }), cs = R.rows;
+    if (!cs.length) return say(problems(R) || "ไม่พบสกุลเงินที่สามารถรีเซ็ตได้ (รีเซ็ตได้เฉพาะสกุลเงินโรลเพลย์และสกุลเงินรวม)");
+    if ((!input || cs.length > 5) && !i.options.getBoolean("confirm")) return say(`จะรีเซ็ต ${cs.length} สกุลเงิน กรุณาระบุ confirm เป็น true เพื่อยืนยัน`);
     const st = []; let done = 0;
     for (const c of cs) {
       const [f] = await q("select id,rate from rate_history where code=? order by id asc limit 1", [c.code]);
