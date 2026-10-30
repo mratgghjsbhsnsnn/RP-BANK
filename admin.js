@@ -2,7 +2,8 @@
 // และเครื่องมือผู้ดูแลระบบสำหรับการทดสอบ (รีเซ็ตเป็นค่าเริ่มต้น โหมดทดสอบ ลบผลเฉพาะรอบ)
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { resolveTargets, problems, multiOpt } from "./targets.js";
-import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, today } from "./lib.js";
+import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, slotKey } from "./lib.js";
+import { queueSync, deleteCurrencyRoles } from "./roles.js";
 
 const RESERVED = new Set(["USD", "XAU"]);
 const EDITABLE = new Set(["rp", "union"]);
@@ -11,9 +12,10 @@ const chunk = async (st, n = 40) => { for (let k = 0; k < st.length; k += n) awa
 
 // ---------- ลบสกุลเงินพร้อมข้อมูลที่เกี่ยวข้องทั้งหมด ----------
 export async function purgeCurrency(code) {
+  await deleteCurrencyRoles(code);                         // ลบยศใน Discord และบันทึกยศก่อน
   const C = sq(code);
   await q([
-    `delete from currencies where code=${C};`, `delete from rate_history where code=${C};`, `delete from analysis_log where code=${C};`,
+    `delete from currencies where code=${C};`, `delete from rate_history where code=${C};`, `delete from analysis_log where code=${C};`, `delete from event_remedy_log where code=${C};`,
     `delete from representatives where code=${C};`, `delete from unions where code=${C};`, `delete from union_members where union_code=${C};`,
     `update union_members set member_code=null where member_code=${C};`, `delete from union_proposals where union_code=${C};`,
     `delete from gold_state where code=${C};`, `delete from gold_log where code=${C};`, `delete from alerts where code=${C};`,
@@ -43,7 +45,7 @@ export async function deleteRun(runId, reprocess = false) {
     } else if (!later.length) st.push(`update currencies set rate=${l.old_rate} where code=${C};`);
     else { skipped.push(l.code); continue; }          // เคสสูญเสียมูลค่าแล้วมีการเปลี่ยนแปลงต่อ: ไม่ย้อนอัตโนมัติ
     if (h) st.push(`delete from rate_history where id=${h.id};`);
-    st.push(`delete from analysis_log where run_id=${runId} and code=${C};`);
+    st.push(`delete from analysis_log where run_id=${runId} and code=${C};`, `delete from event_remedy_log where run_id=${runId} and code=${C};`);
     reverted++;
   }
   if (!skipped.length) {
@@ -156,12 +158,13 @@ export async function handle(i, say, deps) {
     for (const [f, o, v] of ch) st.push(`insert into edit_log (code,by_id,field,old_v,new_v) values (${T},${sq(uid)},${sq(f)},${sq(o ?? "")},${sq(v)});`);
     if (ch.some(x => x[0] === "code")) {
       const N = sq(nc);
-      st.unshift(...["currencies", "rate_history", "analysis_log", "representatives", "contracts", "awb_events", "gold_state", "gold_log", "alerts", "edit_log"].map(t => `update ${t} set code=${N} where code=${O};`),
+      st.unshift(...["currencies", "rate_history", "analysis_log", "representatives", "contracts", "awb_events", "gold_state", "gold_log", "alerts", "edit_log", "currency_roles", "role_grants", "event_remedy_log"].map(t => `update ${t} set code=${N} where code=${O};`),
         `update unions set code=${N} where code=${O};`, `update union_proposals set union_code=${N} where union_code=${O};`,
         `update union_members set union_code=${N} where union_code=${O};`, `update union_members set member_code=${N} where member_code=${O};`,
         `update meta set v=replace(v, ${sq('"' + c.code + '"')}, ${sq('"' + nc + '"')}) where k='issues_ongoing';`);
     }
     await q(st.join("\n"));
+    queueSync(nc || c.code);                                // ชื่อยศตามชื่อสกุลเงินที่เปลี่ยน
     const label = { code: "รหัสสกุลเงิน", name: "ชื่อสกุลเงิน", country: c.k === "union" ? "ชื่อภูมิภาค/กลุ่มประเทศ" : "ประเทศ" };
     const emb = new EmbedBuilder().setColor(COL.blue).setTitle(`แก้ไขข้อมูล${kindTh(c.k)}เรียบร้อยแล้ว · ${nc || c.code}`)
       .setDescription(ch.map(([f, o, v]) => `**${label[f]}**: ${o} เป็น ${v}`).join("\n")).setFooter(foot());
@@ -189,6 +192,7 @@ export async function handle(i, say, deps) {
       `update contracts set status='terminated' where code=${sq(c.code)} and status in ('pending','accepted');`,
       `delete from representatives where code=${sq(c.code)} and user_id=${sq(u.id)};`,
       `insert into edit_log (code,by_id,field,old_v,new_v) values (${sq(c.code)},${sq(uid)},'owner',${sq(c.owner_id || "")},${sq(u.id)});`].join("\n"));
+    queueSync(c.code);                                      // ย้ายยศจากเจ้าของเดิมไปเจ้าของใหม่
     const r = await deps.sendContract(u.id, c.code, null);
     announce({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`โอนความเป็นเจ้าของ${kindTh(c.k)} · ${c.code}`)
       .setDescription(`${c.name} (${c.code}) โอนจาก ${c.owner_id ? `<@${c.owner_id}>` : "ระบบ"} ไปยัง <@${u.id}>`).setFooter(foot()).setTimestamp()] });
@@ -244,13 +248,13 @@ export async function handle(i, say, deps) {
       st.push(`update currencies set rate=${f.rate} where code=${sq(c.code)};`, `delete from rate_history where code=${sq(c.code)} and id>${f.id};`);
       restored++;
     }
-    st.push("delete from analysis_log;", "delete from analysis_runs;", "delete from awb_events;", "delete from gold_log;", "update gold_state set premium=0;",
+    st.push("delete from analysis_log;", "delete from event_remedy_log;", "delete from analysis_runs;", "delete from awb_events;", "delete from gold_log;", "update gold_state set premium=0;",
       "delete from union_proposals;", "delete from snapshots;",
       "delete from meta where k in ('world','issues_ongoing','test_mode') or k like 'union\\_%\\_seen:%' escape '\\';");
     if (!i.options.getBoolean("keep_chat")) st.push("delete from events;", "delete from reactions;");
     else st.push("update events set analyzed=1;", "update reactions set analyzed=1;");      // เก็บไว้แต่ไม่ให้นำกลับมาวิเคราะห์
     // กันรอบวิเคราะห์รายวันของวันนี้ทำงานซ้ำทันทีหลังรีเซ็ต
-    st.push(`insert or ignore into analysis_runs (key,kind,to_id,status) values (${sq("d:" + today())},'daily',0,'done');`);
+    st.push(`insert or ignore into analysis_runs (key,kind,to_id,status) values (${sq("d:" + slotKey())},'daily',0,'done');`);
     await chunk(st);
     return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("รีเซ็ตทั้งระบบเรียบร้อยแล้ว")
       .setDescription(`คืนอัตรา ${restored} สกุลเงิน เป็นค่าเริ่มต้นเมื่อสร้างสกุลเงิน และลบประวัติอัตราหลังจุดเริ่มต้น\nลบรอบวิเคราะห์ บันทึกการวิเคราะห์ สรุปสถานการณ์โลก ประเด็นค้าง เหตุการณ์ AWB ข้อเสนอสหภาพ และบันทึกราคาทองคำท้องถิ่น (ส่วนต่างราคาทองกลับเป็น 0)\n${i.options.getBoolean("keep_chat") ? "เก็บประวัติข้อความไว้ แต่ทำเครื่องหมายว่าวิเคราะห์แล้ว จะไม่ถูกนำมาคำนวณ" : "ลบประวัติข้อความและปฏิกิริยาทั้งหมด"}\n\nสิ่งที่ยังอยู่: สกุลเงิน เจ้าของ ผู้แทน สัญญา สมาชิกสหภาพ การแจ้งเตือนราคา ช่องที่ติดตาม และสกุลเงินจริง/ราคาทองโลก`).setFooter(foot())] });
@@ -286,7 +290,7 @@ export async function handle(i, say, deps) {
       restored++;
     }
     if (!keep) st.push(`delete from rate_history where id>${snap.hist} and code in (select code from currencies where coalesce(kind,'rp') in ('rp','union'));`);
-    st.push(`delete from analysis_log where run_id>${snap.run};`, `delete from analysis_runs where id>${snap.run};`,
+    st.push(`delete from analysis_log where run_id>${snap.run};`, `delete from event_remedy_log where run_id>${snap.run};`, `delete from analysis_runs where id>${snap.run};`,
       `delete from awb_events where id>${snap.awb};`, `delete from events where author='AWB EVENT' and id>${snap.ev};`,
       `update events set analyzed=0 where id>${snap.to_id};`, `update reactions set analyzed=0 where created_at>${sq(snap.started)};`,
       `delete from gold_log where created_at>${sq(row.created_at)};`);

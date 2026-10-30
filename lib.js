@@ -22,6 +22,8 @@ const pct = (a, b) => (b > 0 ? (a / b - 1) * 100 : 0);
 const sgn = p => `${p >= 0 ? "+" : ""}${p.toFixed(2)}%`;
 const dir = p => (p > 0.005 ? "แข็งค่า" : p < -0.005 ? "อ่อนค่า" : "ทรงตัว");
 const today = () => new Date().toLocaleDateString("en-CA", { timeZone: TZN });
+// รอบวิเคราะห์ประจำวัน 2 รอบ: 00:00 และ 12:00 (ตามเขตเวลา TZN) คืนรหัสของรอบล่าสุดที่ถึงกำหนดแล้ว
+const slotKey = () => `${today()}:${Number(new Date().toLocaleString("en-GB", { timeZone: TZN, hour: "2-digit", hourCycle: "h23" })) >= 12 ? "12" : "00"}`;
 const sq = s => "'" + String(s).replace(/\s+/g, " ").replace(/'/g, "''") + "'";
 const sqlTime = ms => new Date(ms).toISOString().slice(0, 19).replace("T", " ");
 const unix = s => Math.floor(Date.parse(String(s).replace(" ", "T") + "Z") / 1000);
@@ -238,4 +240,4 @@ async function announce(payload) {
   } catch (e) { console.error("announce:", e.message); return false; }
 }
 
-export { E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce };
+export { slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce };

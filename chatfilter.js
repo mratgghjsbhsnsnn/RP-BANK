@@ -44,11 +44,16 @@ export async function filterInput(raw) {
   const pre = raw.items.filter(it => it.keepAlways || substantive(it.content));
   const toCheck = pre.filter(it => !it.keepAlways);
   const keep = toCheck.length ? await classifyChat(toCheck) : new Set();
-  const kept = pre.filter(it => it.keepAlways || keep.has(it.n)), valid = new Set(kept.map(i => i.n));
+  const kept = pre.filter(it => it.keepAlways || keep.has(it.n));
+  return { ...rebuild({ kept, rlItems: raw.rlItems }, new Set()), kept, rlItems: raw.rlItems, count: { ...raw.count, kept: kept.length, chat: raw.items.length - kept.length } };
+}
+
+// สร้าง story/react ใหม่โดยตัดข้อความที่ถูกนำไปใช้แล้ว (เช่น ใช้ประเมินการแก้ไขสถานการณ์) เพื่อไม่ให้ใช้ซ้ำ
+export function rebuild(inp, used) {
+  const kept = inp.kept.filter(i => !used.has(i.n)), valid = new Set(kept.map(i => i.n));
   return {
     story: kept.map(i => i.text).join("\n").slice(-40000),
-    react: raw.rlItems.filter(r => valid.has(r.n)).slice(0, 40).map(r => r.text).join("\n"),
+    react: inp.rlItems.filter(r => valid.has(r.n)).slice(0, 40).map(r => r.text).join("\n"),
     valid,
-    count: { ...raw.count, kept: kept.length, chat: raw.items.length - kept.length },
   };
 }

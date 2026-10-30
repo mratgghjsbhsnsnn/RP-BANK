@@ -6,6 +6,7 @@
 //  - การวิเคราะห์เข้มกว่าสกุลเงินปกติ: ถ่วงน้ำหนักสกุลเงินสมาชิก + ประเมินสมาชิกรายประเทศ + สังเคราะห์ระดับสหภาพ
 //    + ตรวจสอบเชิงวิพากษ์ + ตัวปรับตามความสามัคคีของสมาชิก + เพดานการเปลี่ยนแปลงที่เข้มกว่า + องค์ประชุม
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
+import { queueSync } from "./roles.js";
 import { E, q, sq, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, MAX_REACT_MSGS, SUP, OPP, norm, unix, clamp, sleep,
   askGemini, rowSQL, announce, histPts, lineURL, donutURL } from "./lib.js";
 
@@ -355,6 +356,7 @@ export async function handle(i, say, deps) {
     if (sub === "remove") {
       if (!cur) return say("ผู้ใช้นี้ไม่ได้เป็นสมาชิกที่ใช้งานอยู่");
       await q("update union_members set status='left', left_at=datetime('now') where id=?", [cur.id]);
+      queueSync(code);
       announce({ embeds: [new EmbedBuilder().setColor(COL.down).setTitle(`ถอดประเทศสมาชิก · ${code}`).setDescription(`**${cur.country}** ไม่ได้เป็นสมาชิกของ ${u.name} อีกต่อไป`).setFooter(foot()).setTimestamp()] });
       return say(`ถอด ${cur.country} (<@${user.id}>) ออกจาก ${code} แล้ว การโต้ตอบหลังจากนี้ไม่มีน้ำหนัก`);
     }
@@ -365,6 +367,7 @@ export async function handle(i, say, deps) {
       if ((await getMembers(code)).length >= MEMBER_MAX) return say(`สกุลเงินรวมมีสมาชิกครบ ${MEMBER_MAX} ประเทศแล้ว`);
       deps.noteMember(user, i.options.getMember("user")?.displayName); await deps.flush();
       await q("insert into union_members (union_code,user_id,country,member_code,weight,added_by) values (?,?,?,?,?,?)", [code, user.id, country, ccy || null, w ?? 1, uid]);
+      queueSync(code);
       return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("ลงทะเบียนสมาชิกเรียบร้อยแล้ว")
         .setDescription(`<@${user.id}> เป็นตัวแทนของ **${country}** ใน ${u.name} (${code})${ccy ? `\nสกุลเงินประเทศ: ${ccy}` : ""}\nน้ำหนัก ${w ?? 1}\nมีน้ำหนักเท่ากับสมาชิกทุกคน ไม่ว่าปฏิกิริยา/การตอบโต้จะเกิดก่อนหรือหลังลงทะเบียน`).setFooter(foot())] });
     }
@@ -387,6 +390,7 @@ export async function handle(i, say, deps) {
     const [cur] = await q("select * from union_members where union_code=? and user_id=? and status='active'", [code, uid]);
     if (!cur) return say("ท่านไม่ได้เป็นสมาชิกที่ใช้งานอยู่ของสกุลเงินรวมนี้");
     await q("update union_members set status='left', left_at=datetime('now') where id=?", [cur.id]);
+    queueSync(code);
     announce({ embeds: [new EmbedBuilder().setColor(COL.down).setTitle(`ประเทศสมาชิกถอนตัว · ${code}`)
       .setDescription(`**${cur.country}** (น้ำหนัก ${cur.weight}) ถอนตัวจาก ${u.name} ระบบจะนำไปประกอบการวิเคราะห์ในรอบถัดไป`).setFooter(foot()).setTimestamp()] });
     return say(`ท่านถอนตัวจาก ${code} ในนามของ ${cur.country} เรียบร้อยแล้ว`);

@@ -81,6 +81,33 @@ export const SCHEMA = [
      new_v text,
      created_at text default (datetime('now'))
    );`,
+  // ยศอัตโนมัติ: ยศที่ระบบสร้าง และรายการที่ระบบเป็นผู้มอบ (ถอนเฉพาะที่ตัวเองมอบ)
+  `create table if not exists currency_roles (
+     code text not null,
+     kind text not null,                   -- cur | member
+     role_id text not null,
+     primary key (code, kind)
+   );`,
+  `create table if not exists role_grants (
+     code text not null,
+     kind text not null,
+     user_id text not null,
+     primary key (code, kind, user_id)
+   );`,
+  // การประเมินการแก้ไขสถานการณ์หลังเหตุการณ์ (ใช้คำนวณสัดส่วนที่ฟื้นกลับสะสมต่อเหตุการณ์)
+  `create table if not exists event_remedy_log (
+     id integer primary key autoincrement,
+     run_id integer,
+     event_id integer not null,
+     code text not null,
+     score real,                           -- คะแนนการแก้ไข 0-1 จาก AI
+     share real,                           -- สัดส่วนของส่วนที่เสียหายที่ฟื้นกลับในรอบนี้
+     ch_pct real,
+     note text,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_erl_event on event_remedy_log(event_id);`,
+  `create index if not exists ix_erl_run on event_remedy_log(run_id);`,
 ];
 
 export async function ensureSchema() {
