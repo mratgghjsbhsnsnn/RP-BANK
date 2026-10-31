@@ -1,6 +1,10 @@
 // ตัวช่วยที่ใช้ร่วมกันระหว่าง index.js และโมดูลอื่น (ฐานข้อมูล D1 กราฟ AI และการคำนวณอัตรา)
+import { AsyncLocalStorage } from "node:async_hooks";
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, PermissionFlagsBits } from "discord.js";
 
+const guildScope = new AsyncLocalStorage();
+export const withGuildContext = (guildId, fn) => guildScope.run(guildId || null, fn);
+export const currentGuildId = () => guildScope.getStore() || null;
 export const ctx = { bot: null };   // index.js กำหนดค่า ctx.bot เมื่อสร้างบอทแล้ว
 
 const E = process.env;
@@ -243,22 +247,26 @@ async function dm(uid, payload, force = false) {
   } catch { return false; }
 }
 async function announce(payload) {
-  // ช่องประกาศที่ผูกไว้เป็นปลายทางหลัก; ใช้ ID ประกาศเดิมเป็น fallback เพื่อไม่ทำให้ระบบเก่าหยุดทำงาน
   const routed = await routeMessage("announcements", payload);
   if (routed) return true;
   try {
     const id = await getMeta("announce");
-    if (!id) return false;
-    await (await ctx.bot.channels.fetch(id)).send({ ...payload, allowedMentions: payload.allowedMentions || { parse: [] } });
+    if (!id || !ctx.bot) return false;
+    const ch = await ctx.bot.channels.fetch(id);
+    const guildId = currentGuildId();
+    if (guildId && ch?.guildId !== guildId) return false;
+    if (!ch?.isTextBased?.() || !ch.send) return false;
+    await ch.send({ ...payload, allowedMentions: payload.allowedMentions || { parse: [] } });
     return true;
   } catch (e) { console.error("announce:", e.message); return false; }
 }
-async function routeMessage(routeKey, payload) {
+async function routeMessage(routeKey, payload, guildId = currentGuildId()) {
   try {
-    const [r] = await q("select channel_id from channel_routes where route_key=?", [routeKey]);
-    if (!r?.channel_id || !ctx.bot) return false;
+    if (!guildId || !ctx.bot) return false;
+    const [r] = await q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [guildId, routeKey]);
+    if (!r?.channel_id) return false;
     const ch = await ctx.bot.channels.fetch(r.channel_id);
-    if (!ch?.isTextBased?.() || !ch.send) return false;
+    if (!ch?.isTextBased?.() || !ch.send || ch.guildId !== guildId) return false;
     await ch.send({ ...payload, allowedMentions: payload.allowedMentions || { parse: [] } });
     return true;
   } catch (e) { console.error(`routeMessage(${routeKey}):`, e.message); return false; }

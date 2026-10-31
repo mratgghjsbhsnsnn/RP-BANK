@@ -2,12 +2,13 @@
 // Admin-only configuration; each route is maintained as one editable bot message.
 import { SlashCommandBuilder, EmbedBuilder, ChannelType } from "discord.js";
 import crypto from "node:crypto";
-import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, routeMessage } from "./lib.js";
+import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, routeMessage, currentGuildId, withGuildContext } from "./lib.js";
 import { ROUTES } from "./community.js";
 
 const routeChoices = ROUTES.map(r => ({ name: r.name, value: r.key }));
 const routeMap = new Map(ROUTES.map(r => [r.key, r]));
 const running = new Set();
+const runKey = (guildId, routeKey) => `${guildId}:${routeKey}`;
 const MAX_DESC = 3900;
 const clean = (v, n = 180) => String(v ?? "").replace(/@everyone|@here/g, "(mention ปิดไว้)").replace(/<@&?\d+>/g, "").slice(0, n);
 const safeJSON = (v, fallback = null) => { try { return JSON.parse(v || ""); } catch { return fallback; } };
@@ -164,8 +165,9 @@ async function boardPayload(routeKey, layout = "detailed") {
     return { embeds: [baseEmbed("ข้อเสนอแนะถึงธนาคาร", `ข้อเสนอแนะทั้งหมด **${Object.values(count).reduce((a,b)=>a+b,0)}** รายการ\nใหม่ **${count.new || 0}** · อยู่ระหว่างพิจารณา **${count.reviewing || 0}** · นำไปใช้ **${count.accepted || 0}**\n\nเนื้อหาข้อเสนอแนะจะไม่ถูกเผยแพร่ในกระดานสาธารณะ`, COL.gray)] };
   }
   if (routeKey === "admin") {
-    const [a] = await q("select count(*) as n from auto_posts where enabled=1");
-    const [r] = await q("select count(*) as n from channel_routes");
+    const guildId = currentGuildId();
+    const [a] = await q("select count(*) as n from guild_auto_posts where guild_id=? and enabled=1", [guildId]);
+    const [r] = await q("select count(*) as n from guild_channel_routes where guild_id=?", [guildId]);
     const [c] = await q("select count(*) as n from currencies");
     return { embeds: [baseEmbed("ศูนย์บริหารระบบ RP-BANK", `หมวดที่ผูกช่องแล้ว **${num(r?.n)}/${ROUTES.length}**\nกระดานอัตโนมัติที่เปิด **${num(a?.n)}**\nรายการสกุลเงิน **${num(c?.n)}**\nระบบประมวลผลอัตโนมัติ: **${(await getMeta("auto_global")) === "0" ? "ปิด" : "เปิด"}\n\nคำสั่งตั้งค่า: \`/auto status\`, \`/auto configure\`, \`/auto run\`, \`/auto pause\`, \`/auto resume\``, COL.gray)] };
   }
@@ -182,24 +184,24 @@ async function boardPayload(routeKey, layout = "detailed") {
   return { embeds: [baseEmbed(titlePrefix + " · " + routeName, "หมวดนี้ยังไม่มีตัวสร้างกระดานอัตโนมัติ")] };
 }
 
-async function resolveChannel(routeKey, configuredId = null) {
-  const id = configuredId || (await q("select channel_id from channel_routes where route_key=?", [routeKey]))[0]?.channel_id;
+async function resolveChannel(guildId, routeKey, configuredId = null) {
+  const id = configuredId || (await q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [guildId, routeKey]))[0]?.channel_id;
   if (!id) throw new Error(`ยังไม่ได้ผูกช่อง Discord สำหรับหมวด ${routeMap.get(routeKey)?.name || routeKey}; ใช้ /channels set ก่อน`);
   const ch = await ctx.bot?.channels?.fetch(id);
-  if (!ch?.isTextBased?.() || !ch.send) throw new Error("ไม่พบช่องปลายทางหรือช่องนี้ไม่รองรับการส่งข้อความ");
+  if (!ch?.isTextBased?.() || !ch.send || ch.guildId !== guildId) throw new Error("ไม่พบช่องปลายทางใน Server นี้ หรือช่องนี้ไม่รองรับการส่งข้อความ");
   return ch;
 }
 
-async function publish(routeKey, { force = false } = {}) {
-  if (running.has(routeKey)) return { ok: false, reason: "กำลังอัปเดตช่องนี้อยู่" };
-  running.add(routeKey);
+async function publish(guildId, routeKey, { force = false } = {}) {
+  const key = runKey(guildId, routeKey);
+  if (running.has(key)) return { ok: false, reason: "กำลังอัปเดตช่องนี้อยู่" };
+  running.add(key);
   try {
-    const [cfg] = await q("select * from auto_posts where route_key=?", [routeKey]);
-    const ch = await resolveChannel(routeKey, cfg?.channel_id || null);
+    const [cfg] = await q("select * from guild_auto_posts where guild_id=? and route_key=?", [guildId, routeKey]);
+    const ch = await resolveChannel(guildId, routeKey, cfg?.channel_id || null);
     const payload = await boardPayload(routeKey, cfg?.layout || "detailed");
     payload.allowedMentions = { parse: [] };
     const delivery = cfg?.delivery === "alert" ? "alert" : "board";
-    // Embed timestamps are presentation metadata; exclude them so unchanged data never triggers duplicate alerts.
     const fingerprintPayload = payload.embeds?.map(e => {
       const json = { ...(e.toJSON?.() || e) };
       delete json.timestamp;
@@ -207,7 +209,7 @@ async function publish(routeKey, { force = false } = {}) {
     }) || payload;
     const fingerprint = crypto.createHash("sha256").update(JSON.stringify(fingerprintPayload)).digest("hex");
     if (delivery === "alert" && !force && cfg?.last_fingerprint === fingerprint) {
-      await q("update auto_posts set last_status='unchanged',last_error=null,updated_at=datetime('now') where route_key=?", [routeKey]);
+      await q("update guild_auto_posts set last_status='unchanged',last_error=null,updated_at=datetime('now') where guild_id=? and route_key=?", [guildId, routeKey]);
       return { ok: true, unchanged: true, channelId: ch.id };
     }
     let msg = null;
@@ -216,35 +218,34 @@ async function publish(routeKey, { force = false } = {}) {
     }
     if (delivery === "board" && msg && msg.author?.id === ctx.bot?.user?.id) await msg.edit(payload);
     else msg = await ch.send(payload);
-    await q(`insert into auto_posts (route_key,enabled,channel_id,interval_minutes,layout,delivery,last_fingerprint,message_id,last_sent_at,next_run_at,last_status,last_error,updated_at)
-      values (?,coalesce((select enabled from auto_posts where route_key=?),0),?,coalesce((select interval_minutes from auto_posts where route_key=?),60),?, ?,?,?,datetime('now'),
-      datetime('now','+' || coalesce((select interval_minutes from auto_posts where route_key=?),60) || ' minutes'),'ok',null,datetime('now'))
-      on conflict(route_key) do update set channel_id=excluded.channel_id,layout=excluded.layout,delivery=excluded.delivery,last_fingerprint=excluded.last_fingerprint,message_id=excluded.message_id,last_sent_at=datetime('now'),last_status='ok',last_error=null,updated_at=datetime('now')`,
-      [routeKey, routeKey, ch.id, routeKey, cfg?.layout || "detailed", delivery, fingerprint, msg.id, routeKey]);
+    await q(`insert into guild_auto_posts (guild_id,route_key,enabled,channel_id,interval_minutes,layout,delivery,last_fingerprint,message_id,last_sent_at,next_run_at,last_status,last_error,updated_at)
+      values (?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now','+' || ? || ' minutes'),'ok',null,datetime('now'))
+      on conflict(guild_id,route_key) do update set channel_id=excluded.channel_id,layout=excluded.layout,delivery=excluded.delivery,last_fingerprint=excluded.last_fingerprint,message_id=excluded.message_id,last_sent_at=datetime('now'),last_status='ok',last_error=null,updated_at=datetime('now')`,
+      [guildId, routeKey, cfg?.enabled ?? 0, ch.id, cfg?.interval_minutes ?? 60, cfg?.layout || "detailed", delivery, fingerprint, msg.id, cfg?.interval_minutes ?? 60]);
     return { ok: true, channelId: ch.id, messageId: msg.id };
   } catch (e) {
-    await q("update auto_posts set last_status='error',last_error=?,updated_at=datetime('now'),next_run_at=datetime('now','+5 minutes') where route_key=?", [clean(e.message, 400), routeKey]).catch(() => {});
+    await q("update guild_auto_posts set last_status='error',last_error=?,updated_at=datetime('now'),next_run_at=datetime('now','+5 minutes') where guild_id=? and route_key=?", [clean(e.message, 400), guildId, routeKey]).catch(() => {});
     return { ok: false, reason: e.message };
-  } finally { running.delete(routeKey); }
+  } finally { running.delete(key); }
 }
 
 export async function tickAuto() {
   try {
     if (!ctx.bot?.isReady?.()) return;
     if ((await getMeta("auto_global")) === "0") return;
-    const due = await q("select route_key,interval_minutes from auto_posts where enabled=1 and (next_run_at is null or datetime(next_run_at)<=datetime('now')) order by coalesce(next_run_at,'1970-01-01') limit 10");
+    const due = await q("select guild_id,route_key,interval_minutes from guild_auto_posts where enabled=1 and (next_run_at is null or datetime(next_run_at)<=datetime('now')) order by coalesce(next_run_at,'1970-01-01') limit 10");
     for (const x of due) {
-      if (running.has(x.route_key)) continue;
-      // Reserve the next slot before network work to avoid duplicate posts across overlapping timer ticks.
-      await q("update auto_posts set next_run_at=datetime('now','+' || max(15,interval_minutes) || ' minutes') where route_key=? and enabled=1", [x.route_key]);
-      const result = await publish(x.route_key);
-      if (!result.ok) console.error(`[auto:${x.route_key}]`, result.reason);
+      const key = runKey(x.guild_id, x.route_key);
+      if (running.has(key)) continue;
+      await q("update guild_auto_posts set next_run_at=datetime('now','+' || max(15,interval_minutes) || ' minutes') where guild_id=? and route_key=? and enabled=1", [x.guild_id, x.route_key]);
+      const result = await withGuildContext(x.guild_id, () => publish(x.guild_id, x.route_key));
+      if (!result.ok) console.error(`[auto:${x.guild_id}:${x.route_key}]`, result.reason);
     }
   } catch (e) { console.error("tickAuto:", e.message); }
 }
 
-async function listStatus(routeKey = null) {
-  const rs = routeKey ? await q("select * from auto_posts where route_key=?", [routeKey]) : await q("select * from auto_posts order by route_key");
+async function listStatus(routeKey = null, guildId = currentGuildId()) {
+  const rs = routeKey ? await q("select * from guild_auto_posts where guild_id=? and route_key=?", [guildId, routeKey]) : await q("select * from guild_auto_posts where guild_id=? order by route_key", [guildId]);
   const globalOn = (await getMeta("auto_global")) !== "0";
   if (routeKey && !rs.length) return `หมวดนี้ยังไม่ได้ตั้งค่าอัตโนมัติ · ระบบรวม ${globalOn ? "เปิด" : "ปิด"}`;
   const lines = rs.map(x => `${routeMap.get(x.route_key)?.name || x.route_key}\nสถานะ: ${x.enabled ? "เปิด" : "หยุด"} · ทุก ${num(x.interval_minutes)} นาที · ${x.delivery === "alert" ? "แจ้งเตือนเมื่อข้อมูลเปลี่ยน" : "แก้ไขกระดานเดิม"} · ${x.layout === "compact" ? "สรุปย่อ" : "รายละเอียด"}\nช่อง: ${x.channel_id ? `<#${x.channel_id}>` : "ใช้ช่องที่ผูกไว้"}\nอัปเดตล่าสุด: ${dateText(x.last_sent_at)} · ผล: ${clean(x.last_status || "ยังไม่ทำงาน", 40)}${x.last_error ? `\nข้อผิดพลาด: ${clean(x.last_error, 160)}` : ""}`);
@@ -267,10 +268,10 @@ export async function handle(i, say) {
   if (i.commandName === "broadcast") {
     if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบเท่านั้น");
     const route = i.options.getString("route"), title = clean(i.options.getString("title"), 180), message = clean(i.options.getString("message"), 1800);
-    const [target] = await q("select channel_id from channel_routes where route_key=?", [route]);
+    const [target] = await q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [i.guildId, route]);
     if (!target?.channel_id) return say("ยังไม่ได้ผูกช่องปลายทาง ใช้ `/channels set` ก่อน");
     const ch = await ctx.bot?.channels?.fetch(target.channel_id);
-    if (!ch?.isTextBased?.() || !ch.send) return say("ไม่พบช่องปลายทางหรือบอทไม่มีสิทธิ์ส่งข้อความ");
+    if (!ch?.isTextBased?.() || !ch.send || ch.guildId !== i.guildId) return say("ไม่พบช่องปลายทางใน Server นี้หรือบอทไม่มีสิทธิ์ส่งข้อความ");
     const msg = await ch.send({ embeds: [baseEmbed(title, message, COL.blue)], allowedMentions: { parse: [] } });
     await routeMessage("logs", { content: `ผู้ดูแล ${i.user.id} เผยแพร่ประกาศไปยัง ${route} · ข้อความ ${msg.id}` });
     return say(`เผยแพร่ประกาศไปยัง **${routeMap.get(route)?.name || route}** แล้ว <#${target.channel_id}>`);
@@ -285,7 +286,7 @@ export async function handle(i, say) {
   }
   if (sub === "status") {
     const route = i.options.getString("route");
-    return say({ embeds: [baseEmbed("สถานะกระดานอัตโนมัติ", await listStatus(route), COL.blue)] });
+    return say({ embeds: [baseEmbed("สถานะกระดานอัตโนมัติ", await listStatus(route, i.guildId), COL.blue)] });
   }
   if (sub === "preset") {
     const profile = i.options.getString("profile"), enabled = i.options.getBoolean("enabled");
@@ -294,18 +295,18 @@ export async function handle(i, say) {
       live: { announcements: 120, manual: 1440, rules: 1440, rates: 15, market: 15, converter: 1440, gold: 30, history: 30, economy_news: 30, world: 30, economic_events: 15, countries: 720, currencies: 720, unions: 720, applications: 15, community: 720, support: 15, feedback: 30, admin: 30, logs: 15, testing: 30 },
       quiet: { announcements: 720, manual: 1440, rules: 1440, rates: 120, market: 120, converter: 1440, gold: 120, history: 240, economy_news: 180, world: 180, economic_events: 120, countries: 1440, currencies: 1440, unions: 1440, applications: 120, community: 1440, support: 120, feedback: 240, admin: 240, logs: 120, testing: 240 },
     }[profile];
-    const mappings = new Map((await q("select route_key,channel_id from channel_routes")).map(x => [x.route_key, x.channel_id]));
+    const mappings = new Map((await q("select route_key,channel_id from guild_channel_routes where guild_id=?", [i.guildId])).map(x => [x.route_key, x.channel_id]));
     let configured = 0;
     const missing = [];
     for (const r of ROUTES) {
       const channelId = mappings.get(r.key);
       if (!channelId) { missing.push(r.name); continue; }
       const interval = intervals[r.key] || 60;
-      await q(`insert into auto_posts (route_key,enabled,channel_id,interval_minutes,layout,next_run_at,updated_by,updated_at)
-        values (?,?,?,?, 'detailed',case when ?=1 then datetime('now') else null end,?,datetime('now'))
-        on conflict(route_key) do update set enabled=excluded.enabled,channel_id=excluded.channel_id,interval_minutes=excluded.interval_minutes,
+      await q(`insert into guild_auto_posts (guild_id,route_key,enabled,channel_id,interval_minutes,layout,next_run_at,updated_by,updated_at)
+        values (?,?,?,?,?, 'detailed',case when ?=1 then datetime('now') else null end,?,datetime('now'))
+        on conflict(guild_id,route_key) do update set enabled=excluded.enabled,channel_id=excluded.channel_id,interval_minutes=excluded.interval_minutes,
         next_run_at=case when excluded.enabled=1 then datetime('now') else null end,updated_by=excluded.updated_by,updated_at=datetime('now')`,
-        [r.key, enabled ? 1 : 0, channelId, interval, enabled ? 1 : 0, i.user.id]);
+        [i.guildId, r.key, enabled ? 1 : 0, channelId, interval, enabled ? 1 : 0, i.user.id]);
       configured++;
     }
     const globalOn = (await getMeta("auto_global")) !== "0";
@@ -315,41 +316,41 @@ export async function handle(i, say) {
   if (sub === "configure") {
     const enabled = i.options.getBoolean("enabled"), interval = i.options.getInteger("interval") || 60;
     const ch = i.options.getChannel("channel"), layout = i.options.getString("layout") || "detailed", delivery = i.options.getString("delivery") || "board";
-    const mapped = ch?.id || (await q("select channel_id from channel_routes where route_key=?", [route]))[0]?.channel_id;
+    const mapped = ch?.id || (await q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [i.guildId, route]))[0]?.channel_id;
     if (!mapped) return say("ยังไม่ได้ผูกช่องสำหรับหมวดนี้ กรุณาใช้ `/channels set` หรือระบุ `channel` ในคำสั่งนี้");
-    await q(`insert into auto_posts (route_key,enabled,channel_id,interval_minutes,layout,delivery,next_run_at,updated_by,updated_at)
-      values (?,?,?,?,?,?,case when ?=1 then datetime('now') else null end,?,datetime('now'))
-      on conflict(route_key) do update set enabled=excluded.enabled,channel_id=excluded.channel_id,interval_minutes=excluded.interval_minutes,layout=excluded.layout,delivery=excluded.delivery,
+    await q(`insert into guild_auto_posts (guild_id,route_key,enabled,channel_id,interval_minutes,layout,delivery,next_run_at,updated_by,updated_at)
+      values (?,?,?,?,?,?,?,?,?,datetime('now'))
+      on conflict(guild_id,route_key) do update set enabled=excluded.enabled,channel_id=excluded.channel_id,interval_minutes=excluded.interval_minutes,layout=excluded.layout,delivery=excluded.delivery,
       next_run_at=case when excluded.enabled=1 then datetime('now') else null end,updated_by=excluded.updated_by,updated_at=datetime('now')`,
-      [route, enabled ? 1 : 0, mapped, interval, layout, delivery, enabled ? 1 : 0, i.user.id]);
+      [i.guildId, route, enabled ? 1 : 0, mapped, interval, layout, delivery, enabled ? 1 : 0, i.user.id]);
     if (!enabled) return say(`บันทึกการตั้งค่าแล้ว · ปิดการอัปเดตอัตโนมัติของ **${routeMap.get(route)?.name || route}** · ช่อง <#${mapped}>`);
-    const result = await publish(route, { force: true });
+    const result = await publish(i.guildId, route, { force: true });
     return say(result.ok ? `เปิดกระดานอัตโนมัติแล้ว · **${routeMap.get(route)?.name || route}** · <#${mapped}> · อัปเดตทุก ${interval} นาที · ${delivery === "board" ? "แก้ไขกระดานเดิม" : "ส่งแจ้งเตือนเมื่อข้อมูลเปลี่ยน"}` : `บันทึกการตั้งค่าแล้ว แต่ส่งกระดานไม่สำเร็จ: ${result.reason}`);
   }
   if (sub === "run") {
-    const result = await publish(route, { force: true });
+    const result = await publish(i.guildId, route, { force: true });
     return say(result.ok ? `อัปเดตกระดาน **${routeMap.get(route)?.name || route}** เรียบร้อยแล้ว <#${result.channelId}>` : `อัปเดตไม่สำเร็จ: ${result.reason}`);
   }
   if (sub === "pause" || sub === "resume") {
     const on = sub === "resume";
-    const [exists] = await q("select route_key from auto_posts where route_key=?", [route]);
+    const [exists] = await q("select route_key from guild_auto_posts where guild_id=? and route_key=?", [i.guildId, route]);
     if (!exists) return say("หมวดนี้ยังไม่ได้ตั้งค่า ใช้ `/auto configure` ก่อน");
-    await q("update auto_posts set enabled=?,next_run_at=case when ?=1 then datetime('now') else null end,updated_by=?,updated_at=datetime('now') where route_key=?", [on ? 1 : 0, on ? 1 : 0, i.user.id, route]);
+    await q("update guild_auto_posts set enabled=?,next_run_at=case when ?=1 then datetime('now') else null end,updated_by=?,updated_at=datetime('now') where guild_id=? and route_key=?", [on ? 1 : 0, on ? 1 : 0, i.user.id, i.guildId, route]);
     return say(`${on ? "เปิด" : "หยุด"}การอัปเดตอัตโนมัติของ **${routeMap.get(route)?.name || route}** แล้ว`);
   }
   if (sub === "remove") {
-    await q("delete from auto_posts where route_key=?", [route]);
+    await q("delete from guild_auto_posts where guild_id=? and route_key=?", [i.guildId, route]);
     return say(`ลบการตั้งค่าอัตโนมัติของ **${routeMap.get(route)?.name || route}** แล้ว (ข้อความเดิมใน Discord จะยังคงอยู่)`);
   }
   if (sub === "clear") {
-    const [cfg] = await q("select * from auto_posts where route_key=?", [route]);
+    const [cfg] = await q("select * from guild_auto_posts where guild_id=? and route_key=?", [i.guildId, route]);
     if (!cfg?.message_id) return say("ไม่พบข้อความกระดานอัตโนมัติที่บันทึกไว้");
     try {
-      const ch = await resolveChannel(route, cfg.channel_id);
+      const ch = await resolveChannel(i.guildId, route, cfg.channel_id);
       const msg = await ch.messages.fetch(cfg.message_id);
       if (msg.author?.id === ctx.bot?.user?.id) await msg.delete();
     } catch { /* already deleted or channel unavailable */ }
-    await q("update auto_posts set enabled=0,message_id=null,last_status='cleared',last_sent_at=null,next_run_at=null,updated_at=datetime('now') where route_key=?", [route]);
+    await q("update guild_auto_posts set enabled=0,message_id=null,last_status='cleared',last_sent_at=null,next_run_at=null,updated_at=datetime('now') where guild_id=? and route_key=?", [i.guildId, route]);
     return say(`ปิดการทำงานอัตโนมัติและลบข้อความล่าสุดของ **${routeMap.get(route)?.name || route}** แล้ว (ข้อความแจ้งเตือนเก่าที่ส่งไว้ก่อนหน้ายังคงเป็นประวัติ)`);
   }
   return false;

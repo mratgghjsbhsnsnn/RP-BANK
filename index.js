@@ -3,7 +3,7 @@ import crypto from "crypto";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
-import { ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage } from "./lib.js";
+import { ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage, withGuildContext } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild } from "./chatfilter.js";
 import * as economy from "./economy.js";
@@ -361,22 +361,28 @@ async function ensureDaily() {
     console.log("วิเคราะห์อัตโนมัติ:", r.n, "สกุลเงิน ล้มเหลว", r.failed);
     roles.autoSyncAll();
     const dailyReport = { embeds: [reportEmbed(r, half === "12" ? "ประจำวัน (รอบ 12:00 น.)" : "ประจำวัน (รอบเที่ยงคืน)")] };
-    await announce(dailyReport);
-    await routeMessage("market", dailyReport);
-    await routeMessage("rates", dailyReport);
-    await routeMessage("history", dailyReport);
-    await routeMessage("logs", { content: `รอบวิเคราะห์ ${r.run?.id || "-"} เสร็จสิ้น · เปลี่ยนแปลง ${r.changes?.length || 0} สกุลเงิน · ข้อความที่รวบรวม ${r.events || 0} · ข้อผิดพลาด ${r.failed || 0}` });
-    if (r.world) {
-      const worldPost = { embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("สรุปสถานการณ์โลกล่าสุด")
-        .setDescription(r.world).setFooter(foot()).setTimestamp()] };
-      await routeMessage("world", worldPost);
-    }
+    const worldPost = r.world ? { embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("สรุปสถานการณ์โลกล่าสุด")
+      .setDescription(r.world).setFooter(foot()).setTimestamp()] } : null;
+    let newsPost = null;
     if (r.issues?.length) {
       const issueLines = r.issues.slice(0, 12).map(x => `**${x.headline || "ประเด็นเศรษฐกิจ"}** · ${(x.affected || []).join(", ") || "ผลกระทบทางอ้อม"}\n${String(x.detail || "").slice(0, 180)}`);
-      const newsPost = { embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("สรุปข่าวเศรษฐกิจจากรอบวิเคราะห์")
+      newsPost = { embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("สรุปข่าวเศรษฐกิจจากรอบวิเคราะห์")
         .setDescription(issueLines.join("\n\n").slice(0, 3800)).setFooter(foot()).setTimestamp()] };
-      await routeMessage("economy_news", newsPost);
-      await routeMessage("economic_events", newsPost);
+    }
+    // กระจายรายงานไปยังช่องที่แต่ละ Server ตั้งค่าไว้ โดยไม่ส่งข้าม Server
+    for (const guild of bot.guilds.cache.values()) {
+      await withGuildContext(guild.id, async () => {
+        await announce(dailyReport);
+        await routeMessage("market", dailyReport);
+        await routeMessage("rates", dailyReport);
+        await routeMessage("history", dailyReport);
+        await routeMessage("logs", { content: `รอบวิเคราะห์ ${r.run?.id || "-"} เสร็จสิ้น · เปลี่ยนแปลง ${r.changes?.length || 0} สกุลเงิน · ข้อความที่รวบรวม ${r.events || 0} · ข้อผิดพลาด ${r.failed || 0}` });
+        if (worldPost) await routeMessage("world", worldPost);
+        if (newsPost) {
+          await routeMessage("economy_news", newsPost);
+          await routeMessage("economic_events", newsPost);
+        }
+      });
     }
     notifyChanges(r.changes);
   } catch (e) { console.error("ensureDaily:", e.message); }
@@ -460,13 +466,17 @@ async function createOffer(c) {
   const [ev] = await q("select * from awb_events where code=? order by id desc limit 1", [c.code]);
   const payload = await offerPayload(ev, c);
   if (await dm(c.owner_id, payload)) return "dm";
-  try {
-    const id = await getMeta("announce");
-    if (id) {
-      await (await bot.channels.fetch(id)).send({ content: `<@${c.owner_id}> ขอแจ้งข้อเสนอเหตุการณ์สำหรับสกุลเงิน ${c.code}`, ...payload, allowedMentions: { users: [c.owner_id] } });
-      return "channel";
-    }
-  } catch (err) { console.error("offer channel:", err.message); }
+  // หากส่ง DM ไม่ได้ ให้แจ้งเฉพาะ Server ที่เจ้าของสกุลเงินเป็นสมาชิกอยู่
+  for (const guild of bot.guilds.cache.values()) {
+    const member = await guild.members.fetch(c.owner_id).catch(() => null);
+    if (!member) continue;
+    const sent = await withGuildContext(guild.id, () => announce({
+      content: `<@${c.owner_id}> ขอแจ้งข้อเสนอเหตุการณ์สำหรับสกุลเงิน ${c.code}`,
+      ...payload,
+      allowedMentions: { users: [c.owner_id] },
+    }));
+    if (sent) return "channel";
+  }
   return "none";
 }
 
@@ -678,7 +688,7 @@ async function onCommand(i) {
   if ((ADMIN_CMDS.has(n) || (n === "audit" && sub !== "code")) && !i.memberPermissions?.has(ADMIN)) return i.reply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ", ...eph });
   const required = await community.requiredRoute(i);
   if (required) {
-    const [dest] = await q("select channel_id from channel_routes where route_key=?", [required]);
+    const [dest] = await q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [i.guildId, required]);
     if (dest?.channel_id && dest.channel_id !== i.channelId) return i.reply({ content: `คำสั่งนี้ใช้ในช่อง <#${dest.channel_id}> เพื่อให้ข้อมูลอยู่ในหมวดที่ถูกต้อง`, ...eph });
   }
   await i.deferReply(EPH.has(n) || (n === "union" && union.isEph(i)) ? eph : {});
@@ -848,7 +858,8 @@ async function onCommand(i) {
       const r = await runAnalysis("m:" + Date.now(), "manual");
       if (r.skipped) return say("ไม่มีรอบการวิเคราะห์ที่ต้องดำเนินการ");
       const emb = reportEmbed(r, "วิเคราะห์เร่งด่วนโดยผู้ดูแลระบบ");
-      if (i.channelId !== (await getMeta("announce"))) announce({ embeds: [emb] });
+      const [announceRoute] = await q("select channel_id from guild_channel_routes where guild_id=? and route_key='announcements'", [i.guildId]);
+      if (i.channelId !== announceRoute?.channel_id) await announce({ embeds: [emb] });
       notifyChanges(r.changes);
       return say({ embeds: [emb] });
     }
@@ -943,13 +954,20 @@ async function onCommand(i) {
     }
     if (n === "announce") {
       const ch = i.options.getChannel("channel");
-      if (!ch) { await q("delete from meta where k='announce'"); return say("ยกเลิกการกำหนดช่องประกาศเรียบร้อยแล้ว"); }
+      if (!ch) {
+        await q("delete from guild_channel_routes where guild_id=? and route_key='announcements'", [i.guildId]);
+        return say("ยกเลิกการกำหนดช่องประกาศของ Server นี้เรียบร้อยแล้ว");
+      }
+      if (ch.guildId !== i.guildId) return say("กรุณาเลือกช่องที่อยู่ใน Server นี้เท่านั้น");
       try {
-        await (await i.guild.channels.fetch(ch.id)).send({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("ช่องประกาศ AWB พร้อมใช้งาน")
+        await ch.send({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("ช่องประกาศ AWB พร้อมใช้งาน")
           .setDescription("ประกาศเหตุการณ์และรายงานภาวะตลาดประจำวันจะเผยแพร่ในช่องนี้").setFooter(foot())] });
       } catch { return say(`ไม่สามารถส่งข้อความในช่อง <#${ch.id}> ได้ กรุณาให้บทบาทของบอทมีสิทธิ์ View Channel, Send Messages และ Embed Links เฉพาะช่องนี้ แล้วดำเนินการใหม่อีกครั้ง`); }
-      await setMeta("announce", ch.id);
-      return say(`กำหนดช่องประกาศเป็น <#${ch.id}> เรียบร้อยแล้ว`);
+      await q(`insert into guild_channel_routes (guild_id,route_key,channel_id,updated_by,updated_at)
+        values (?, 'announcements', ?, ?, datetime('now'))
+        on conflict(guild_id,route_key) do update set channel_id=excluded.channel_id,updated_by=excluded.updated_by,updated_at=datetime('now')`,
+        [i.guildId, ch.id, i.user.id]);
+      return say(`กำหนดช่องประกาศของ Server นี้เป็น <#${ch.id}> เรียบร้อยแล้ว`);
     }
     if (n === "event") {
       if (sub === "toggle") {
@@ -958,11 +976,12 @@ async function onCommand(i) {
         return say(on ? "เปิดระบบสุ่มเหตุการณ์เรียบร้อยแล้ว" : "ปิดระบบสุ่มเหตุการณ์เรียบร้อยแล้ว (ข้อเสนอที่ส่งไปแล้วยังสามารถตอบรับได้)");
       }
       if (sub === "status") {
-        const on = (await getMeta("events_on")) !== "0", ann = await getMeta("announce");
+        const on = (await getMeta("events_on")) !== "0";
+        const [ann] = await q("select channel_id from guild_channel_routes where guild_id=? and route_key='announcements'", [i.guildId]);
         const st = await q("select status,count(*) as n from awb_events group by status");
         const g = s => st.find(x => x.status === s)?.n || 0;
         return say({ embeds: [new EmbedBuilder().setColor(on ? COL.up : COL.gray).setTitle("สถานะระบบเหตุการณ์")
-          .setDescription(`สถานะระบบ: **${on ? "เปิดใช้งาน" : "ปิดใช้งาน"}** · ความถี่เฉลี่ย 1 ข้อเสนอต่อสกุลเงินในทุก ๆ ${EVENT_DAYS} วัน\nช่องประกาศ: ${ann ? `<#${ann}>` : "ยังไม่ได้กำหนด (คำสั่ง /announce)"}`)
+          .setDescription(`สถานะระบบ: **${on ? "เปิดใช้งาน" : "ปิดใช้งาน"}** · ความถี่เฉลี่ย 1 ข้อเสนอต่อสกุลเงินในทุก ๆ ${EVENT_DAYS} วัน\nช่องประกาศ: ${ann?.channel_id ? `<#${ann.channel_id}>` : "ยังไม่ได้กำหนด (คำสั่ง /announce)"}`)
           .addFields({ name: "สถิติข้อเสนอทั้งหมด", value: `ยอมรับ ${g("accepted")} · ปฏิเสธ ${g("declined")} · สิ้นสุดระยะเวลา ${g("expired")} · รอตอบรับ ${g("pending")}` })
           .setImage(statURL(g("accepted"), g("declined"), g("expired"))).setFooter(foot())] });
       }
@@ -978,16 +997,16 @@ async function onCommand(i) {
     }
     if (n === "watch") {
       if (sub === "list") {
-        const rs = await q("select id,kind,mode from watch_channels order by kind desc");
+        const rs = await q("select id,kind,mode from watch_channels where guild_id=? order by kind desc", [i.guildId]);
         if (!rs.length) return say("ยังไม่ได้กำหนดห้องที่ระบบใช้เป็นแหล่งข้อมูล ใช้คำสั่ง /watch add เพื่อเริ่มต้น");
         const f = m => rs.filter(r => r.mode === m).map(r => `${r.kind === "category" ? "หมวดหมู่" : "ห้อง"} <#${r.id}>`).join("\n") || "-";
         return say(`**รายการที่ระบบอ่านข้อมูล**\n${f("watch")}\n\n**รายการที่ยกเว้น**\n${f("ignore")}`);
       }
       const ch = await i.guild.channels.fetch(i.options.getChannel("channel").id);
       const kind = ch.type === ChannelType.GuildCategory ? "category" : "channel";
-      if (sub === "remove") { await q("delete from watch_channels where id=?", [ch.id]); await loadWatch(); return say(`นำ <#${ch.id}> ออกจากรายการเรียบร้อยแล้ว`); }
+      if (sub === "remove") { await q("delete from watch_channels where id=? and guild_id=?", [ch.id, i.guildId]); await loadWatch(); return say(`นำ <#${ch.id}> ออกจากรายการเรียบร้อยแล้ว`); }
       const mode = sub === "add" ? "watch" : "ignore";
-      await q("insert or replace into watch_channels (id,name,kind,mode,added_by) values (?,?,?,?,?)", [ch.id, ch.name, kind, mode, i.user.id]);
+      await q("insert or replace into watch_channels (id,name,kind,mode,added_by,guild_id) values (?,?,?,?,?,?)", [ch.id, ch.name, kind, mode, i.user.id, i.guildId]);
       await loadWatch();
       let warn = "";
       if (mode === "watch") {
@@ -1010,37 +1029,122 @@ bot = new Client({
 
 ctx.bot = bot;
 
+let guildSetupReady = false;
+const pendingGuildSetup = new Map();
+
+async function migrateLegacyGuildSettings() {
+  if ((await getMeta("multi_guild_settings_migrated_v1").catch(() => null)) === "1") return;
+  // ย้ายค่าตั้งค่าเดิมโดยดู Guild จาก Channel/Role ID จริง ไม่เดา GUILD_ID
+  const legacyWatch = await q("select id from watch_channels where guild_id is null").catch(() => []);
+  for (const row of legacyWatch) {
+    const channel = await bot.channels.fetch(row.id).catch(() => null);
+    if (channel?.guildId) await q("update watch_channels set guild_id=? where id=? and guild_id is null", [channel.guildId, row.id]);
+  }
+  const legacyAnnounceId = await getMeta("announce").catch(() => null);
+  if (legacyAnnounceId) {
+    const channel = await bot.channels.fetch(legacyAnnounceId).catch(() => null);
+    if (channel?.guildId) {
+      await q(`insert or ignore into guild_channel_routes (guild_id,route_key,channel_id,updated_by,updated_at)
+        values (?, 'announcements', ?, 'legacy', datetime('now'))`, [channel.guildId, channel.id]);
+    }
+  }
+
+  const oldRoutes = await q("select route_key,channel_id,updated_by,updated_at from channel_routes").catch(() => []);
+  for (const row of oldRoutes) {
+    const channel = await bot.channels.fetch(row.channel_id).catch(() => null);
+    if (!channel?.guildId) continue;
+    await q(`insert or ignore into guild_channel_routes (guild_id,route_key,channel_id,updated_by,updated_at)
+      values (?,?,?,?,?)`, [channel.guildId, row.route_key, row.channel_id, row.updated_by || "legacy", row.updated_at || null]);
+  }
+
+  const oldPosts = await q("select * from auto_posts").catch(() => []);
+  for (const row of oldPosts) {
+    let channelId = row.channel_id;
+    if (!channelId) channelId = oldRoutes.find(x => x.route_key === row.route_key)?.channel_id || null;
+    if (!channelId) continue;
+    const channel = await bot.channels.fetch(channelId).catch(() => null);
+    if (!channel?.guildId) continue;
+    await q(`insert or ignore into guild_auto_posts
+      (guild_id,route_key,enabled,channel_id,interval_minutes,layout,delivery,last_fingerprint,message_id,last_sent_at,next_run_at,last_status,last_error,updated_by,updated_at)
+      values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, [channel.guildId, row.route_key, row.enabled ?? 0, channelId,
+      row.interval_minutes ?? 60, row.layout || "detailed", row.delivery || "board", row.last_fingerprint || null,
+      row.message_id || null, row.last_sent_at || null, row.next_run_at || null, row.last_status || null,
+      row.last_error || null, row.updated_by || null, row.updated_at || null]);
+  }
+
+  const oldRoles = await q("select code,kind,role_id from currency_roles").catch(() => []);
+  for (const row of oldRoles) {
+    if (!(await q("select 1 as ok from currencies where code=?", [row.code]))[0]) continue;
+    let ownerGuild = null;
+    for (const guild of bot.guilds.cache.values()) {
+      const role = guild.roles.cache.get(row.role_id) || await guild.roles.fetch(row.role_id).catch(() => null);
+      if (role) { ownerGuild = guild; break; }
+    }
+    if (!ownerGuild) continue;
+    await q("insert or ignore into guild_currency_roles (guild_id,code,kind,role_id) values (?,?,?,?)",
+      [ownerGuild.id, row.code, row.kind, row.role_id]);
+    const grants = await q("select user_id from role_grants where code=? and kind=?", [row.code, row.kind]);
+    for (const grant of grants) await q("insert or ignore into guild_role_grants (guild_id,code,kind,user_id) values (?,?,?,?)",
+      [ownerGuild.id, row.code, row.kind, grant.user_id]);
+  }
+  await setMeta("multi_guild_settings_migrated_v1", "1");
+}
+
+async function setupGuild(guild) {
+  try {
+    const json = commands.map(c => c.toJSON());
+    const hash = crypto.createHash("sha1").update(JSON.stringify(json)).digest("hex");
+    const key = `cmd_hash:${guild.id}`;
+    if ((await getMeta(key).catch(() => null)) !== hash) {
+      await guild.commands.set(json);
+      await setMeta(key, hash).catch(() => {});
+    }
+    const binding = await community.autoBindChannels(guild);
+    console.log(`Server พร้อมใช้งาน: ${guild.name} (${guild.id}) · ลงทะเบียน ${json.length} คำสั่ง · ผูกช่อง ${binding.bound} · เพิ่มแหล่งวิเคราะห์ ${binding.watched}`);
+  } catch (e) {
+    console.error(`ตั้งค่า Server ${guild.id} ไม่สำเร็จ:`, e.message);
+  }
+}
+
+bot.on(Events.GuildCreate, guild => {
+  if (!guildSetupReady) { pendingGuildSetup.set(guild.id, guild); return; }
+  setupGuild(guild).catch(e => console.error(`GuildCreate ${guild.id}:`, e.message));
+});
+
 bot.once(Events.ClientReady, async () => {
   try {
-    for (const g of bot.guilds.cache.values()) if (g.id !== E.GUILD_ID) g.leave();
-    const g = await bot.guilds.fetch(E.GUILD_ID);
-    const json = commands.map(c => c.toJSON());
-    const h = crypto.createHash("sha1").update(JSON.stringify(json)).digest("hex");
-    if ((await getMeta("cmd_hash").catch(() => null)) !== h) { await g.commands.set(json); await setMeta("cmd_hash", h).catch(() => {}); }
-    console.log("ลงทะเบียนคำสั่งแล้ว:", json.length);
-  } catch (e) { console.error("ลงทะเบียนคำสั่งไม่สำเร็จ:", e.message); }
-  try {
     await ensureSchema();
+    await migrateLegacyGuildSettings();
+  } catch (e) { console.error("เตรียมฐานข้อมูล/ย้ายค่าตั้งค่า Server ไม่สำเร็จ:", e.message); }
+
+  for (const guild of bot.guilds.cache.values()) await setupGuild(guild);
+  for (const guild of pendingGuildSetup.values()) await setupGuild(guild);
+  pendingGuildSetup.clear();
+  guildSetupReady = true;
+
+  try {
     if ((await getMeta("economic_engine_reconciled_v6")) !== "1") {
       const repair = await economy.reconcileEconomicState();
       await setMeta("economic_engine_reconciled_v6", "1");
       console.log(`ซ่อมบัญชีเศรษฐกิจรุ่น 6: ตรวจ ${repair.checked} สกุล ปรับ ${repair.corrected} สกุล ใช้ analysis log เป็นฐานสำรอง ${repair.analysisAnchors} สกุล ไม่มีหลักฐานเพียงพอ ${repair.missingHistory} สกุล กู้รายการที่ขาด ${repair.recoveredUnlogged} รายการ สร้างผลคงค้างจาก AWB ${repair.eventsBackfilled} / วิเคราะห์ ${repair.analysesBackfilled} รายการ (active ${repair.activeShocks}/${repair.totalShocks})`);
     }
     await gold.syncGold(true).catch(e => console.error("gold:", e.message));
-    const guildForRoutes = await bot.guilds.fetch(E.GUILD_ID);
-    const binding = await community.autoBindChannels(guildForRoutes);
-    console.log(`ผูกช่องอัตโนมัติ ${binding.bound} ช่อง · เพิ่มแหล่งวิเคราะห์ ${binding.watched} ช่อง`);
-  } catch (e) { console.error("สร้างตาราง/ตรวจบัญชีอัตราไม่สำเร็จ:", e.message); }
+  } catch (e) { console.error("ตรวจบัญชีอัตราไม่สำเร็จ:", e.message); }
   try {
     await loadWatch();
-    console.log(`พร้อมใช้งาน: ${bot.user.tag} | ห้องที่อ่าน ${watch.size} | ยกเว้น ${ignore.size}`);
+    console.log(`พร้อมใช้งาน: ${bot.user.tag} | Server ${bot.guilds.cache.size} แห่ง | ห้องที่อ่าน ${watch.size} | ยกเว้น ${ignore.size}`);
   } catch (e) { console.error("เชื่อมฐานข้อมูลไม่สำเร็จ:", e.message); }
   setTimeout(ensureDaily, 45000);
-  setTimeout(roles.autoSyncAll, 60000);                        // ให้ยศย้อนหลังครบทุกสกุลเงินเองเมื่อบอทเริ่มทำงาน
+  setTimeout(roles.autoSyncAll, 60000);
   setTimeout(tickEvents, 90000);
 });
-bot.on(Events.GuildCreate, g => { if (g.id !== E.GUILD_ID) g.leave(); });
-bot.on(Events.ChannelDelete, ch => { q("delete from watch_channels where id=?", [ch.id]).then(loadWatch).catch(() => {}); });
+bot.on(Events.ChannelDelete, ch => {
+  Promise.all([
+    q("delete from watch_channels where id=?", [ch.id]),
+    q("delete from guild_channel_routes where channel_id=?", [ch.id]),
+    q("update guild_auto_posts set enabled=0,channel_id=null,next_run_at=null,last_status='channel_deleted',updated_at=datetime('now') where channel_id=?", [ch.id]),
+  ]).then(loadWatch).catch(() => {});
+});
 
 const tracked = new Map();
 async function isTracked(id) {
@@ -1050,7 +1154,7 @@ async function isTracked(id) {
   return ok;
 }
 bot.on(Events.MessageCreate, m => {
-  if (m.guildId !== E.GUILD_ID || m.author.id === bot.user.id) return;
+  if (!m.guildId || m.author.id === bot.user.id) return;
   if (m.author.bot && E.READ_BOTS !== "true") return;
   const text = m.cleanContent?.trim();
   if (!text || !isWatched(m)) return;
@@ -1071,22 +1175,22 @@ for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRe
   });
 }
 
-bot.on(Events.InteractionCreate, async i => {
+bot.on(Events.InteractionCreate, i => withGuildContext(i.guildId, async () => {
   try {
     if (i.isButton()) {
       const [kind, act, arg] = i.customId.split(":");
       if (kind === "ev") return await onEventButton(i, act, arg);
-      if (kind === "ct" && (i.guildId === E.GUILD_ID || !i.guildId)) return await onContract(i, act, arg);
+      if (kind === "ct") return await onContract(i, act, arg);
       return;
     }
-    if (i.isAutocomplete?.()) { if (i.guildId === E.GUILD_ID) await acHandler(i); return; }
-    if (!i.isChatInputCommand() || i.guildId !== E.GUILD_ID) return;
+    if (i.isAutocomplete?.()) { await acHandler(i); return; }
+    if (!i.isChatInputCommand() || !i.guildId) return;
     await onCommand(i);
   } catch (e) {
     console.error("interaction:", e.message);
     if (i.isButton?.()) i.followUp({ content: "ระบบไม่สามารถดำเนินการได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง หรือแจ้งผู้ดูแลระบบ", ...eph }).catch(() => {});
   }
-});
+}));
 
 cron.schedule("0 0,12 * * *", ensureDaily, { timezone: TZN });     // วันละ 2 รอบ: 12:00 น. และเที่ยงคืน
 setInterval(ensureDaily, 3600000);

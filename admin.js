@@ -14,7 +14,7 @@ const chunk = async (st, n = 40) => { for (let k = 0; k < st.length; k += n) awa
 
 // ---------- ลบสกุลเงินพร้อมข้อมูลที่เกี่ยวข้องทั้งหมด ----------
 export async function purgeCurrency(code) {
-  await deleteCurrencyRoles(code);                         // ลบยศใน Discord และบันทึกยศก่อน
+  await deleteCurrencyRoles(code, { allGuilds: true }); // ลบยศในทุก Server เพราะสกุลเงินอยู่ในทะเบียนกลาง
   const C = sq(code);
   await q([
     `delete from currencies where code=${C};`, `delete from rate_history where code=${C};`, `delete from analysis_log where code=${C};`, `delete from event_remedy_log where code=${C};`,
@@ -164,17 +164,17 @@ export async function handle(i, say, deps) {
     if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
     if (sub === "set") {
       const key = i.options.getString("route"), ch = i.options.getChannel("channel");
-      await q("insert or replace into channel_routes (route_key,channel_id,updated_by,updated_at) values (?,?,?,datetime('now'))", [key, ch.id, uid]);
+      await q("insert into guild_channel_routes (guild_id,route_key,channel_id,updated_by,updated_at) values (?,?,?, ?,datetime('now')) on conflict(guild_id,route_key) do update set channel_id=excluded.channel_id,updated_by=excluded.updated_by,updated_at=datetime('now')", [i.guildId, key, ch.id, uid]);
       await routeMessage("logs", { content: `ผู้ดูแล ${uid} กำหนดช่อง ${ROUTES.find(x => x.key === key)?.name || key} เป็น <#${ch.id}>` });
       return say(`กำหนดช่อง ${ROUTES.find(x => x.key === key)?.name || key} เป็น <#${ch.id}> เรียบร้อยแล้ว`);
     }
     if (sub === "clear") {
       const key = i.options.getString("route");
-      await q("delete from channel_routes where route_key=?", [key]);
+      await q("delete from guild_channel_routes where guild_id=? and route_key=?", [i.guildId, key]);
       return say(`ยกเลิกการผูกช่อง ${ROUTES.find(x => x.key === key)?.name || key} แล้ว`);
     }
     if (sub === "list") {
-      const rs = await q("select route_key,channel_id,updated_by,updated_at from channel_routes order by route_key");
+      const rs = await q("select route_key,channel_id,updated_by,updated_at from guild_channel_routes where guild_id=? order by route_key", [i.guildId]);
       const lines = rs.map(x => `${ROUTES.find(r => r.key === x.route_key)?.name || x.route_key} · <#${x.channel_id}>${x.updated_by === "auto" ? " · เชื่อมอัตโนมัติ" : ""}`);
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("ช่อง Discord ที่เชื่อมต่อกับระบบ AWB")
         .setDescription(lines.join("\n").slice(0, 3900) || "ยังไม่มีการผูกช่อง ระบบจะพยายามตรวจจับชื่อช่องอีกครั้งเมื่อบอทเริ่มทำงาน")
@@ -220,7 +220,7 @@ export async function handle(i, say, deps) {
     for (const [f, o, v] of ch) st.push(`insert into edit_log (code,by_id,field,old_v,new_v) values (${T},${sq(uid)},${sq(f)},${sq(o ?? "")},${sq(v)});`);
     if (ch.some(x => x[0] === "code")) {
       const N = sq(nc);
-      st.unshift(...["currencies", "rate_history", "analysis_log", "representatives", "contracts", "awb_events", "gold_state", "gold_log", "alerts", "edit_log", "currency_roles", "role_grants", "event_remedy_log"].map(t => `update ${t} set code=${N} where code=${O};`),
+      st.unshift(...["currencies", "rate_history", "analysis_log", "representatives", "contracts", "awb_events", "gold_state", "gold_log", "alerts", "edit_log", "currency_roles", "role_grants", "guild_currency_roles", "guild_role_grants", "event_remedy_log"].map(t => `update ${t} set code=${N} where code=${O};`),
         `update unions set code=${N} where code=${O};`, `update union_proposals set union_code=${N} where union_code=${O};`,
         `update union_members set union_code=${N} where union_code=${O};`, `update union_members set member_code=${N} where member_code=${O};`,
         `update meta set v=replace(v, ${sq('"' + c.code + '"')}, ${sq('"' + nc + '"')}) where k='issues_ongoing';`);

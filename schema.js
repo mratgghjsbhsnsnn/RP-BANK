@@ -163,6 +163,57 @@ export const SCHEMA = [
      updated_by text,
      updated_at text default (datetime('now'))
    );`,
+  // Multi-server settings: each Discord guild owns its own routing and scheduled boards.
+  `create table if not exists watch_channels (
+     id text primary key,
+     name text,
+     kind text default 'channel',
+     mode text not null,
+     added_by text,
+     guild_id text
+   );`,
+  `create table if not exists guild_channel_routes (
+     guild_id text not null,
+     route_key text not null,
+     channel_id text not null,
+     updated_by text,
+     updated_at text default (datetime('now')),
+     primary key (guild_id, route_key)
+   );`,
+  `create index if not exists ix_gcr_channel on guild_channel_routes(channel_id);`,
+  `create table if not exists guild_auto_posts (
+     guild_id text not null,
+     route_key text not null,
+     enabled integer not null default 0,
+     channel_id text,
+     interval_minutes integer not null default 60,
+     layout text not null default 'detailed',
+     delivery text not null default 'board',
+     last_fingerprint text,
+     message_id text,
+     last_sent_at text,
+     next_run_at text,
+     last_status text,
+     last_error text,
+     updated_by text,
+     updated_at text default (datetime('now')),
+     primary key (guild_id, route_key)
+   );`,
+  `create index if not exists ix_guild_auto_due on guild_auto_posts(enabled,next_run_at);`,
+  `create table if not exists guild_currency_roles (
+     guild_id text not null,
+     code text not null,
+     kind text not null,
+     role_id text not null,
+     primary key (guild_id, code, kind)
+   );`,
+  `create table if not exists guild_role_grants (
+     guild_id text not null,
+     code text not null,
+     kind text not null,
+     user_id text not null,
+     primary key (guild_id, code, kind, user_id)
+   );`,
   // ระบบคำร้อง/ข้อเสนอ, ศูนย์ช่วยเหลือ และข้อเสนอแนะ
   `create table if not exists bank_requests (
      id integer primary key autoincrement,
@@ -249,6 +300,8 @@ export async function ensureSchema() {
   }
 
   for (const s of SCHEMA) await q(s);
+  const watchCols = new Set((await q("select name from pragma_table_info('watch_channels')")).map(x => x.name));
+  if (watchCols.size && !watchCols.has("guild_id")) await q("alter table watch_channels add column guild_id text");
   const autoCols = new Set((await q("select name from pragma_table_info('auto_posts')")).map(x => x.name));
   if (!autoCols.has("delivery")) await q("alter table auto_posts add column delivery text not null default 'board'");
   if (!autoCols.has("last_fingerprint")) await q("alter table auto_posts add column last_fingerprint text");

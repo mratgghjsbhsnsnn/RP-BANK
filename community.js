@@ -44,7 +44,7 @@ export async function autoBindChannels(guild) {
   const all = await guild.channels.fetch();
   const textChannels = [...all.values()].filter(c => c && [ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(c.type));
   let bound = 0, watched = 0;
-  const configured = new Map((await q("select route_key,channel_id,updated_by from channel_routes")).map(x => [x.route_key, x]));
+  const configured = new Map((await q("select route_key,channel_id,updated_by from guild_channel_routes where guild_id=?", [guild.id])).map(x => [x.route_key, x]));
   const availableIds = new Set(textChannels.map(c => c.id));
   for (const r of ROUTES) {
     const current = configured.get(r.key);
@@ -53,14 +53,14 @@ export async function autoBindChannels(guild) {
     const aliases = r.aliases.map(normName);
     const ch = textChannels.find(c => aliases.some(a => normName(c.name) === a || normName(c.name).includes(a)));
     if (!ch) continue;
-    await q("insert or replace into channel_routes (route_key,channel_id,updated_by,updated_at) values (?,?, 'auto',datetime('now'))", [r.key, ch.id]);
+    await q("insert into guild_channel_routes (guild_id,route_key,channel_id,updated_by,updated_at) values (?,?,?,'auto',datetime('now')) on conflict(guild_id,route_key) do update set channel_id=excluded.channel_id,updated_by='auto',updated_at=datetime('now')", [guild.id, r.key, ch.id]);
     bound++;
   }
   // ห้องข่าว/สถานการณ์เป็นแหล่งข้อมูลสำหรับการวิเคราะห์โดยอัตโนมัติ
   for (const alias of ["ข่าวเศรษฐกิจ", "สถานการณ์โลก", "เหตุการณ์ทางเศรษฐกิจ"]) {
     const ch = textChannels.find(c => normName(c.name).includes(normName(alias)));
     if (!ch) continue;
-    await q("insert or ignore into watch_channels (id,name,kind,mode,added_by) values (?,?, 'channel','watch','auto')", [ch.id, ch.name]);
+    await q("insert or ignore into watch_channels (id,name,kind,mode,added_by,guild_id) values (?,?, 'channel','watch','auto',?)", [ch.id, ch.name, guild.id]);
     watched++;
   }
   return { bound, watched };
