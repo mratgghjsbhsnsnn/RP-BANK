@@ -8,7 +8,7 @@
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { queueSync } from "./roles.js";
 import { E, q, sq, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, MAX_REACT_MSGS, SUP, OPP, norm, unix, clamp, sleep,
-  askGemini, rowSQL, announce, histPts, lineURL, donutURL } from "./lib.js";
+  askAI, rowSQL, announce, histPts, lineURL, donutURL } from "./lib.js";
 
 const UNION_MAX = Number(E.UNION_MAX) || 3, MEMBER_MAX = Number(E.UNION_MEMBER_MAX) || 30;
 const PASS = 0.35;                     // สัดส่วนที่การเคลื่อนไหวของสกุลเงินสมาชิกส่งผ่านถึงสกุลเงินรวม
@@ -173,7 +173,8 @@ ${RULES}
 ข้อความที่เกี่ยวข้องกับสหภาพ:
 ${d.lines.join("\n") || "(ไม่มี)"}
 ${d.rlines.join("\n")}
-ตอบเป็น JSON object เดียว: {"change_pct":0.0,"severity":"none|minor|moderate|major|severe|collapse","confidence":0.0,"reason":"เหตุผลทางการ ไม่เกิน 160 ตัวอักษร","reply_net":0.0,"factors":[{"src":"owner|member|public|reaction|system|world","label":"สั้นๆ","effect_pct":0.0,"weight":0.0}]}
+ตอบเป็น JSON object เดียว: {"change_pct":0.0,"severity":"none|minor|moderate|major|severe|collapse","confidence":0.0,"reason":"เหตุผลทางการ ไม่เกิน 160 ตัวอักษร","reply_net":0.0,"factors":[{"issue_id":1,"src":"owner|member|public|reaction|system|world","label":"สั้นๆ","effect_pct":0.0,"weight":0.0,"persistence":0.0}]}
+issue_id ต้องอ้าง id ของประเด็นที่เกี่ยวข้องด้านบนเท่านั้น ห้ามสร้างเอง · persistence 0 ถึง 1 คือแรงกดดันที่ยังดำเนินต่อไปในรอบหน้า ให้มากกว่า 0 เฉพาะประเด็น ongoing=true และผลกระทบยังไม่จบ; ระบบจะแยกบันทึกแรงกดดันนี้เพื่อค่อย ๆ ลดลงในอนาคต ห้ามรวมผลอนาคตไว้ใน change_pct · effect_pct เป็นผลโดยตรงของรอบนี้เท่านั้น
 reply_net = ท่าทีรวมของ "การตอบโต้ของสมาชิกที่มีป้าย" ต่อเรื่องของสหภาพ ถ่วงน้ำหนักตามประเทศ (−1 คัดค้าน ถึง +1 สนับสนุน; 0 หรือ null หากไม่มีการตอบโต้) · change_pct บวก = แข็งค่า · collapse ใช้เมื่อมีสมาชิกถอนตัวจำนวนมากหรือสหภาพล่มสลายจริงเท่านั้น`;
 const pCritic = (u, d, B) => `คุณคือผู้ตรวจสอบอิสระที่ระมัดระวังและสงสัยเป็นพื้นฐาน ตรวจสอบผลประเมินสกุลเงินรวม ${u.code} (${u.name}) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
 ผลประเมินที่ต้องตรวจ (JSON): ${J(B)}
@@ -188,15 +189,15 @@ async function deepAnalysis(u, ctxd, sig, aiState) {
   let contagion = "";
   for (let k = 0; k < ctxd.basketRows.length; k += 10) {
     await pause();
-    const o = await askGemini(pMembers(u, { ...ctxd, chunk: ctxd.basketRows.slice(k, k + 10) }));
+    const o = await askAI(pMembers(u, { ...ctxd, chunk: ctxd.basketRows.slice(k, k + 10) }));
     members.push(...(Array.isArray(o.members) ? o.members : []));
     if (o.contagion && o.contagion !== "-") contagion = String(o.contagion).slice(0, 200);
   }
   const d = { ...ctxd, members, lines: sig.lines, rlines: sig.rlines, coh: sig.cohR == null ? null : +sig.cohR.toFixed(2), part: sig.part, quorumMet: sig.quorumMet, outside: sig.outside, nMsg: sig.nMsg };
   await pause();
-  const B = await askGemini(pSynth(u, d));
+  const B = await askAI(pSynth(u, d));
   let C = null;
-  try { await pause(); C = await askGemini(pCritic(u, d, B)); } catch (e) { console.error("critic:", e.message); }
+  try { await pause(); C = await askAI(pCritic(u, d, B)); } catch (e) { console.error("critic:", e.message); }
   return { B, C, members, contagion };
 }
 
@@ -223,7 +224,9 @@ export function decideUnion(x, m) {
   }
   const sev = typeof x.severity === "string" && x.severity in UP ? x.severity : "minor";
   (Array.isArray(x.factors) ? x.factors : []).slice(0, 5).forEach(f => factors.push({ src: SRC_OK.has(f.src) ? String(f.src) : "world", label: String(f.label || "").slice(0, 80),
-    effect_pct: +(Number(f.effect_pct) || 0).toFixed(2), weight: +clamp(Number(f.weight) || 0, 0, 1).toFixed(2) }));
+    effect_pct: +(Number(f.effect_pct) || 0).toFixed(2), weight: +clamp(Number(f.weight) || 0, 0, 1).toFixed(2),
+    issue_id: Number.isInteger(Number(f.issue_id)) && Number(f.issue_id) > 0 ? Number(f.issue_id) : null,
+    persistence: +clamp(Number(f.persistence) || 0, 0, 1).toFixed(2) }));
   let conf = Number(x.confidence); conf = isFinite(conf) ? clamp(conf, 0, 1) : 0.6;
   let ch = Number(x.change_pct); if (!isFinite(ch)) ch = 0;
   const zero = sev === "collapse" && ch <= -99 && m.exitShare >= 0.5 && conf >= 0.7;     // ล่มสลายได้ต่อเมื่อสมาชิกเกินครึ่งตามน้ำหนักถอนตัวแล้ว
@@ -240,7 +243,7 @@ export function decideUnion(x, m) {
 }
 
 // ---------- ขั้นวิเคราะห์สกุลเงินรวมในรอบการวิเคราะห์ (ต่อจากสกุลเงินปกติ) ----------
-export async function analyzeUnions(run, { issues, world, done }) {
+export async function analyzeUnions(run, { issues, world, done, loadCarryovers = null, carryoverSQL = null, remedies = [], applyRemedies = null }) {
   const us = await q("select code,name,country,rate,owner_id from currencies where kind='union' and locked=0 and rate>0 order by code");
   const aiState = { used: false };
   let failed = 0, n = 0;
@@ -259,6 +262,20 @@ export async function analyzeUnions(run, { issues, world, done }) {
       const rel = issues.filter(s => [...(s.affected || []), ...(s.related || [])].some(a => [c.code, ...members.map(m => m.member_code)].includes(String(a).toUpperCase())));
       const signal = rel.length || sig.nMsg || sig.nReplies || props.length || left.length || Math.abs(bk.basket) >= 1;
       const coh = sig.quorumMet ? (sig.cohR ?? 0) : 0;
+      const carryMap = loadCarryovers ? await loadCarryovers(run.id, [c.code]) : new Map();
+      const shocks = carryMap.get(c.code) || [];
+      const codeRemedies = remedies.filter(r => r.code === c.code);
+      const withCarryover = d => {
+        const raw = shocks.reduce((sum, x) => {
+          const remedy = codeRemedies.find(r => Number(r.event_id) === Number(x.source_event_id));
+          return sum + Number(x.carry_pct) * Number(x.intensity) * (remedy ? 1 - Number(remedy.share) : 1);
+        }, 0);
+        const pressure = clamp(raw, -3, 3);
+        if (d.zero || Math.abs(pressure) < 0.01) return d;
+        return { ...d, ch: +clamp(d.ch + pressure, -80, 60).toFixed(3),
+          reason: `${d.reason ? d.reason + " · " : ""}ผลกระทบตกค้างจากเหตุการณ์ก่อนหน้า ${sgn(pressure)}`.slice(0, 200),
+          factors: [...(d.factors || []), ...shocks.slice(0, 5).map(x => ({ src: "world", label: `ผลตกค้าง: ${String(x.title).slice(0, 55)} (เหลือ ${x.rounds_left} รอบ)`, effect_pct: +(Number(x.carry_pct) * Number(x.intensity)).toFixed(3), weight: +Number(x.intensity).toFixed(2) }))] };
+      };
       let x = null;
       if (signal && members.length) {
         const ctxd = { world: String(world).slice(0, 500), issues: rel, left, basket: bk.basket, pass: clamp(bk.basket * PASS, -15, 15), basketRows: bk.rows.length ? bk.rows : members.map(m => ({ country: m.country, currency: m.member_code || null, weight: m.weight })), quorum: u.quorum, nMsg: sig.nMsg };
@@ -267,10 +284,13 @@ export async function analyzeUnions(run, { issues, world, done }) {
         const rn = Number(r.B.reply_net);
         const cohAll = sig.cohR != null && isFinite(rn) && sig.memberReplies ? (sig.cohR + clamp(rn, -1, 1)) / 2 : sig.cohR != null ? sig.cohR : isFinite(rn) && sig.memberReplies ? clamp(rn, -1, 1) : 0;
         if (r.contagion) x.reason = (x.reason + " · ความเสี่ยงลุกลาม: " + r.contagion).slice(0, 200);
-        const d = decideUnion(x, { basket: bk.basket, coh: sig.quorumMet ? cohAll : 0, part: sig.part, quorumMet: sig.quorumMet, exitShare, members: members.length });
-        await q(rowSQL(run.id, c, d).join("\n"));
+        const d = withCarryover(decideUnion(x, { basket: bk.basket, coh: sig.quorumMet ? cohAll : 0, part: sig.part, quorumMet: sig.quorumMet, exitShare, members: members.length }));
+        const ap = applyRemedies ? applyRemedies(run.id, d, codeRemedies) : { d, sql: [] };
+        await q([...rowSQL(run.id, c, ap.d), ...ap.sql, ...(carryoverSQL ? carryoverSQL(run.id, shocks, codeRemedies) : [])].join("\n"));
       } else {
-        await q(rowSQL(run.id, c, decideUnion(null, { basket: bk.basket, coh, part: sig.part, quorumMet: sig.quorumMet, exitShare, members: members.length })).join("\n"));
+        const d = withCarryover(decideUnion(null, { basket: bk.basket, coh, part: sig.part, quorumMet: sig.quorumMet, exitShare, members: members.length }));
+        const ap = applyRemedies ? applyRemedies(run.id, d, codeRemedies) : { d, sql: [] };
+        await q([...rowSQL(run.id, c, ap.d), ...ap.sql, ...(carryoverSQL ? carryoverSQL(run.id, shocks, codeRemedies) : [])].join("\n"));
       }
       if (leftNew.length) await setMeta("union_exit_seen:" + c.code, String(Math.max(...leftNew.map(m => m.id))));
       if (prNew.length) await setMeta("union_prop_seen:" + c.code, String(Math.max(...prNew.map(p => p.id))));

@@ -81,9 +81,11 @@ const histPts = async (code, n = 30) =>
   (await q("select rate,reason,detail,created_at from rate_history where code=? order by id desc limit ?", [code, n])).reverse();
 
 
-// ================= Gemini =================
+// ================= Groq AI =================
 
-async function askGemini(prompt, json = true) {
+const GROQ_MODEL = "llama-3.3-70b-versatile";
+
+async function askAI(prompt, json = true) {
   let err;
 
   for (let t = 0; t < 3; t++) {
@@ -97,7 +99,7 @@ async function askGemini(prompt, json = true) {
             Authorization: `Bearer ${E.GROQ_API_KEY}`
           },
           body: JSON.stringify({
-            model: "openai/gpt-oss-20b",
+            model: GROQ_MODEL,
             messages: [
               {
                 role: "user",
@@ -115,10 +117,11 @@ async function askGemini(prompt, json = true) {
       const j = await r.json();
 
       if (!r.ok) {
-        throw new Error(
-          "Groq: " +
-          JSON.stringify(j.error || j).slice(0, 300)
-        );
+        const detail = JSON.stringify(j.error || j).slice(0, 300);
+        const accessHint = [400, 403, 404].includes(r.status)
+          ? " ตรวจสอบสิทธิ์ของ API Key และการเปิดใช้โมเดล llama-3.3-70b-versatile ในบัญชี Groq (โมเดลนี้ต้องมีสิทธิ์ Enterprise ตามสถานะปัจจุบัน)."
+          : "";
+        throw new Error(`Groq HTTP ${r.status}: ${detail}.${accessHint}`);
       }
 
       const raw = j.choices?.[0]?.message?.content;
@@ -139,6 +142,9 @@ async function askGemini(prompt, json = true) {
 
     } catch (e) {
       err = e;
+
+      // Model/access/config errors do not improve by retrying; fail fast with the provider response.
+      if (/Groq HTTP (400|401|403|404)/.test(String(e?.message || e))) throw e;
 
       if (t < 2) {
         await sleep(15000 * (t + 1));
@@ -191,18 +197,23 @@ const promptBatch = (world, overview, rel, batch) => `คุณคือนั�
 - สกุลเงินที่ไม่ได้รับผลกระทบ ให้ระบุ none และ 0 ห้ามคัดลอกค่าเดิมโดยไม่พิจารณา
 - ห้ามนับซ้ำกับสิ่งที่ปรับไปแล้วในรอบก่อนหรือ [AWB EVENT]
 - ข้อมูลทุกชิ้นใช้ครั้งเดียว สถานะโลกเดิมหรืออัตราปัจจุบันไม่ใช่เหตุผลให้เปลี่ยนค่า ค่าที่ไม่มีประเด็นใหม่รองรับต้องเป็น none และ 0
+- factors ที่อ้างถึงประเด็นใน JSON ต้องระบุ issue_id ให้ตรงกับ id ของประเด็นนั้น ห้ามสร้าง id เอง
+- persistence (0 ถึง 1) คือสัดส่วนแรงกดดันที่คาดว่ายังส่งผลในรอบถัดไป ให้มากกว่า 0 เฉพาะเมื่อ issue.ongoing=true และผลทางเศรษฐกิจยังไม่จบ; เหตุการณ์จบแล้วให้ 0
+- effect_pct คือผลโดยตรงในรอบนี้เท่านั้น ห้ามยัดผลในอนาคตมารวมใน change_pct ระบบจะคำนวณผลตกค้างแยกต่างหาก และค่อย ๆ ลดความเข้มข้นตามเวลา
 
 สกุลเงินที่ต้องประเมิน: ${JSON.stringify(batch)}
 ตอบเป็น JSON array ครบทุกสกุลเงิน:
-[{"code":"XYZ","change_pct":-12.5,"severity":"moderate","confidence":0.8,"reason":"เหตุผลทางการ ไม่เกิน 120 ตัวอักษร","factors":[{"src":"owner|rep|public|reaction|system|world","label":"สั้นๆ","effect_pct":-10,"weight":0.7}]}]`;
+[{"code":"XYZ","change_pct":-12.5,"severity":"moderate","confidence":0.8,"reason":"เหตุผลทางการ ไม่เกิน 120 ตัวอักษร","factors":[{"issue_id":1,"src":"owner|rep|public|reaction|system|world","label":"สั้นๆ","effect_pct":-10,"weight":0.7,"persistence":0.6}]}]`;
 
 // ================= กำหนดอัตราใหม่ (กฎอยู่ในโค้ด) =================
 function decide(c, x) {
   if (!x) return { ch: 0, zero: false, sev: "none", conf: 1, reason: "ไม่พบเหตุการณ์ใหม่ที่เกี่ยวข้อง", factors: [] };
   const sev = typeof x.severity === "string" && x.severity in UPCAP ? x.severity : "minor";
-  const factors = (Array.isArray(x.factors) ? x.factors : []).slice(0, 6).map(f => ({
+  const factors = (Array.isArray(x.factors) ? x.factors : []).slice(0, 8).map(f => ({
     src: String(f.src || "world").slice(0, 12), label: String(f.label || "").slice(0, 80),
-    effect_pct: +(Number(f.effect_pct) || 0).toFixed(2), weight: +clamp(Number(f.weight) || 0, 0, 1).toFixed(2) }));
+    effect_pct: +(Number(f.effect_pct) || 0).toFixed(2), weight: +clamp(Number(f.weight) || 0, 0, 1).toFixed(2),
+    issue_id: Number.isInteger(Number(f.issue_id)) && Number(f.issue_id) > 0 ? Number(f.issue_id) : null,
+    persistence: +clamp(Number(f.persistence) || 0, 0, 1).toFixed(2) }));
   const owner = factors.some(f => f.src === "owner" && f.weight >= 0.5);
   let conf = Number(x.confidence); conf = isFinite(conf) ? clamp(conf, 0, 1) : 0.6;
   let ch = Number(x.change_pct); if (!isFinite(ch)) ch = 0;
@@ -232,6 +243,9 @@ async function dm(uid, payload, force = false) {
   } catch { return false; }
 }
 async function announce(payload) {
+  // ช่องประกาศที่ผูกไว้เป็นปลายทางหลัก; ใช้ ID ประกาศเดิมเป็น fallback เพื่อไม่ทำให้ระบบเก่าหยุดทำงาน
+  const routed = await routeMessage("announcements", payload);
+  if (routed) return true;
   try {
     const id = await getMeta("announce");
     if (!id) return false;
@@ -239,5 +253,15 @@ async function announce(payload) {
     return true;
   } catch (e) { console.error("announce:", e.message); return false; }
 }
+async function routeMessage(routeKey, payload) {
+  try {
+    const [r] = await q("select channel_id from channel_routes where route_key=?", [routeKey]);
+    if (!r?.channel_id || !ctx.bot) return false;
+    const ch = await ctx.bot.channels.fetch(r.channel_id);
+    if (!ch?.isTextBased?.() || !ch.send) return false;
+    await ch.send({ ...payload, allowedMentions: payload.allowedMentions || { parse: [] } });
+    return true;
+  } catch (e) { console.error(`routeMessage(${routeKey}):`, e.message); return false; }
+}
 
-export { slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce };
+export { slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage };

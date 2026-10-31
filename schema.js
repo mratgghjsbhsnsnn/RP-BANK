@@ -108,8 +108,159 @@ export const SCHEMA = [
    );`,
   `create index if not exists ix_erl_event on event_remedy_log(event_id);`,
   `create index if not exists ix_erl_run on event_remedy_log(run_id);`,
+  // ป้องกันข้อความ roleplay ที่ใช้แก้สถานการณ์แล้วถูกนำกลับไปวิเคราะห์เป็นข่าวใหม่เมื่อรอบก่อนล้มเหลวบางส่วน
+  `create table if not exists event_remedy_messages (
+     msg_id text primary key,
+     run_id integer,
+     event_id integer not null,
+     code text not null,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_erm_run on event_remedy_messages(run_id);`,
+  // แรงกระทบคงค้างข้ามรอบ แยกจากผลโดยตรงของข่าวใหม่
+  `create table if not exists economic_shocks (
+     id integer primary key autoincrement,
+     fingerprint text not null,
+     code text not null,
+     issue_id integer,
+     source_event_id integer,
+     title text not null,
+     detail text,
+     kind text default 'other',
+     initial_pct real default 0,
+     carry_pct real default 0,
+     intensity real default 1,
+     decay real default 0.84,
+     rounds_left integer default 20,
+     active integer default 1,
+     source_run_id integer,
+     origin_at text,
+     last_run_id integer,
+     last_refresh_run_id integer,
+     created_at text default (datetime('now')),
+     updated_at text,
+     unique(code, fingerprint)
+   );`,
+  `create index if not exists ix_es_active on economic_shocks(code, active, rounds_left);`,
+  `create index if not exists ix_es_source_event on economic_shocks(source_event_id);`,
+  `create table if not exists economic_shock_log (
+     run_id integer not null,
+     shock_id integer not null,
+     code text not null,
+     pressure_pct real not null,
+     intensity_before real not null,
+     intensity_after real not null,
+     last_refresh_before integer,
+     rounds_left_before integer,
+     last_run_id_before integer,
+     created_at text default (datetime('now')),
+     primary key(run_id, shock_id)
+   );`,
+  // ช่องทาง Discord ที่ผูกกับหมวดการทำงานของธนาคาร
+  `create table if not exists channel_routes (
+     route_key text primary key,
+     channel_id text not null,
+     updated_by text,
+     updated_at text default (datetime('now'))
+   );`,
+  // ระบบคำร้อง/ข้อเสนอ, ศูนย์ช่วยเหลือ และข้อเสนอแนะ
+  `create table if not exists bank_requests (
+     id integer primary key autoincrement,
+     user_id text not null,
+     request_type text not null,
+     subject text not null,
+     body text not null,
+     status text default 'pending',
+     staff_id text,
+     staff_note text,
+     created_at text default (datetime('now')),
+     updated_at text
+   );`,
+  `create index if not exists ix_br_user on bank_requests(user_id, id desc);`,
+  `create index if not exists ix_br_status on bank_requests(status, id desc);`,
+  `create table if not exists support_tickets (
+     id integer primary key autoincrement,
+     user_id text not null,
+     subject text not null,
+     body text not null,
+     status text default 'open',
+     assigned_to text,
+     closed_by text,
+     created_at text default (datetime('now')),
+     updated_at text
+   );`,
+  `create index if not exists ix_st_user on support_tickets(user_id, id desc);`,
+  `create index if not exists ix_st_status on support_tickets(status, id desc);`,
+  `create table if not exists feedback_entries (
+     id integer primary key autoincrement,
+     user_id text not null,
+     body text not null,
+     status text default 'new',
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_fb_created on feedback_entries(id desc);`,
+
 ];
 
 export async function ensureSchema() {
+  // Migration that preserves data from the incompatible prototype schema shipped in an earlier test build.
+  // Rename, do not drop: the original rows remain available for audit/recovery.
+  const shockCols = await q("select name from pragma_table_info('economic_shocks')");
+  if (shockCols.length) {
+    const cols = new Set(shockCols.map(x => x.name));
+    const required = ["fingerprint", "code", "carry_pct", "intensity", "rounds_left"];
+    if (!required.every(x => cols.has(x))) {
+      const [archive] = await q("select name from sqlite_master where type='table' and name='economic_shocks_legacy_v3'");
+      if (!archive) {
+        await q("alter table economic_shocks rename to economic_shocks_legacy_v3");
+        // index names are database-global; remove only the archived table's indexes so the new table gets fresh indexes
+        await q("drop index if exists ix_es_active");
+        await q("drop index if exists ix_es_source_event");
+      }
+    }
+  }
+
+  const requestCols = await q("select name from pragma_table_info('bank_requests')");
+  if (requestCols.length && !requestCols.some(x => x.name === "request_type")) {
+    const [archive] = await q("select name from sqlite_master where type='table' and name='bank_requests_legacy_v3'");
+    if (!archive) {
+      await q("alter table bank_requests rename to bank_requests_legacy_v3");
+      await q("drop index if exists ix_br_user");
+      await q("drop index if exists ix_br_status");
+    }
+  }
+
   for (const s of SCHEMA) await q(s);
+  const currentShockCols = new Set((await q("select name from pragma_table_info('economic_shocks')")).map(x => x.name));
+  if (!currentShockCols.has("last_refresh_run_id")) await q("alter table economic_shocks add column last_refresh_run_id integer");
+  const currentShockLogCols = new Set((await q("select name from pragma_table_info('economic_shock_log')")).map(x => x.name));
+  if (!currentShockLogCols.has("last_refresh_before")) await q("alter table economic_shock_log add column last_refresh_before integer");
+  if (!currentShockLogCols.has("rounds_left_before")) await q("alter table economic_shock_log add column rounds_left_before integer");
+  if (!currentShockLogCols.has("last_run_id_before")) await q("alter table economic_shock_log add column last_run_id_before integer");
+
+  // Preserve old shock budgets without replaying their original spot-rate changes.
+  const [legacyShocks] = await q("select name from sqlite_master where type='table' and name='economic_shocks_legacy_v3'");
+  if (legacyShocks) {
+    const old = await q("select * from economic_shocks_legacy_v3 order by id");
+    for (const x of old) {
+      const key = String(x.shock_key || `legacy:${x.id}`);
+      const remaining = Number(x.remaining_pct ?? 0);
+      const carry = Math.max(-1.25, Math.min(1.25, remaining * 0.18));
+      await q(`insert or ignore into economic_shocks
+        (fingerprint,code,source_event_id,title,detail,kind,initial_pct,carry_pct,intensity,decay,rounds_left,active,origin_at)
+        values (?,?,?,?,?,?,?,?,1,0.72,8,?,?)`, [key, x.code, x.source_type === "awb" ? Number(x.source_id) || null : null,
+        x.title || "ผลกระทบเศรษฐกิจเดิม", x.detail || "ย้ายมาจากบัญชีผลกระทบรุ่นก่อน โดยคงอัตรา spot เดิมไว้",
+        x.kind || "other", Number(x.initial_change_pct) || 0, carry, Number(x.active) ? 1 : 0, x.created_at || null]);
+    }
+  }
+
+  const [legacyRequests] = await q("select name from sqlite_master where type='table' and name='bank_requests_legacy_v3'");
+  const [requestsMigrated] = await q("select v from meta where k='bank_requests_legacy_migrated_v3'");
+  if (legacyRequests && requestsMigrated?.v !== "1") {
+    await q(`insert into bank_requests (user_id,request_type,subject,body,status,staff_note,created_at,updated_at)
+      select user_id,coalesce(category,'other'),coalesce(title,'คำร้องเดิม'),coalesce(body,''),
+      case when status='accepted' then 'accepted' when status='rejected' then 'rejected' else 'pending' end,
+      resolution,created_at,updated_at from bank_requests_legacy_v3 where user_id is not null`);
+    await q("insert or replace into meta (k,v) values ('bank_requests_legacy_migrated_v3','1')");
+  }
 }

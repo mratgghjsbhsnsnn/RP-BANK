@@ -1,9 +1,11 @@
 // เครื่องมือจัดการ: แก้ไขข้อมูลสกุลเงินโดยผู้สร้าง โอนความเป็นเจ้าของ แจ้งเตือนราคา
 // และเครื่องมือผู้ดูแลระบบสำหรับการทดสอบ (รีเซ็ตเป็นค่าเริ่มต้น โหมดทดสอบ ลบผลเฉพาะรอบ)
-import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
+import { SlashCommandBuilder, EmbedBuilder, ChannelType } from "discord.js";
 import { resolveTargets, problems, multiOpt } from "./targets.js";
-import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, slotKey } from "./lib.js";
+import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, slotKey, routeMessage } from "./lib.js";
+import { ROUTES } from "./community.js";
 import { queueSync, deleteCurrencyRoles } from "./roles.js";
+import * as economy from "./economy.js";
 
 const RESERVED = new Set(["USD", "XAU"]);
 const EDITABLE = new Set(["rp", "union"]);
@@ -16,6 +18,7 @@ export async function purgeCurrency(code) {
   const C = sq(code);
   await q([
     `delete from currencies where code=${C};`, `delete from rate_history where code=${C};`, `delete from analysis_log where code=${C};`, `delete from event_remedy_log where code=${C};`,
+    `delete from economic_shock_log where code=${C};`, `delete from economic_shocks where code=${C};`, `delete from event_remedy_messages where code=${C};`,
     `delete from representatives where code=${C};`, `delete from unions where code=${C};`, `delete from union_members where union_code=${C};`,
     `update union_members set member_code=null where member_code=${C};`, `delete from union_proposals where union_code=${C};`,
     `delete from gold_state where code=${C};`, `delete from gold_log where code=${C};`, `delete from alerts where code=${C};`,
@@ -49,7 +52,11 @@ export async function deleteRun(runId, reprocess = false) {
     reverted++;
   }
   if (!skipped.length) {
-    st.push(`delete from gold_log where key=${sq("g:" + runId)};`,
+    st.push(`update economic_shocks set intensity=(select l.intensity_before from economic_shock_log l where l.shock_id=economic_shocks.id and l.run_id=${runId}),rounds_left=coalesce((select l.rounds_left_before from economic_shock_log l where l.shock_id=economic_shocks.id and l.run_id=${runId}),rounds_left+1),active=1,last_run_id=(select l.last_run_id_before from economic_shock_log l where l.shock_id=economic_shocks.id and l.run_id=${runId}),last_refresh_run_id=(select l.last_refresh_before from economic_shock_log l where l.shock_id=economic_shocks.id and l.run_id=${runId}) where id in (select shock_id from economic_shock_log where run_id=${runId});`,
+      `delete from event_remedy_messages where run_id=${runId};`,
+      `delete from economic_shock_log where run_id=${runId};`,
+      `delete from economic_shocks where source_run_id=${runId};`,
+      `delete from gold_log where key=${sq("g:" + runId)};`,
       `update gold_state set premium=coalesce((select l.premium from gold_log l where l.code=gold_state.code order by l.created_at desc, l.rowid desc limit 1),0);`);
     if (reprocess) {
       const [p] = await q("select coalesce(max(to_id),0) as t, coalesce(max(started_at),'1970-01-01 00:00:00') as s from analysis_runs where id<? and status in ('done','rolledback')", [runId]);
@@ -92,6 +99,16 @@ export const commands = [
       .addNumberOption(o => o.setName("price").setDescription("ราคาเป้าหมายเป็น USD").setRequired(true).setMinValue(0).setMaxValue(1e9)))
     .addSubcommand(s => s.setName("list").setDescription("แสดงการแจ้งเตือนของท่าน"))
     .addSubcommand(s => s.setName("remove").setDescription("ยกเลิกการแจ้งเตือน").addIntegerOption(o => o.setName("id").setDescription("เลขการแจ้งเตือน").setRequired(true))),
+  new SlashCommandBuilder().setName("channels").setDescription("ผูกช่อง Discord เข้ากับระบบธนาคาร AWB (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
+    .addSubcommand(s => s.setName("set").setDescription("กำหนดช่องของระบบ")
+      .addStringOption(o => o.setName("route").setDescription("หมวดระบบ").setRequired(true).addChoices(...ROUTES.map(r => ({ name: r.name, value: r.key }))))
+      .addChannelOption(o => o.setName("channel").setDescription("ช่อง Discord").setRequired(true).addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)))
+    .addSubcommand(s => s.setName("clear").setDescription("ยกเลิกการผูกช่อง")
+      .addStringOption(o => o.setName("route").setDescription("หมวดระบบ").setRequired(true).addChoices(...ROUTES.map(r => ({ name: r.name, value: r.key })))) )
+    .addSubcommand(s => s.setName("list").setDescription("ตรวจสอบช่องที่เชื่อมต่อทั้งหมด"))
+    .addSubcommand(s => s.setName("test").setDescription("ทดสอบการส่งข้อความไปยังช่องที่ผูกไว้")
+      .addStringOption(o => o.setName("route").setDescription("หมวดระบบ").setRequired(true).addChoices(...ROUTES.map(r => ({ name: r.name, value: r.key }))))),
+  new SlashCommandBuilder().setName("reconcile").setDescription("ประมวลผลบัญชีอัตราแลกเปลี่ยนจากประวัติทั้งหมดและซ่อมค่าปัจจุบัน (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
   new SlashCommandBuilder().setName("resetrate").setDescription("รีเซ็ตอัตราเป็นค่าเริ่มต้นเมื่อสร้างสกุลเงิน (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
     .addStringOption(multiOpt(false, "สกุลเงินที่จะรีเซ็ต หลายสกุลได้ หรือ ALL (เว้นว่าง = ทุกสกุลเงิน)"))
     .addBooleanOption(o => o.setName("clear_history").setDescription("ลบประวัติหลังจุดเริ่มต้นของสกุลเงินด้วย (ค่าเริ่มต้น ไม่ลบ)"))
@@ -121,19 +138,64 @@ async function snapshotNow() {
   const cs = await q("select code,rate,locked from currencies where coalesce(kind,'rp') in ('rp','union')");
   const [mx] = await q(`select (select coalesce(max(id),0) from events) as ev, (select coalesce(max(id),0) from rate_history) as hist,
     (select coalesce(max(id),0) from analysis_runs) as run, (select coalesce(max(id),0) from awb_events) as awb,
+    (select coalesce(max(id),0) from economic_shocks) as shock,
     (select coalesce(max(to_id),0) from analysis_runs where status in ('done','rolledback')) as to_id,
     (select coalesce(max(started_at),'1970-01-01 00:00:00') from analysis_runs where status in ('done','rolledback')) as started,
     datetime('now') as now`);
   const snap = { ...mx, rates: Object.fromEntries(cs.map(c => [c.code, [c.rate, c.locked]])),
     gold: Object.fromEntries((await q("select code,premium from gold_state")).map(g => [g.code, g.premium])),
+    shocks: await q("select id,intensity,rounds_left,active,last_run_id,last_refresh_run_id from economic_shocks"),
     world: (await getMeta("world")) ?? null, issues: (await getMeta("issues_ongoing")) ?? null };
   await q("insert or replace into snapshots (k,data,created_at) values ('test',?,?)", [JSON.stringify(snap), mx.now]);
   await setMeta("test_mode", "1");
   return { snap, n: cs.length };
 }
 
+// ใช้ rate_history เป็นบัญชีรายการเปลี่ยนแปลงแบบต่อเนื่อง: ค่า currencies.rate ต้องเท่ากับ
+// snapshot ล่าสุดของรหัสนั้นเสมอ ห้าม fallback ไป initial/default rate เมื่อไม่มีรายการ
+export async function reconcileRates() {
+  return await economy.reconcileEconomicState();
+}
+
 export async function handle(i, say, deps) {
   const n = i.commandName, sub = i.options.getSubcommand(false), isAdmin = !!i.memberPermissions?.has(ADMIN), uid = i.user.id;
+
+  if (n === "channels") {
+    if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
+    if (sub === "set") {
+      const key = i.options.getString("route"), ch = i.options.getChannel("channel");
+      await q("insert or replace into channel_routes (route_key,channel_id,updated_by,updated_at) values (?,?,?,datetime('now'))", [key, ch.id, uid]);
+      await routeMessage("logs", { content: `ผู้ดูแล ${uid} กำหนดช่อง ${ROUTES.find(x => x.key === key)?.name || key} เป็น <#${ch.id}>` });
+      return say(`กำหนดช่อง ${ROUTES.find(x => x.key === key)?.name || key} เป็น <#${ch.id}> เรียบร้อยแล้ว`);
+    }
+    if (sub === "clear") {
+      const key = i.options.getString("route");
+      await q("delete from channel_routes where route_key=?", [key]);
+      return say(`ยกเลิกการผูกช่อง ${ROUTES.find(x => x.key === key)?.name || key} แล้ว`);
+    }
+    if (sub === "list") {
+      const rs = await q("select route_key,channel_id,updated_by,updated_at from channel_routes order by route_key");
+      const lines = rs.map(x => `${ROUTES.find(r => r.key === x.route_key)?.name || x.route_key} · <#${x.channel_id}>${x.updated_by === "auto" ? " · เชื่อมอัตโนมัติ" : ""}`);
+      return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("ช่อง Discord ที่เชื่อมต่อกับระบบ AWB")
+        .setDescription(lines.join("\n").slice(0, 3900) || "ยังไม่มีการผูกช่อง ระบบจะพยายามตรวจจับชื่อช่องอีกครั้งเมื่อบอทเริ่มทำงาน")
+        .setFooter(foot()).setTimestamp()] });
+    }
+    if (sub === "test") {
+      const key = i.options.getString("route"), label = ROUTES.find(x => x.key === key)?.name || key;
+      const ok = await routeMessage(key, { embeds: [new EmbedBuilder().setColor(COL.up).setTitle("ทดสอบช่อง AWB สำเร็จ")
+        .setDescription(`ช่องนี้เชื่อมต่อกับหมวด **${label}** แล้ว`).setFooter(foot()).setTimestamp()] });
+      return say(ok ? `ส่งข้อความทดสอบไปยังช่อง ${label} แล้ว` : `ส่งไม่สำเร็จ กรุณาตรวจสอบการผูกช่องและสิทธิ์ View Channel / Send Messages / Embed Links`);
+    }
+  }
+
+  if (n === "reconcile") {
+    if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
+    const result = await reconcileRates();
+    await routeMessage("logs", { content: `ผู้ดูแล ${uid} เรียกตรวจสอบบัญชีเศรษฐกิจ: ตรวจ ${result.checked} สกุล · ปรับ ${result.corrected} สกุล · กู้รายการ ${result.recoveredUnlogged} · shock คงค้าง ${result.activeShocks}/${result.totalShocks}` });
+    return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("ตรวจสอบและปรับยอดบัญชีอัตราแลกเปลี่ยน")
+      .setDescription(`ตรวจสอบสกุลเงินโรลเพลย์และสกุลเงินรวมทั้งหมด **${result.checked}** สกุล\nปรับอัตราที่ไม่ตรงกับรายการล่าสุดในประวัติ **${result.corrected}** สกุล\nไม่มีประวัติยืนยัน **${result.missingHistory}** สกุล (คงค่าปัจจุบันไว้ ไม่เดาค่าเริ่มต้น)\n\nประมวลผลประวัติ ${result.historyRowsRead} รายการ · ใช้ผลวิเคราะห์เป็นฐานสำรอง ${result.analysisAnchors || 0} สกุล · กู้คืนการเปลี่ยนแปลงที่ไม่มี snapshot ${result.recoveredUnlogged} รายการ · สร้างแรงกระทบจากเหตุการณ์ AWB ${result.eventsBackfilled} รายการ · จากผลวิเคราะห์ ${result.analysesBackfilled} รายการ\nแรงกระทบที่ยังทำงาน ${result.activeShocks}/${result.totalShocks} รายการ\n\nการซ่อมนี้ไม่เรียก AI ซ้ำ ไม่หักผลกระทบเดิมซ้ำ ไม่ลบประวัติ และไม่คืนค่าเงินสู่ค่าเริ่มต้น`)
+      .setFooter(foot()).setTimestamp()] });
+  }
 
   if (n === "editcurrency") {
     const c = await loadMine(uid, i.options.getString("code"));
@@ -248,7 +310,7 @@ export async function handle(i, say, deps) {
       st.push(`update currencies set rate=${f.rate} where code=${sq(c.code)};`, `delete from rate_history where code=${sq(c.code)} and id>${f.id};`);
       restored++;
     }
-    st.push("delete from analysis_log;", "delete from event_remedy_log;", "delete from analysis_runs;", "delete from awb_events;", "delete from gold_log;", "update gold_state set premium=0;",
+    st.push("delete from analysis_log;", "delete from event_remedy_log;", "delete from event_remedy_messages;", "delete from economic_shock_log;", "delete from economic_shocks;", "delete from analysis_runs;", "delete from awb_events;", "delete from gold_log;", "update gold_state set premium=0;",
       "delete from union_proposals;", "delete from snapshots;",
       "delete from meta where k in ('world','issues_ongoing','test_mode') or k like 'union\\_%\\_seen:%' escape '\\';");
     if (!i.options.getBoolean("keep_chat")) st.push("delete from events;", "delete from reactions;");
@@ -290,10 +352,12 @@ export async function handle(i, say, deps) {
       restored++;
     }
     if (!keep) st.push(`delete from rate_history where id>${snap.hist} and code in (select code from currencies where coalesce(kind,'rp') in ('rp','union'));`);
-    st.push(`delete from analysis_log where run_id>${snap.run};`, `delete from event_remedy_log where run_id>${snap.run};`, `delete from analysis_runs where id>${snap.run};`,
+    st.push(`delete from analysis_log where run_id>${snap.run};`, `delete from event_remedy_log where run_id>${snap.run};`,
+      `delete from economic_shock_log where run_id>${snap.run};`, `delete from event_remedy_messages where run_id>${snap.run};`, `delete from economic_shocks where id>${snap.shock};`, `delete from analysis_runs where id>${snap.run};`,
       `delete from awb_events where id>${snap.awb};`, `delete from events where author='AWB EVENT' and id>${snap.ev};`,
       `update events set analyzed=0 where id>${snap.to_id};`, `update reactions set analyzed=0 where created_at>${sq(snap.started)};`,
       `delete from gold_log where created_at>${sq(row.created_at)};`);
+    for (const x of snap.shocks || []) st.push(`update economic_shocks set intensity=${Number(x.intensity)},rounds_left=${Number(x.rounds_left)},active=${Number(x.active)},last_run_id=${x.last_run_id == null ? "null" : Number(x.last_run_id)},last_refresh_run_id=${x.last_refresh_run_id == null ? "null" : Number(x.last_refresh_run_id)},updated_at=datetime('now') where id=${Number(x.id)};`);
     for (const [code, p] of Object.entries(snap.gold || {})) st.push(`update gold_state set premium=${p} where code=${sq(code)};`);
     if (purge) st.push(`delete from events where id>${snap.ev};`, `delete from reactions where created_at>${sq(row.created_at)};`);
     if (snap.world != null) st.push(`insert or replace into meta (k,v) values ('world',${sq(snap.world)});`);
