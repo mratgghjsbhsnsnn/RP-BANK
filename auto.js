@@ -2,8 +2,10 @@
 // Admin-only configuration; each route is maintained as one editable bot message.
 import { SlashCommandBuilder, EmbedBuilder, ChannelType } from "discord.js";
 import crypto from "node:crypto";
-import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, routeMessage, currentGuildId, withGuildContext } from "./lib.js";
+import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, routeMessage, currentGuildId, withGuildContext, setDatabaseChangeHook } from "./lib.js";
 import { ROUTES } from "./community.js";
+import { autoSyncAll as syncAutoRoles } from "./roles.js";
+import { checkAlerts as checkAutoAlerts } from "./admin.js";
 
 const routeChoices = ROUTES.map(r => ({ name: r.name, value: r.key }));
 const routeMap = new Map(ROUTES.map(r => [r.key, r]));
@@ -11,6 +13,180 @@ const running = new Set();
 const runKey = (guildId, routeKey) => `${guildId}:${routeKey}`;
 const MAX_DESC = 3900;
 const clean = (v, n = 180) => String(v ?? "").replace(/@everyone|@here/g, "(mention ปิดไว้)").replace(/<@&?\d+>/g, "").slice(0, n);
+
+// ตารางต้นทาง -> กระดานที่อ่านข้อมูลจากตารางนั้น ทุกเส้นทาง Auto ใช้กลไกเดียวกัน
+// ตารางควบคุมของ Auto (guild_auto_posts) ไม่อยู่ใน mapping เพื่อป้องกันการรีเฟรชวนซ้ำ
+const TABLE_ROUTE_DEPENDENCIES = {
+  currencies: ["announcements", "rates", "market", "converter", "gold", "countries", "currencies", "unions", "admin"],
+  rate_history: ["rates", "market", "history"],
+  analysis_runs: ["announcements", "economy_news", "logs"],
+  analysis_log: ["history", "logs"],
+  economic_shocks: ["world"],
+  economic_shock_log: ["world", "logs"],
+  awb_events: ["economic_events"],
+  gold_state: ["gold"],
+  gold_log: ["gold"],
+  unions: ["unions"],
+  union_members: ["unions"],
+  bank_requests: ["applications"],
+  support_tickets: ["support"],
+  feedback_entries: ["feedback"],
+  edit_log: ["logs"],
+  snapshots: ["testing"],
+  meta: ["world", "testing", "admin"],
+  guild_channel_routes: ["admin"],
+  watch_channels: ["admin"],
+};
+const ROLE_SOURCE_TABLES = new Set(["currencies", "representatives", "union_members", "unions"]);
+const pendingLiveRoutes = new Set();
+let liveRefreshTimer = null;
+let liveRefreshRunning = false;
+let roleRefreshTimer = null;
+let priceAlertTimer = null;
+let roleSourceFingerprint = null;
+let roleFingerprintRunning = false;
+let roleFingerprintPending = false;
+let alertSourceFingerprint = null;
+let alertFingerprintRunning = false;
+let alertFingerprintPending = false;
+let autoConfigFingerprint = null;
+let autoProbeCursor = 0;
+let autoTickRunning = false;
+const AUTO_PROBE_BATCH = 80;
+
+function queueLiveRefresh(routeKeys, delay = 350) {
+  for (const key of routeKeys || []) if (routeMap.has(key)) pendingLiveRoutes.add(key);
+  if (!pendingLiveRoutes.size || liveRefreshRunning) return;
+  if (liveRefreshTimer) clearTimeout(liveRefreshTimer);
+  liveRefreshTimer = setTimeout(flushLiveRefresh, delay);
+  liveRefreshTimer.unref?.();
+}
+
+async function flushLiveRefresh() {
+  if (liveRefreshRunning) return;
+  liveRefreshRunning = true;
+  liveRefreshTimer = null;
+  try {
+    while (pendingLiveRoutes.size) {
+      const keys = [...pendingLiveRoutes];
+      pendingLiveRoutes.clear();
+      const result = await publishLiveRoutes(keys);
+      if (result.busy?.length) {
+        for (const key of result.busy) pendingLiveRoutes.add(key);
+        break; // retry after this worker releases its lock; do not spin while a publish is in flight
+      }
+    }
+  } catch (error) {
+    console.error("automatic database refresh:", error?.message || error);
+  } finally {
+    liveRefreshRunning = false;
+    if (pendingLiveRoutes.size) queueLiveRefresh([], 500);
+  }
+}
+
+async function getRoleSourceFingerprint() {
+  const [currencies, representatives, members, rolesEnabled] = await Promise.all([
+    q("select code,name,owner_id,coalesce(kind,'rp') as kind from currencies where coalesce(kind,'rp') in ('rp','union') order by code"),
+    q("select code,user_id from representatives order by code,user_id"),
+    q("select union_code,user_id,status from union_members order by union_code,user_id"),
+    getMeta("roles_auto"),
+  ]);
+  return crypto.createHash("sha256").update(JSON.stringify({ currencies, representatives, members, rolesEnabled: rolesEnabled !== "0" })).digest("hex");
+}
+
+async function refreshRolesIfChanged() {
+  if (roleFingerprintRunning) { roleFingerprintPending = true; return; }
+  roleFingerprintRunning = true;
+  try {
+    do {
+      roleFingerprintPending = false;
+      const fingerprint = await getRoleSourceFingerprint();
+      const changed = roleSourceFingerprint !== null && roleSourceFingerprint !== fingerprint;
+      roleSourceFingerprint = fingerprint;
+      // Startup reconciliation is already scheduled by index.js. After that, reconcile only
+      // when membership/ownership/name/kind data actually changes, not on rate-only updates.
+      if (changed && (await getMeta("roles_auto")) !== "0") await syncAutoRoles();
+    } while (roleFingerprintPending);
+  } catch (error) { console.error("automatic role refresh:", error?.message || error); }
+  finally { roleFingerprintRunning = false; if (roleFingerprintPending) scheduleRoleRefresh(); }
+}
+
+async function getAlertSourceFingerprint() {
+  const rows = await q(`select a.id,a.user_id,a.code,a.dir,a.target,a.fired_at,c.rate
+    from alerts a left join currencies c on c.code=a.code where a.fired_at is null order by a.id`);
+  return crypto.createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+}
+
+async function refreshPriceAlertsIfChanged(force = false) {
+  if (alertFingerprintRunning) { alertFingerprintPending = alertFingerprintPending || force; return; }
+  alertFingerprintRunning = true;
+  try {
+    do {
+      const runCheck = force || alertFingerprintPending || alertSourceFingerprint === null;
+      force = false;
+      alertFingerprintPending = false;
+      const fingerprint = await getAlertSourceFingerprint();
+      const changed = alertSourceFingerprint !== null && alertSourceFingerprint !== fingerprint;
+      alertSourceFingerprint = fingerprint;
+      if ((runCheck || changed)) await checkAutoAlerts();
+      // checkAlerts may mark alerts as fired; save the post-check fingerprint to avoid a redundant run.
+      alertSourceFingerprint = await getAlertSourceFingerprint();
+    } while (alertFingerprintPending);
+  } catch (error) { console.error("automatic price alerts:", error?.message || error); }
+  finally { alertFingerprintRunning = false; if (alertFingerprintPending) schedulePriceAlertCheck(); }
+}
+
+async function refreshAutoConfigIfChanged() {
+  const [rows, globalEnabled] = await Promise.all([
+    q(`select guild_id,route_key,enabled,channel_id,interval_minutes,layout,delivery
+      from guild_auto_posts order by guild_id,route_key`),
+    getMeta("auto_global"),
+  ]);
+  const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ rows, globalEnabled: globalEnabled !== "0" })).digest("hex");
+  const changed = autoConfigFingerprint !== null && autoConfigFingerprint !== fingerprint;
+  autoConfigFingerprint = fingerprint;
+  // A changed route setting (channel, layout, delivery, enabled state, interval) can affect any board.
+  if (changed) queueLiveRefresh(ROUTES.map(route => route.key));
+}
+
+async function tickAutoServices() {
+  // These services have their own switches and must keep running even when /auto global is off.
+  // Role reconciliation can involve many Discord API calls, so do not block board publication on it.
+  refreshRolesIfChanged();
+  await Promise.all([refreshPriceAlertsIfChanged(), refreshAutoConfigIfChanged()]);
+}
+
+function scheduleRoleRefresh() {
+  if (roleRefreshTimer) clearTimeout(roleRefreshTimer);
+  roleRefreshTimer = setTimeout(() => {
+    roleRefreshTimer = null;
+    refreshRolesIfChanged();
+  }, 1200);
+  roleRefreshTimer.unref?.();
+}
+
+function schedulePriceAlertCheck() {
+  if (priceAlertTimer) clearTimeout(priceAlertTimer);
+  priceAlertTimer = setTimeout(() => {
+    priceAlertTimer = null;
+    refreshPriceAlertsIfChanged(true);
+  }, 500);
+  priceAlertTimer.unref?.();
+}
+
+setDatabaseChangeHook(tables => {
+  const routes = new Set();
+  let shouldSyncRoles = false;
+  let shouldCheckPriceAlerts = false;
+  for (const table of tables || []) {
+    for (const route of TABLE_ROUTE_DEPENDENCIES[table] || []) routes.add(route);
+    if (ROLE_SOURCE_TABLES.has(table)) shouldSyncRoles = true;
+    if (table === "currencies" || table === "rate_history" || table === "alerts") shouldCheckPriceAlerts = true;
+  }
+  if (routes.size) queueLiveRefresh(routes);
+  if (shouldSyncRoles) scheduleRoleRefresh();
+  if (shouldCheckPriceAlerts) schedulePriceAlertCheck();
+});
 const safeJSON = (v, fallback = null) => { try { return JSON.parse(v || ""); } catch { return fallback; } };
 const dateText = v => v ? String(v).replace("T", " ").slice(0, 16) : "-";
 const num = v => Number.isFinite(Number(v)) ? Number(v) : 0;
@@ -29,7 +205,7 @@ export const commands = [
     .addSubcommand(s => s.setName("configure").setDescription("ตั้งค่าการอัปเดตอัตโนมัติของช่องที่เลือก")
       .addStringOption(o => o.setName("route").setDescription("เลือกช่องตามหมวดธนาคาร").setRequired(true).addChoices(...routeChoices))
       .addBooleanOption(o => o.setName("enabled").setDescription("เปิดหรือปิดการอัปเดตอัตโนมัติ").setRequired(true))
-      .addIntegerOption(o => o.setName("interval").setDescription("ความถี่เป็นนาที (15–10080)").setMinValue(15).setMaxValue(10080))
+      .addIntegerOption(o => o.setName("interval").setDescription("ความถี่เป็นนาที (5–10080)").setMinValue(5).setMaxValue(10080))
       .addChannelOption(o => o.setName("channel").setDescription("ช่องปลายทาง (ไม่ระบุ = ใช้ช่องที่ผูกกับหมวดนี้)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
       .addStringOption(o => o.setName("layout").setDescription("รูปแบบกระดาน").addChoices({ name: "สรุปย่อ", value: "compact" }, { name: "รายละเอียด", value: "detailed" }))
       .addStringOption(o => o.setName("delivery").setDescription("รูปแบบการส่ง").addChoices({ name: "กระดานเดิม (แก้ไขข้อความเดิม)", value: "board" }, { name: "แจ้งเตือน (ส่งเมื่อข้อมูลเปลี่ยน)", value: "alert" })))
@@ -193,9 +369,9 @@ async function resolveChannel(guildId, routeKey, configuredId = null) {
   return ch;
 }
 
-async function publish(guildId, routeKey, { force = false } = {}) {
+async function publish(guildId, routeKey, { force = false, verifyBoard = false } = {}) {
   const key = runKey(guildId, routeKey);
-  if (running.has(key)) return { ok: false, reason: "กำลังอัปเดตช่องนี้อยู่" };
+  if (running.has(key)) return { ok: false, busy: true, reason: "กำลังอัปเดตช่องนี้อยู่" };
   running.add(key);
   try {
     const [cfg] = await q("select * from guild_auto_posts where guild_id=? and route_key=?", [guildId, routeKey]);
@@ -209,12 +385,21 @@ async function publish(guildId, routeKey, { force = false } = {}) {
       return json;
     }) || payload;
     const fingerprint = crypto.createHash("sha256").update(JSON.stringify(fingerprintPayload)).digest("hex");
-    if (delivery === "alert" && !force && cfg?.last_fingerprint === fingerprint) {
-      await q("update guild_auto_posts set last_status='unchanged',last_error=null,updated_at=datetime('now') where guild_id=? and route_key=?", [guildId, routeKey]);
-      return { ok: true, unchanged: true, channelId: ch.id };
-    }
     let msg = null;
-    if (delivery === "board" && cfg?.message_id) {
+    if (!force && cfg?.last_fingerprint === fingerprint) {
+      if (delivery === "alert" || (delivery === "board" && !verifyBoard)) {
+        await q("update guild_auto_posts set last_status='unchanged',last_error=null,updated_at=datetime('now') where guild_id=? and route_key=?", [guildId, routeKey]);
+        return { ok: true, unchanged: true, channelId: ch.id };
+      }
+      if (delivery === "board" && verifyBoard && cfg?.message_id) {
+        try { msg = await ch.messages.fetch(cfg.message_id); } catch { msg = null; }
+        if (msg?.author?.id === ctx.bot?.user?.id) {
+          await q("update guild_auto_posts set last_status='unchanged',last_error=null,updated_at=datetime('now') where guild_id=? and route_key=?", [guildId, routeKey]);
+          return { ok: true, unchanged: true, channelId: ch.id };
+        }
+      }
+    }
+    if (delivery === "board" && cfg?.message_id && !msg) {
       try { msg = await ch.messages.fetch(cfg.message_id); } catch { msg = null; }
     }
     if (delivery === "board" && msg && msg.author?.id === ctx.bot?.user?.id) await msg.edit(payload);
@@ -230,26 +415,75 @@ async function publish(guildId, routeKey, { force = false } = {}) {
   } finally { running.delete(key); }
 }
 
+// Push market boards immediately after an actual rate mutation, without waiting for interval_minutes.
+// board delivery edits the same message; alert delivery sends only when the fingerprint changed.
+export async function publishLiveRoutes(routeKeys = ["rates", "market"], { verifyBoard = false } = {}) {
+  try {
+    if (!ctx.bot?.isReady?.() || (await getMeta("auto_global")) === "0") return { updated: 0, skipped: true, busy: [] };
+    const keys = [...new Set(routeKeys || [])].filter(k => routeMap.has(k));
+    if (!keys.length) return { updated: 0, skipped: false, busy: [] };
+    const placeholders = keys.map(() => "?").join(",");
+    const configs = await q(`select guild_id,route_key from guild_auto_posts where enabled=1 and route_key in (${placeholders}) order by guild_id,route_key`, keys);
+    let updated = 0;
+    const busy = [];
+    for (const cfg of configs) {
+      const result = await withGuildContext(cfg.guild_id, () => publish(cfg.guild_id, cfg.route_key, { verifyBoard }));
+      if (result.ok && !result.unchanged) updated++;
+      else if (result.busy) busy.push(cfg.route_key);
+      else if (!result.ok) console.error(`[auto-live:${cfg.guild_id}:${cfg.route_key}]`, result.reason);
+    }
+    return { updated, skipped: false, busy: [...new Set(busy)] };
+  } catch (error) {
+    console.error("publishLiveRoutes:", error?.message || error);
+    return { updated: 0, error: String(error?.message || error), busy: [] };
+  }
+}
+
+// ใช้เมื่อเปิดระบบรวม/เริ่มบอท เพื่อซิงก์ทุกกระดาน Auto ที่เปิดไว้ ไม่จำกัดแค่ตลาดค่าเงิน
+export async function publishAllEnabledRoutes() {
+  return publishLiveRoutes(ROUTES.map(route => route.key), { verifyBoard: true });
+}
+
 export async function tickAuto() {
+  if (autoTickRunning) return;
+  autoTickRunning = true;
   try {
     if (!ctx.bot?.isReady?.()) return;
+    await tickAutoServices();
     if ((await getMeta("auto_global")) === "0") return;
-    const due = await q("select guild_id,route_key,interval_minutes from guild_auto_posts where enabled=1 and (next_run_at is null or datetime(next_run_at)<=datetime('now')) order by coalesce(next_run_at,'1970-01-01') limit 10");
-    for (const x of due) {
+
+    // Probe every enabled board on a rotating batch, not only rows whose interval elapsed.
+    // This catches direct/external D1 writes that bypass this process's q() write hook.
+    const [countRow] = await q("select count(*) as n from guild_auto_posts where enabled=1");
+    const total = Number(countRow?.n) || 0;
+    if (!total) { autoProbeCursor = 0; return; }
+    if (autoProbeCursor >= total) autoProbeCursor = 0;
+    const limit = Math.min(AUTO_PROBE_BATCH, total);
+    const offset = total > limit ? autoProbeCursor : 0;
+    const configs = await q(`select guild_id,route_key,interval_minutes,
+      case when next_run_at is null or datetime(next_run_at)<=datetime('now') then 1 else 0 end as due
+      from guild_auto_posts where enabled=1 order by guild_id,route_key limit ? offset ?`, [limit, offset]);
+    autoProbeCursor = total > limit ? (offset + configs.length) % total : 0;
+
+    for (const x of configs) {
       const key = runKey(x.guild_id, x.route_key);
       if (running.has(key)) continue;
-      await q("update guild_auto_posts set next_run_at=datetime('now','+' || max(15,interval_minutes) || ' minutes') where guild_id=? and route_key=? and enabled=1", [x.guild_id, x.route_key]);
-      const result = await withGuildContext(x.guild_id, () => publish(x.guild_id, x.route_key));
-      if (!result.ok) console.error(`[auto:${x.guild_id}:${x.route_key}]`, result.reason);
+      if (Number(x.due) === 1) {
+        await q("update guild_auto_posts set next_run_at=datetime('now','+' || max(5,interval_minutes) || ' minutes') where guild_id=? and route_key=? and enabled=1", [x.guild_id, x.route_key]);
+      }
+      // publish() compares content fingerprints first: changed data is pushed, unchanged data is a no-op.
+      const result = await withGuildContext(x.guild_id, () => publish(x.guild_id, x.route_key, { verifyBoard: Number(x.due) === 1 }));
+      if (!result.ok && !result.busy) console.error(`[auto:${x.guild_id}:${x.route_key}]`, result.reason);
     }
   } catch (e) { console.error("tickAuto:", e.message); }
+  finally { autoTickRunning = false; }
 }
 
 async function listStatus(routeKey = null, guildId = currentGuildId()) {
   const rs = routeKey ? await q("select * from guild_auto_posts where guild_id=? and route_key=?", [guildId, routeKey]) : await q("select * from guild_auto_posts where guild_id=? order by route_key", [guildId]);
   const globalOn = (await getMeta("auto_global")) !== "0";
   if (routeKey && !rs.length) return `หมวดนี้ยังไม่ได้ตั้งค่าอัตโนมัติ · ระบบรวม ${globalOn ? "เปิด" : "ปิด"}`;
-  const lines = rs.map(x => `${routeMap.get(x.route_key)?.name || x.route_key}\nสถานะ: ${x.enabled ? "เปิด" : "หยุด"} · ทุก ${num(x.interval_minutes)} นาที · ${x.delivery === "alert" ? "แจ้งเตือนเมื่อข้อมูลเปลี่ยน" : "แก้ไขกระดานเดิม"} · ${x.layout === "compact" ? "สรุปย่อ" : "รายละเอียด"}\nช่อง: ${x.channel_id ? `<#${x.channel_id}>` : "ใช้ช่องที่ผูกไว้"}\nอัปเดตล่าสุด: ${dateText(x.last_sent_at)} · ผล: ${clean(x.last_status || "ยังไม่ทำงาน", 40)}${x.last_error ? `\nข้อผิดพลาด: ${clean(x.last_error, 160)}` : ""}`);
+  const lines = rs.map(x => `${routeMap.get(x.route_key)?.name || x.route_key}\nสถานะ: ${x.enabled ? "เปิด" : "หยุด"} · ซิงก์ทันทีเมื่อข้อมูลต้นทางเปลี่ยน + สแกนฐานข้อมูลทุก 30 วินาที · รอบสำรอง ${num(x.interval_minutes)} นาที · ${x.delivery === "alert" ? "แจ้งเตือนเมื่อข้อมูลเปลี่ยน" : "แก้ไขกระดานเดิม"} · ${x.layout === "compact" ? "สรุปย่อ" : "รายละเอียด"}\nช่อง: ${x.channel_id ? `<#${x.channel_id}>` : "ใช้ช่องที่ผูกไว้"}\nอัปเดตล่าสุด: ${dateText(x.last_sent_at)} · ผล: ${clean(x.last_status || "ยังไม่ทำงาน", 40)}${x.last_error ? `\nข้อผิดพลาด: ${clean(x.last_error, 160)}` : ""}`);
   return `ระบบรวม: **${globalOn ? "เปิด" : "ปิด"}**\n\n${lines.join("\n\n") || "ยังไม่มีการตั้งค่ากระดานอัตโนมัติ"}`;
 }
 
@@ -283,7 +517,9 @@ export async function handle(i, say) {
   if (sub === "global") {
     const on = i.options.getBoolean("enabled");
     await setMeta("auto_global", on ? "1" : "0");
-    return say(`ระบบอัปเดตอัตโนมัติทั้งธนาคาร${on ? "เปิด" : "ปิด"}แล้ว`);
+    if (on) await publishAllEnabledRoutes();
+    else queueLiveRefresh([]);
+    return say(`ระบบอัปเดตอัตโนมัติทั้งธนาคาร${on ? "เปิด" : "ปิด"}แล้ว${on ? " และสั่งซิงก์ทุกกระดานที่เปิดใช้งานทันที" : ""}`);
   }
   if (sub === "status") {
     const route = i.options.getString("route");
@@ -293,7 +529,7 @@ export async function handle(i, say) {
     const profile = i.options.getString("profile"), enabled = i.options.getBoolean("enabled");
     const intervals = {
       balanced: { announcements: 360, manual: 1440, rules: 1440, rates: 30, market: 30, converter: 1440, gold: 60, history: 60, economy_news: 60, world: 60, economic_events: 30, countries: 1440, currencies: 1440, unions: 1440, applications: 30, community: 1440, support: 30, feedback: 60, admin: 60, logs: 15, testing: 60 },
-      live: { announcements: 120, manual: 1440, rules: 1440, rates: 15, market: 15, converter: 1440, gold: 30, history: 30, economy_news: 30, world: 30, economic_events: 15, countries: 720, currencies: 720, unions: 720, applications: 15, community: 720, support: 15, feedback: 30, admin: 30, logs: 15, testing: 30 },
+      live: { announcements: 120, manual: 1440, rules: 1440, rates: 5, market: 5, converter: 1440, gold: 30, history: 30, economy_news: 30, world: 30, economic_events: 15, countries: 720, currencies: 720, unions: 720, applications: 15, community: 720, support: 15, feedback: 30, admin: 30, logs: 15, testing: 30 },
       quiet: { announcements: 720, manual: 1440, rules: 1440, rates: 120, market: 120, converter: 1440, gold: 120, history: 240, economy_news: 180, world: 180, economic_events: 120, countries: 1440, currencies: 1440, unions: 1440, applications: 120, community: 1440, support: 120, feedback: 240, admin: 240, logs: 120, testing: 240 },
     }[profile];
     const mappings = new Map((await q("select route_key,channel_id from guild_channel_routes where guild_id=?", [i.guildId])).map(x => [x.route_key, x.channel_id]));
@@ -311,6 +547,8 @@ export async function handle(i, say) {
       configured++;
     }
     const globalOn = (await getMeta("auto_global")) !== "0";
+    if (globalOn && enabled) await publishAllEnabledRoutes();
+    else if (globalOn) queueLiveRefresh(["admin"]);
     return say(`ติดตั้ง preset **${profile}** แล้ว ${configured}/${ROUTES.length} ช่อง · สถานะ ${enabled ? "เปิด" : "ปิด"}${enabled && !globalOn ? "\nหมายเหตุ: ระบบรวมยังปิดอยู่ ให้ใช้ `/auto global enabled:true` เพื่อเริ่มงาน" : ""}${missing.length ? `\nยังไม่ได้ผูกช่อง ${missing.length} ช่อง: ${missing.join(", ")}` : ""}`);
   }
   const route = i.options.getString("route");
@@ -320,13 +558,14 @@ export async function handle(i, say) {
     const mapped = ch?.id || (await q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [i.guildId, route]))[0]?.channel_id;
     if (!mapped) return say("ยังไม่ได้ผูกช่องสำหรับหมวดนี้ กรุณาใช้ `/channels set` หรือระบุ `channel` ในคำสั่งนี้");
     await q(`insert into guild_auto_posts (guild_id,route_key,enabled,channel_id,interval_minutes,layout,delivery,next_run_at,updated_by,updated_at)
-      values (?,?,?,?,?,?,?,?,?,datetime('now'))
+      values (?,?,?,?,?,?,?,case when ?=1 then datetime('now','+' || ? || ' minutes') else null end,?,datetime('now'))
       on conflict(guild_id,route_key) do update set enabled=excluded.enabled,channel_id=excluded.channel_id,interval_minutes=excluded.interval_minutes,layout=excluded.layout,delivery=excluded.delivery,
-      next_run_at=case when excluded.enabled=1 then datetime('now') else null end,updated_by=excluded.updated_by,updated_at=datetime('now')`,
-      [i.guildId, route, enabled ? 1 : 0, mapped, interval, layout, delivery, enabled ? 1 : 0, i.user.id]);
+      next_run_at=case when excluded.enabled=1 then datetime('now','+' || excluded.interval_minutes || ' minutes') else null end,updated_by=excluded.updated_by,updated_at=datetime('now')`,
+      [i.guildId, route, enabled ? 1 : 0, mapped, interval, layout, delivery, enabled ? 1 : 0, interval, i.user.id]);
+    queueLiveRefresh(["admin"]);
     if (!enabled) return say(`บันทึกการตั้งค่าแล้ว · ปิดการอัปเดตอัตโนมัติของ **${routeMap.get(route)?.name || route}** · ช่อง <#${mapped}>`);
     const result = await publish(i.guildId, route, { force: true });
-    return say(result.ok ? `เปิดกระดานอัตโนมัติแล้ว · **${routeMap.get(route)?.name || route}** · <#${mapped}> · อัปเดตทุก ${interval} นาที · ${delivery === "board" ? "แก้ไขกระดานเดิม" : "ส่งแจ้งเตือนเมื่อข้อมูลเปลี่ยน"}` : `บันทึกการตั้งค่าแล้ว แต่ส่งกระดานไม่สำเร็จ: ${result.reason}`);
+    return say(result.ok ? `เปิดกระดานอัตโนมัติแล้ว · **${routeMap.get(route)?.name || route}** · <#${mapped}> · ซิงก์ทันทีเมื่อข้อมูลต้นทางเปลี่ยน + สแกน D1 ทุก 30 วินาที (รอบสำรอง ${interval} นาที) · ${delivery === "board" ? "แก้ไขกระดานเดิม" : "ส่งแจ้งเตือนเมื่อข้อมูลเปลี่ยน"}` : `บันทึกการตั้งค่าแล้ว แต่ส่งกระดานไม่สำเร็จ: ${result.reason}`);
   }
   if (sub === "run") {
     const result = await publish(i.guildId, route, { force: true });
@@ -337,10 +576,16 @@ export async function handle(i, say) {
     const [exists] = await q("select route_key from guild_auto_posts where guild_id=? and route_key=?", [i.guildId, route]);
     if (!exists) return say("หมวดนี้ยังไม่ได้ตั้งค่า ใช้ `/auto configure` ก่อน");
     await q("update guild_auto_posts set enabled=?,next_run_at=case when ?=1 then datetime('now') else null end,updated_by=?,updated_at=datetime('now') where guild_id=? and route_key=?", [on ? 1 : 0, on ? 1 : 0, i.user.id, i.guildId, route]);
-    return say(`${on ? "เปิด" : "หยุด"}การอัปเดตอัตโนมัติของ **${routeMap.get(route)?.name || route}** แล้ว`);
+    queueLiveRefresh(["admin"]);
+    if (on) {
+      const result = await publish(i.guildId, route, { force: true });
+      return say(result.ok ? `เปิดการอัปเดตอัตโนมัติของ **${routeMap.get(route)?.name || route}** แล้ว และซิงก์ข้อมูลล่าสุดทันที` : `เปิดระบบแล้ว แต่ซิงก์ครั้งแรกไม่สำเร็จ: ${result.reason}`);
+    }
+    return say(`หยุดการอัปเดตอัตโนมัติของ **${routeMap.get(route)?.name || route}** แล้ว`);
   }
   if (sub === "remove") {
     await q("delete from guild_auto_posts where guild_id=? and route_key=?", [i.guildId, route]);
+    queueLiveRefresh(["admin"]);
     return say(`ลบการตั้งค่าอัตโนมัติของ **${routeMap.get(route)?.name || route}** แล้ว (ข้อความเดิมใน Discord จะยังคงอยู่)`);
   }
   if (sub === "clear") {
@@ -352,6 +597,7 @@ export async function handle(i, say) {
       if (msg.author?.id === ctx.bot?.user?.id) await msg.delete();
     } catch { /* already deleted or channel unavailable */ }
     await q("update guild_auto_posts set enabled=0,message_id=null,last_status='cleared',last_sent_at=null,next_run_at=null,updated_at=datetime('now') where guild_id=? and route_key=?", [i.guildId, route]);
+    queueLiveRefresh(["admin"]);
     return say(`ปิดการทำงานอัตโนมัติและลบข้อความล่าสุดของ **${routeMap.get(route)?.name || route}** แล้ว (ข้อความแจ้งเตือนเก่าที่ส่งไว้ก่อนหน้ายังคงเป็นประวัติ)`);
   }
   return false;

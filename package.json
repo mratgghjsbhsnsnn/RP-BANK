@@ -1,9 +1,10 @@
 {
   "name": "rp-bank-bot",
-  "version": "2.4.8",
+  "version": "2.5.3",
   "type": "module",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test:scoring": "node test-economic-scoring.js"
   },
   "dependencies": {
     "discord.js": "^14.22.1",

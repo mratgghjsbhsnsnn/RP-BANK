@@ -191,6 +191,7 @@ export async function handle(i, say, deps) {
   if (n === "reconcile") {
     if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
     const result = await reconcileRates();
+    if (result.corrected || result.recoveredUnlogged) await deps.refreshMarket?.();
     await routeMessage("logs", { content: `ผู้ดูแล ${uid} เรียกตรวจสอบบัญชีเศรษฐกิจ: ตรวจ ${result.checked} สกุล · ปรับ ${result.corrected} สกุล · กู้รายการ ${result.recoveredUnlogged} · shock คงค้าง ${result.activeShocks}/${result.totalShocks}` });
     return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("ตรวจสอบและปรับยอดบัญชีอัตราแลกเปลี่ยน")
       .setDescription(`ตรวจสอบสกุลเงินโรลเพลย์และสกุลเงินรวมทั้งหมด **${result.checked}** สกุล\nปรับอัตราที่ไม่ตรงกับรายการล่าสุดในประวัติ **${result.corrected}** สกุล\nไม่มีประวัติยืนยัน **${result.missingHistory}** สกุล (คงค่าปัจจุบันไว้ ไม่เดาค่าเริ่มต้น)\n\nประมวลผลประวัติ ${result.historyRowsRead} รายการ · ใช้ผลวิเคราะห์เป็นฐานสำรอง ${result.analysisAnchors || 0} สกุล · กู้คืนการเปลี่ยนแปลงที่ไม่มี snapshot ${result.recoveredUnlogged} รายการ · สร้างแรงกระทบจากเหตุการณ์ AWB ${result.eventsBackfilled} รายการ · จากผลวิเคราะห์ ${result.analysesBackfilled} รายการ\nแรงกระทบที่ยังทำงาน ${result.activeShocks}/${result.totalShocks} รายการ\n\nการซ่อมนี้ไม่เรียก AI ซ้ำ ไม่หักผลกระทบเดิมซ้ำ ไม่ลบประวัติ และไม่คืนค่าเงินสู่ค่าเริ่มต้น`)
@@ -296,6 +297,7 @@ export async function handle(i, say, deps) {
       done++;
     }
     await chunk(st);
+    if (done) await deps.refreshMarket?.();
     return say(`รีเซ็ตอัตราเป็นค่าเริ่มต้นเมื่อสร้างสกุลเงินแล้ว ${done} สกุลเงิน${clear ? " (ลบประวัติหลังจุดเริ่มต้นแล้ว)" : " (เก็บประวัติเดิมไว้และบันทึกการรีเซ็ต)"}`);
   }
 
@@ -318,6 +320,7 @@ export async function handle(i, say, deps) {
     // กันรอบวิเคราะห์รายวันของวันนี้ทำงานซ้ำทันทีหลังรีเซ็ต
     st.push(`insert or ignore into analysis_runs (key,kind,to_id,status) values (${sq("d:" + slotKey())},'daily',0,'done');`);
     await chunk(st);
+    await deps.refreshMarket?.();
     return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("รีเซ็ตทั้งระบบเรียบร้อยแล้ว")
       .setDescription(`คืนอัตรา ${restored} สกุลเงิน เป็นค่าเริ่มต้นเมื่อสร้างสกุลเงิน และลบประวัติอัตราหลังจุดเริ่มต้น\nลบรอบวิเคราะห์ บันทึกการวิเคราะห์ สรุปสถานการณ์โลก ประเด็นค้าง เหตุการณ์ AWB ข้อเสนอสหภาพ และบันทึกราคาทองคำท้องถิ่น (ส่วนต่างราคาทองกลับเป็น 0)\n${i.options.getBoolean("keep_chat") ? "เก็บประวัติข้อความไว้ แต่ทำเครื่องหมายว่าวิเคราะห์แล้ว จะไม่ถูกนำมาคำนวณ" : "ลบประวัติข้อความและปฏิกิริยาทั้งหมด"}\n\nสิ่งที่ยังอยู่: สกุลเงิน เจ้าของ ผู้แทน สัญญา สมาชิกสหภาพ การแจ้งเตือนราคา ช่องที่ติดตาม และสกุลเงินจริง/ราคาทองโลก`).setFooter(foot())] });
   }
@@ -363,6 +366,7 @@ export async function handle(i, say, deps) {
     if (snap.world != null) st.push(`insert or replace into meta (k,v) values ('world',${sq(snap.world)});`);
     if (snap.issues != null) st.push(`insert or replace into meta (k,v) values ('issues_ongoing',${sq(snap.issues)});`);
     await chunk(st);
+    await deps.refreshMarket?.();
     const fresh = cs.filter(c => !snap.rates[c.code]).map(c => c.code);
     if (rmNew) for (const c of fresh) await purgeCurrency(c);
     return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("รีเซ็ตเข้าสู่สถานะเริ่มต้นการทดสอบเรียบร้อยแล้ว")

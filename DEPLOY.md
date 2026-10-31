@@ -1,4 +1,4 @@
-# RP-BANK Discord Bot v2.4.8 — GPT-OSS 120B
+# RP-BANK Discord Bot v2.5.3 — GPT-OSS 120B
 
 โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
 
@@ -16,7 +16,7 @@
 1. เปิด Discord Developer Portal แล้วเลือก Application เดียวกับ Token ที่ตั้งใน Render
 2. ใน Bot Settings เปิด `Public Bot` หากต้องการให้เจ้าของ Server อื่นเชิญบอทได้ และเปิด Privileged Gateway Intent `Message Content Intent` เพื่อให้ระบบอ่านข้อความที่กำหนดเป็นแหล่งวิเคราะห์ได้
 3. ไปที่ OAuth2 → URL Generator เลือก Scopes: `bot` และ `applications.commands`
-4. เลือก Permissions ตามการใช้งาน: `View Channels`, `Send Messages`, `Embed Links`, `Read Message History`, `Add Reactions` และ `Manage Roles` (ใช้เมื่อเปิดระบบยศอัตโนมัติ)
+4. เลือก Permissions ตามการใช้งาน: `View Channels`, `Send Messages`, `Embed Links`, `Read Message History`, `Add Reactions`, `Create Private Threads`, `Send Messages in Threads`, `Manage Threads` และ `Manage Roles` (ใช้เมื่อเปิดระบบยศอัตโนมัติ)
 5. เปิด Generated URL แล้วเลือก Server ที่ต้องการ โดยบัญชีผู้เชิญต้องมีสิทธิ์จัดการ Server
 
 เมื่อบอทเข้าร่วม Server ใหม่ จะลงทะเบียน Slash Commands และตรวจจับ/ผูกช่องที่มีชื่อเหมาะสมให้เองใน log จะเห็น `Server พร้อมใช้งาน: ...` และจำนวนคำสั่งที่ลงทะเบียน ไม่มีการสั่งให้บอทออกจาก Server อื่นอีกต่อไป
@@ -32,6 +32,17 @@
 - API endpoint: `https://api.groq.com/openai/v1/chat/completions`
 - Required secret: `GROQ_API_KEY`
 - ชื่อโมเดลกำหนดไว้ใน `lib.js` ไม่ต้องตั้ง `GROQ_MODEL`
+
+
+## ตรวจสอบโมเดลหลัง Deploy
+
+เมื่อเริ่มระบบ Log ต้องแสดงบรรทัดนี้:
+
+```text
+[RP-BANK] Groq model configured: openai/gpt-oss-120b
+```
+
+หากยังพบ `llama-3.3-70b-versatile` ในข้อผิดพลาด หรือไม่มีบรรทัด Log ข้างต้น แสดงว่าโฮสต์กำลังรัน Source/Commit เก่า ให้แทนที่ไฟล์โปรเจกต์ด้วยรุ่นนี้และ Deploy Commit ล่าสุดของ Branch ที่บริการใช้งานอยู่ หากยังไม่เปลี่ยน ให้สั่ง Clear build cache แล้ว Deploy ใหม่ ตรวจสอบด้วยว่า Log ระบุโมเดลตามบรรทัดข้างต้น
 
 ## Environment Variables
 
@@ -51,3 +62,24 @@
 - สำรองฐานข้อมูลก่อน migration/reconciliation
 - อย่าใช้ `/resetrate`, `/resetall` หรือ `/test reset` เพื่อแก้ข้อมูลคลาดเคลื่อน ให้ใช้ `/reconcile`
 - ZIP นี้ไม่มี `node_modules` ต้องรัน `npm install` บนโฮสต์
+
+
+## ฟีเจอร์เพิ่มเติม v2.5.1
+
+- ระบบ AI ประเมินทิศทางค่าเงินทุกชั่วโมง และอัปเดตจากชุดแผน 12 จังหวะ ทุก 5 นาที (ทำงานคู่กับรอบวิเคราะห์เดิม 00:00/12:00)
+- ติดตั้งแผงเช็กค่าเงินด้วย `/market-panel setup` ในช่องอัตราแลกเปลี่ยน
+- ติดตั้งแผง Ticket/ข้อเสนอแนะด้วย `/service-panel setup type:support` และ `/service-panel setup type:feedback`
+- Ticket สร้าง Private Thread; ให้สิทธิ์บอท `Create Private Threads`, `Send Messages in Threads` และ `Manage Threads` ในช่องบริการ
+- ไม่ต้องเพิ่ม Environment Variable ใหม่ ใช้ `GROQ_API_KEY` และ Cloudflare D1 ชุดเดิม
+
+
+### ตรวจสอบหลัง Deploy v2.5.1
+
+1. ใช้ไฟล์ Source Code ทั้งชุดจาก ZIP รุ่นนี้ แล้ว Deploy Latest Commit บนโฮสต์
+2. ตรวจ Log ว่า Groq ใช้ `openai/gpt-oss-120b` และไม่มีการอ้าง `llama-3.3-70b-versatile`
+3. ตรวจว่ารอบที่ยอมรับเหตุการณ์แสดงทั้งเหตุการณ์ต้นทาง สรุปภาพรวม และบทวิเคราะห์ AI แยกตามสกุลเงิน
+4. ตรวจว่าข้อความจาก Webhook ในห้องที่ติดตามถูกบันทึกเป็นแหล่งข้อมูล (ให้บอทมีสิทธิ์ View Channel และ Read Message History)
+5. เปิด Auto รวมด้วย `/auto global enabled:true` และตั้งค่า route ตามต้องการ; กระดานทุกหมวดจะซิงก์ทันทีเมื่อข้อมูลต้นทางเปลี่ยน ไม่จำกัดแค่ `rates`/`market` และมีตัวตรวจ fingerprint ทุก 30 วินาทีเป็น fallback สำหรับ D1 ที่ถูกแก้จากภายนอก ส่วน delivery แบบ `alert` จะส่งเมื่อข้อมูลต่างจากครั้งก่อน
+6. ตรวจ `fx_hourly_cycles` ว่าแผนหนึ่งชั่วโมงมี 12 ticks และ `fx_forecast_ticks` ถูกทำเครื่องหมาย `applied_at` ทุก 5 นาที
+
+ไม่มี Environment Variable ใหม่ที่ต้องเพิ่ม ใช้ `GROQ_API_KEY`, Cloudflare D1 และค่าตั้งต้นเดิม

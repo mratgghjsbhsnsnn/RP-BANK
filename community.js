@@ -1,6 +1,6 @@
 // ระบบทะเบียน ช่องทาง Discord คำร้อง ศูนย์ช่วยเหลือ และข้อเสนอแนะของ AWB
 import { SlashCommandBuilder, EmbedBuilder, ChannelType } from "discord.js";
-import { q, sq, ADMIN, COL, foot, fmt, routeMessage, dm } from "./lib.js";
+import { ctx, q, sq, ADMIN, COL, foot, fmt, routeMessage, dm } from "./lib.js";
 
 export const ROUTES = [
   { key: "announcements", name: "ประกาศจากธนาคาร", aliases: ["ประกาศจากธนาคาร"] },
@@ -34,7 +34,7 @@ const commandRoute = {
   help: "manual", rules: "rules", notify: "community", news: "economy_news", history: "history", broadcast: "admin",
   // คำสั่งบริหารทั้งหมดต้องอยู่ในศูนย์บริหาร ไม่ส่งผู้ดูแลไปใช้คำสั่งในช่องประชาชน
   "request-admin": "admin", "support-admin": "admin", "feedback-admin": "admin",
-  auto: "admin", channels: "admin", reconcile: "admin", resetall: "admin", resetrate: "admin", setrate: "admin",
+  "market-panel": "admin", "service-panel": "admin", auto: "admin", channels: "admin", reconcile: "admin", resetall: "admin", resetrate: "admin", setrate: "admin",
   delcurrency: "admin", addreal: "admin", analyze: "admin", watch: "admin", rep: "admin",
   roles: "admin", goldadmin: "admin", announce: "admin", event: "admin", contract: "admin", test: "testing",
 };
@@ -181,34 +181,42 @@ export async function handle(i, say) {
   }
   if (n === "support") {
     if (sub === "open") {
-      const opened = await q("select id from support_tickets where user_id=? and status='open'", [uid]);
+      const opened = await q("select id from support_tickets where user_id=? and status='open' and (guild_id=? or guild_id is null)", [uid, i.guildId]);
       if (opened.length >= 3) return say("ท่านมีเรื่องที่ยังเปิดอยู่ 3 เรื่องแล้ว กรุณารอผลหรือปิดเรื่องเดิมก่อนเปิดเรื่องใหม่");
       const subject = clean(i.options.getString("subject")), body = clean(i.options.getString("details"));
-      const [r] = await q("insert into support_tickets (user_id,subject,body) values (?,?,?) returning id", [uid, subject, body]);
+      const [r] = await q("insert into support_tickets (user_id,subject,body,guild_id,channel_id) values (?,?,?,?,?) returning id", [uid, subject, body, i.guildId, i.channelId]);
       await routeMessage("support", { embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`แจ้งปัญหา #${r?.id}`)
         .setDescription(`ผู้แจ้ง: <@${uid}>\nหัวข้อ: **${subject}**\n\n${body}\n\nเจ้าหน้าที่สามารถดูและปิดรายการด้วย /support-admin`).setFooter(foot()).setTimestamp()] });
       await routeMessage("logs", { content: `เปิดเรื่องแจ้งปัญหา #${r?.id} โดย ${uid}` });
       return say(`เปิดเรื่องแจ้งปัญหา #${r?.id} แล้ว เจ้าหน้าที่จะตรวจสอบผ่านศูนย์ช่วยเหลือ`);
     }
     if (sub === "mine") {
-      const rs = await q("select id,subject,status,created_at from support_tickets where user_id=? order by id desc limit 12", [uid]);
-      return say({ embeds: [embedList("เรื่องแจ้งปัญหาของท่าน", rs.map(x => `**#${x.id} · ${ticketStatus[x.status] || x.status}**\n${x.subject} · ${x.created_at}`))] });
+      const rs = await q("select id,subject,status,created_at,thread_id from support_tickets where user_id=? and (guild_id=? or guild_id is null) order by id desc limit 12", [uid, i.guildId]);
+      return say({ embeds: [embedList("เรื่องแจ้งปัญหาของท่าน", rs.map(x => `**#${x.id} · ${ticketStatus[x.status] || x.status}**${x.thread_id ? ` · <#${x.thread_id}>` : ""}\n${x.subject} · ${x.created_at}`))] });
     }
     if (sub === "close") {
       const id = i.options.getInteger("id");
-      const [r] = await q("update support_tickets set status='closed',closed_by=?,updated_at=datetime('now') where id=? and user_id=? and status='open' returning subject", [uid, id, uid]);
+      const [r] = await q("update support_tickets set status='closed',closed_by=?,updated_at=datetime('now') where id=? and user_id=? and status='open' and (guild_id=? or guild_id is null) returning subject,thread_id", [uid, id, uid, i.guildId]);
+      if (r?.thread_id) {
+        const thread = await ctx.bot?.channels?.fetch(r.thread_id).catch(() => null);
+        if (thread?.isThread?.()) await thread.setArchived(true, `Closed by ${uid}`).catch(() => {});
+      }
       return say(r ? `ปิดเรื่อง #${id} (${r.subject}) เรียบร้อยแล้ว` : "ไม่พบเรื่องที่เปิดอยู่ของท่านตามเลขที่ระบุ");
     }
   }
   if (n === "support-admin") {
     if (sub === "list") {
-      const rs = await q("select id,user_id,subject,created_at from support_tickets where status='open' order by id limit 25");
-      return say({ embeds: [embedList("เรื่องแจ้งปัญหาที่ยังเปิดอยู่", rs.map(x => `**#${x.id}** · <@${x.user_id}>\n${x.subject} · ${x.created_at}`), COL.gold)] });
+      const rs = await q("select id,user_id,subject,created_at,thread_id from support_tickets where status='open' and (guild_id=? or guild_id is null) order by id limit 25", [i.guildId]);
+      return say({ embeds: [embedList("เรื่องแจ้งปัญหาที่ยังเปิดอยู่", rs.map(x => `**#${x.id}** · <@${x.user_id}>${x.thread_id ? ` · <#${x.thread_id}>` : ""}\n${x.subject} · ${x.created_at}`), COL.gold)] });
     }
     if (sub === "close") {
       const id = i.options.getInteger("id"), note = clean(i.options.getString("note") || "");
-      const [r] = await q("update support_tickets set status='closed',closed_by=?,updated_at=datetime('now') where id=? and status='open' returning user_id,subject", [uid, id]);
+      const [r] = await q("update support_tickets set status='closed',closed_by=?,updated_at=datetime('now') where id=? and status='open' and (guild_id=? or guild_id is null) returning user_id,subject,thread_id", [uid, id, i.guildId]);
       if (!r) return say("ไม่พบเรื่องที่ยังเปิดอยู่ตามเลขที่ระบุ");
+      if (r.thread_id) {
+        const thread = await ctx.bot?.channels?.fetch(r.thread_id).catch(() => null);
+        if (thread?.isThread?.()) await thread.setArchived(true, `Closed by ${uid}`).catch(() => {});
+      }
       await dm(r.user_id, { content: `เรื่องแจ้งปัญหา #${id} (${r.subject}) ถูกปิดโดยเจ้าหน้าที่${note ? `\nผลการดำเนินการ: ${note}` : ""}` });
       await routeMessage("logs", { content: `ผู้ดูแล ${uid} ปิดเรื่องแจ้งปัญหา #${id}${note ? ` · ${note}` : ""}` });
       return say(`ปิดเรื่อง #${id} เรียบร้อยแล้ว`);
@@ -217,15 +225,15 @@ export async function handle(i, say) {
   if (n === "feedback") {
     if (sub === "send") {
       const body = clean(i.options.getString("text"));
-      const [r] = await q("insert into feedback_entries (user_id,body) values (?,?) returning id", [uid, body]);
+      const [r] = await q("insert into feedback_entries (user_id,body,guild_id,channel_id) values (?,?,?,?) returning id", [uid, body, i.guildId, i.channelId]);
       await routeMessage("feedback", { embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`ข้อเสนอแนะ #${r?.id}`)
         .setDescription(`จาก <@${uid}>\n\n${body}`).setFooter(foot()).setTimestamp()] });
       return say(`รับข้อเสนอแนะ #${r?.id} แล้ว ขอบคุณที่ช่วยปรับปรุงระบบ`);
     }
   }
   if (n === "feedback-admin" && sub === "list") {
-    const rs = await q("select id,user_id,body,created_at from feedback_entries order by id desc limit 15");
-    return say({ embeds: [embedList("ข้อเสนอแนะล่าสุด", rs.map(x => `**#${x.id}** · <@${x.user_id}> · ${x.created_at}\n${x.body}`))] });
+    const rs = await q("select id,user_id,body,created_at,thread_id,status from feedback_entries where guild_id=? or guild_id is null order by id desc limit 15", [i.guildId]);
+    return say({ embeds: [embedList("ข้อเสนอแนะล่าสุด", rs.map(x => `**#${x.id}** · <@${x.user_id}> · ${x.created_at} · ${x.status}${x.thread_id ? ` · <#${x.thread_id}>` : ""}\n${x.body}`))] });
   }
   return false;
 }

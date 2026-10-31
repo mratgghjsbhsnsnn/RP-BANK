@@ -15,6 +15,8 @@ import * as multi from "./multi.js";
 import * as roles from "./roles.js";
 import * as community from "./community.js";
 import * as autos from "./auto.js";
+import * as panels from "./panels.js";
+import { tickVolatility } from "./volatility.js";
 import { autocomplete as acHandler, multiOpt } from "./targets.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
 const CONTRACT_TEXT = `**สัญญารับรองอัตราแลกเปลี่ยนสำหรับการโรลเพลย์ · ธนาคารโลกอนิจิน (AWB)**
@@ -266,6 +268,21 @@ async function runAnalysis(key, kind) {
 
 async function processRun(run) {
   const all = await q("select code,name,country,rate,locked,coalesce(kind,'rp') as kind from currencies order by code");
+  // Accepted owner events are separate from chat messages: the source rate is already changed,
+  // but the event still needs one AI pass for its indirect effects on other countries.
+  const eventRunId = run.kind === "event" && /^event:\d+$/.test(String(run.key || ""))
+    ? Number(String(run.key).slice("event:".length)) : null;
+  const pendingAcceptedEvents = await q(`select e.id,e.code,e.title,e.body,e.impact,e.decided_at,c.name,c.country
+    from awb_events e left join currencies c on c.code=e.code
+    where e.status='accepted' and e.cross_effect_run_id is null
+      and (? is null or e.id=?)
+    order by e.id limit 20`, [eventRunId, eventRunId]);
+  const acceptedEventContext = pendingAcceptedEvents.map(e => ({
+    source_event_id: Number(e.id), source_code: e.code, country: e.country || "",
+    currency_name: e.name || "", title: String(e.title || "").slice(0, 120),
+    detail: String(e.body || "").slice(0, 260), impact_already_applied_pct: Number(e.impact) || 0,
+    accepted_at: e.decided_at || ""
+  }));
   const done = new Set((await q("select code from analysis_log where run_id=?", [run.id])).map(r => r.code));
   const todo = all.filter(c => !c.locked && c.rate > 0 && !done.has(c.code) && c.kind === "rp" && c.code !== "USD");
   let issues = [], world = (await getMeta("world")) || "(ยังไม่มี)", counts = {};
@@ -299,16 +316,34 @@ async function processRun(run) {
     });
     try {
       let out = [];
-      if (rel.length) {
+      if (rel.length || acceptedEventContext.length) {
         if (ai) await sleep(7000);
         ai = true;
-        const o = await askAI(promptBatch(world, overview, rel, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate }))));
+        const o = await askAI(promptBatch(world, overview, rel, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate })), acceptedEventContext));
         out = Array.isArray(o) ? o : o.results || [];
       }
       const carried = await loadCarryovers(run.id, slice.map(c => c.code));
       const stmts = [];
       for (const c of slice) {
-        const base = decide(c, out.find(x => String(x.code).toUpperCase() === c.code));
+        let aiResult = out.find(x => String(x.code).toUpperCase() === c.code);
+        // A direct AWB impact is already booked into its source currency at acceptance.
+        // Remove any model factor that tries to apply that same event to the source code again.
+        const sourceEventIds = new Set(acceptedEventContext.filter(e => e.source_code === c.code).map(e => Number(e.source_event_id)));
+        if (aiResult && sourceEventIds.size && Array.isArray(aiResult.factors)) {
+          const duplicate = aiResult.factors.filter(f => sourceEventIds.has(Number(f.source_event_id)));
+          if (duplicate.length) {
+            const remaining = aiResult.factors.filter(f => !sourceEventIds.has(Number(f.source_event_id)));
+            if (!remaining.length) {
+              aiResult = { ...aiResult, change_pct: 0, severity: "none", confidence: 1,
+                reason: "ผลโดยตรงของเหตุการณ์นี้ถูกปรับเข้าสกุลเงินต้นทางแล้ว จึงไม่ปรับซ้ำ",
+                factors: [] };
+            } else {
+              const duplicatedPct = duplicate.reduce((sum, f) => sum + (Number(f.effect_pct) || 0), 0);
+              aiResult = { ...aiResult, change_pct: (Number(aiResult.change_pct) || 0) - duplicatedPct, factors: remaining };
+            }
+          }
+        }
+        const base = decide(c, aiResult, issues, acceptedEventContext);
         const shocks = carried.get(c.code) || [];
         const remedies = (counts.remedies || []).filter(r => r.code === c.code);
         const rawPressure = shocks.reduce((sum, x) => {
@@ -329,11 +364,15 @@ async function processRun(run) {
       await q(stmts.join("\n"));
     } catch (e) { failed++; console.error("ชุดที่", k / 20 + 1, e.message); }
   }
-  { const U = await union.analyzeUnions(run, { issues, world, done, loadCarryovers, carryoverSQL, remedies: counts.remedies || [], applyRemedies }); failed += U.failed; }   // สกุลเงินรวม: วิเคราะห์หลังสกุลเงินปกติ เพื่อใช้ผลของประเทศสมาชิกในรอบเดียวกัน
+  { const U = await union.analyzeUnions(run, { issues, world, done, loadCarryovers, carryoverSQL, acceptedEvents: acceptedEventContext, remedies: counts.remedies || [], applyRemedies }); failed += U.failed; }   // สกุลเงินรวม: วิเคราะห์หลังสกุลเงินปกติ เพื่อใช้ผลของประเทศสมาชิกในรอบเดียวกัน
   // บันทึกแรงกระทบที่ยังดำเนินอยู่จากผลรอบนี้ โดยใช้ issue_id/persistence ที่ AI ส่งมาเท่านั้น
   try { const created = await economy.captureRunShocks(run.id, issues); if (created) console.log(`สร้างแรงกระทบต่อเนื่อง ${created} รายการจากรอบ ${run.id}`); }
   catch (e) { failed++; console.error("บันทึกแรงกระทบเศรษฐกิจ:", e.message); }
   if (!failed) {
+    if (pendingAcceptedEvents.length) {
+      const ids = pendingAcceptedEvents.map(e => Number(e.id)).filter(Number.isInteger);
+      if (ids.length) await q(`update awb_events set cross_effect_run_id=? where cross_effect_run_id is null and id in (${ids.join(",")})`, [run.id]);
+    }
     await q("update events set analyzed=1 where analyzed=0 and id<=?", [run.to_id]);
     await q("update reactions set analyzed=1 where analyzed=0 and created_at<=?", [run.started_at]);
     await q("delete from events where analyzed=1 and created_at < datetime('now','-7 day')");
@@ -344,8 +383,12 @@ async function processRun(run) {
       .setDescription(`เหตุการณ์ **${r.title}**\nคะแนนการแก้ไข **${Math.round(r.score * 100)}/100** · ค่าเงินฟื้นกลับ ${sgn(r.ch)} (แก้ไขสะสม ${Math.round(r.recovered * 100)}%)\n${r.reason}${r.gaps ? `\nสิ่งที่ยังไม่ได้แก้: ${r.gaps}` : ""}`).setFooter(foot())] }).catch(() => {});
     if ((counts.remedies || []).length) { counts.remedyNotified = true; await q("update analysis_runs set sources=? where id=?", [JSON.stringify(counts), run.id]); }
   }
-  const changes = await q("select code,old_rate as o,new_rate as n,severity,reason from analysis_log where run_id=?", [run.id]);
-  const evts = await q("select code,title,impact from awb_events where status='accepted' and decided_at >= datetime('now','-1 day') order by id desc limit 10");
+  const changes = await q(`select a.code,c.name,c.country,a.old_rate as o,a.new_rate as n,a.severity,a.confidence,a.reason,a.factors
+    from analysis_log a left join currencies c on c.code=a.code where a.run_id=?`, [run.id]);
+  const evts = await q(`select e.id,e.code,c.country,e.title,e.body,e.impact,e.decided_at
+    from awb_events e left join currencies c on c.code=e.code
+    where e.status='accepted' and (e.cross_effect_run_id=? or (e.cross_effect_run_id is null and e.decided_at >= datetime('now','-1 day')))
+    order by e.id desc limit 10`, [run.id]);
   await q("update analysis_runs set status=?, finished_at=datetime('now'), n=?, failed=? where id=?", [failed ? "partial" : "done", changes.length, failed, run.id]);
   await gold.goldAfterRun(run, changes);
   await admin.checkAlerts();
@@ -388,17 +431,22 @@ async function ensureDaily() {
       });
     }
     notifyChanges(r.changes);
+    await autos.publishLiveRoutes(["rates", "market", "history", "economy_news", "world", "economic_events"]);
   } catch (e) { console.error("ensureDaily:", e.message); }
 }
 
 async function syncReal() {
+  let changed = false;
   for (const r of await q("select code from currencies where kind='real'")) {
     const d = await (await fetch(`${FX}/rate/USD/${r.code}`)).json();
     if (!(Number(d.rate) > 0)) continue;
     const u = p8(1 / Number(d.rate));
+    const [before] = await q("select rate from currencies where code=?", [r.code]);
     await q([`update currencies set rate=${u} where code=${sq(r.code)};`,
       `insert into rate_history (code,rate,forecast,reason) values (${sq(r.code)},${u},${u},'ข้อมูลจริงจาก Frankfurter');`].join("\n"));
+    if (Number(before?.rate) !== Number(u)) changed = true;
   }
+  if (changed) await autos.publishLiveRoutes(["rates", "market", "history"]);
 }
 
 // ================= การแจ้งเตือน ประกาศ และรายงาน =================
@@ -408,14 +456,38 @@ let bot;
 function reportEmbed(r, title) {
   const ch = r.changes.map(x => ({ ...x, p: pct(x.n, x.o) }));
   const up = ch.filter(x => x.p > 0.05).length, dn = ch.filter(x => x.p < -0.05 && x.n > 0).length, zero = ch.filter(x => x.n === 0).length;
-  const top = [...ch].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.05).slice(0, 12);
+  const top = [...ch].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.005).slice(0, 12);
+  // analysis_log.factors stores a detail object ({sev, conf, ch, owner, factors}), not a bare array.
+  const parseFactors = value => {
+    try {
+      const x = typeof value === "string" ? JSON.parse(value || "{}") : (value || {});
+      return Array.isArray(x) ? x : (Array.isArray(x?.factors) ? x.factors : []);
+    } catch { return []; }
+  };
   const e = new EmbedBuilder().setColor(COL.blue).setTitle(`รายงานภาวะตลาดสกุลเงิน · ${title}`)
     .setDescription(`สกุลเงินที่ประเมิน **${r.n}** สกุล\nแข็งค่า ${up} · อ่อนค่า ${dn} · ทรงตัว ${ch.length - up - dn - zero} · สูญเสียมูลค่าทั้งหมด ${zero}`)
-    .setFooter({ text: "AWB · รายงานข้อมูลตลาด" }).setTimestamp();
-  if (r.evts?.length) e.addFields({ name: "เหตุการณ์ที่ได้รับการยอมรับ (24 ชั่วโมงล่าสุด)", value: r.evts.slice(0, 6).map(x => `${x.code}: ${x.title} (${sgn(x.impact)})`).join("\n").slice(0, 900) });
-  if (r.world && r.world !== "(ยังไม่มี)") e.addFields({ name: "สรุปสถานการณ์โลก", value: r.world.slice(0, 900) });
+    .setFooter({ text: "AWB · รายงานข้อมูลตลาดและกลไกเศรษฐกิจ" }).setTimestamp();
+  if (r.evts?.length) {
+    const eventLines = r.evts.slice(0, 5).map(x => `**${x.code}${x.country ? ` · ${x.country}` : ""} — ${x.title}**\n${String(x.body || "").slice(0, 170)}\nผลโดยตรง ${dir(Number(x.impact))} ${sgn(x.impact)} · อัตราต้นทางได้รับการปรับแล้ว`).join("\n\n");
+    e.addFields({ name: "เหตุการณ์ที่เจ้าของสกุลเงินยอมรับและนำมาประเมินผลต่อเนื่อง", value: eventLines.slice(0, 900) });
+  }
+  if (r.world && r.world !== "(ยังไม่มี)") e.addFields({ name: "สรุปสถานการณ์โลก", value: r.world.slice(0, 800) });
   if (top.length) {
-    e.addFields({ name: "สกุลเงินที่มีการเปลี่ยนแปลงสูงสุด", value: top.slice(0, 5).map(x => `${x.code} ${dir(x.p)} ${sgn(x.p)} เป็น ${fmt(x.n)} USD · ${publicReason(x.reason, 60)}`).join("\n").slice(0, 1000) });
+    e.addFields({ name: "สกุลเงินที่มีการเปลี่ยนแปลงสูงสุด", value: top.slice(0, 5).map(x => `${x.code} ${dir(x.p)} ${sgn(x.p)} เป็น ${fmt(x.n)} USD`).join("\n").slice(0, 800) });
+    for (const x of top.slice(0, 4)) {
+      const factors = parseFactors(x.factors);
+      const mechanism = factors.slice(0, 3).map(f => {
+        const label = String(f.label || "").trim();
+        const effect = Number(f.effect_pct);
+        const score = Number.isFinite(Number(f.economic_score)) ? ` · คะแนน FX ${Number(f.economic_score)}/100` : "";
+        const phase = f.economic_stage ? ` · ${({ proposal: "ข้อเสนอ", announced: "ประกาศ", approved: "อนุมัติ", implementing: "กำลังดำเนินงาน", operational: "ดำเนินงานแล้ว", realized: "เกิดผลจริง" })[f.economic_stage] || f.economic_stage}` : "";
+        const basis = f.economic_basis ? ` — ${String(f.economic_basis).slice(0, 100)}` : "";
+        return label ? `• ${label}${Number.isFinite(effect) && effect !== 0 ? ` (${sgn(effect)} ในปัจจัยนี้)` : ""}${score}${phase}${basis}` : "";
+      }).filter(Boolean).join("\n");
+      const reason = publicReason(x.reason, 220);
+      const detail = `${reason || "มีการประเมินตามปัจจัยทางเศรษฐกิจในรอบวิเคราะห์"}${mechanism ? `\n\n**กลไกอุปสงค์-อุปทานและคะแนนความมีนัยสำคัญ**\n${mechanism}` : "\n\nไม่มีปัจจัยเชิงสาเหตุที่ผ่านเกณฑ์ด้านช่องทางเงินตราต่างประเทศในรอบนี้"}`;
+      e.addFields({ name: `บทวิเคราะห์ AI · ${x.code}${x.country ? ` (${x.country})` : ""} · ${sgn(x.p)}`, value: detail.slice(0, 650) });
+    }
     e.setImage(barURL(top.map(x => x.code), top.map(x => +x.p.toFixed(2))));
   }
   return e;
@@ -506,6 +578,38 @@ async function tickEvents() {
   } catch (e) { console.error("tickEvents:", e.message); }
 }
 
+async function analyzeAcceptedEvent(id, attempt = 0) {
+  try {
+    const eventRun = await runAnalysis(`event:${id}`, "event");
+    if (eventRun.skipped) return;
+    if (eventRun.failed) {
+      if (attempt < 20) {
+        const timer = setTimeout(() => { analyzeAcceptedEvent(id, attempt + 1).catch(() => {}); }, 15000);
+        timer.unref?.();
+      } else console.error(`[AWB event ${id}] analysis remains partial after retries`);
+      return;
+    }
+    const analysisPost = { embeds: [reportEmbed(eventRun, "วิเคราะห์ด่วนหลังยอมรับเหตุการณ์")] };
+    await announce(analysisPost);
+    await notifyChanges(eventRun.changes);
+    await autos.publishLiveRoutes(["rates", "market", "history", "economy_news", "world", "economic_events"]);
+    const [nextPending] = await q(`select id from awb_events where status='accepted' and cross_effect_run_id is null
+      and decided_at >= datetime('now','-7 day') and id<>? order by id limit 1`, [id]);
+    if (nextPending) {
+      const timer = setTimeout(() => { analyzeAcceptedEvent(nextPending.id).catch(() => {}); }, 5000);
+      timer.unref?.();
+    }
+  } catch (error) {
+    if (/กำลังวิเคราะห์/.test(String(error?.message || error)) && attempt < 20) {
+      const timer = setTimeout(() => { analyzeAcceptedEvent(id, attempt + 1).catch(() => {}); }, 15000);
+      timer.unref?.();
+      console.log(`[AWB event ${id}] queued until the active analysis finishes`);
+      return;
+    }
+    console.error(`[AWB event ${id}] cross-border analysis:`, error?.message || error);
+  }
+}
+
 async function onEventButton(i, act, id) {
   await i.deferUpdate();
   const [ev] = await q("select *, (expires_at < datetime('now')) as late from awb_events where id=?", [id]);
@@ -555,6 +659,9 @@ async function onEventButton(i, act, id) {
   await announce(eventNotice);
   await routeMessage("economic_events", eventNotice);
   await routeMessage("history", eventNotice);
+  // The accepted event has already changed its source rate; update the live board before AI cross-impact work.
+  await autos.publishLiveRoutes(["rates", "market", "history"]);
+  await analyzeAcceptedEvent(id);
 }
 
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (ส่งทาง DM ต้องกดยอมรับเอง) =================
@@ -669,10 +776,10 @@ const commands = [
     .addSubcommand(s => s.setName("ignore").setDescription("ยกเว้นห้องหรือหมวดหมู่นี้ (มีผลเหนือการอ่านทั้งหมวด)").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("remove").setDescription("นำออกจากรายการ").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
-  ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands, ...community.commands, ...autos.commands,
+  ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands, ...community.commands, ...autos.commands, ...panels.commands,
 ].map(c => c.setDMPermission(false));
 
-const ADMIN_CMDS = new Set(["roles", "channels", "request-admin", "support-admin", "feedback-admin", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "event", "watch", "rep", "contract", "auto", "broadcast"]);
+const ADMIN_CMDS = new Set(["roles", "channels", "request-admin", "support-admin", "feedback-admin", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "event", "watch", "rep", "contract", "auto", "broadcast", "market-panel", "service-panel"]);
 // คำสั่งที่ควรตอบกลับแบบส่วนตัว: ข้อมูลบัญชี/คำร้อง/การตั้งค่าส่วนบุคคล
 // และคำสั่งผู้ดูแลที่เปลี่ยนข้อมูลหรือการตั้งค่าร่วมของระบบ/Server
 // คำสั่งอ่านข้อมูลทั่วไป (เช่น help, rules, rate, market, registry, history) ให้ตอบในช่องตามปกติ
@@ -681,6 +788,7 @@ const PRIVATE_CMDS = new Set([
   "request", "request-admin", "support", "support-admin", "feedback", "feedback-admin",
   "roles", "channels", "watch", "announce", "event", "rep", "contract", "auto", "broadcast",
   "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal",
+  "market-panel", "service-panel",
 ]);
 function isPrivateCommand(i) {
   const n = i.commandName;
@@ -714,8 +822,9 @@ async function onCommand(i) {
     ? { content: c.slice(0, 1990), allowedMentions: { parse: [] } }
     : { content: null, ...c, allowedMentions: { parse: [] } });
   try {
-    const deps = { sendContract, noteMember, flush, rateEmbed, createOffer };
-    for (const m of [multi, gold, union, admin, roles, community, autos]) if ((await m.handle(i, say, deps)) !== false) return;
+    const deps = { sendContract, noteMember, flush, rateEmbed, createOffer,
+      refreshMarket: () => autos.publishLiveRoutes(["rates", "market", "history"]) };
+    for (const m of [panels, multi, gold, union, admin, roles, community, autos]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "rules") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("กฎระเบียบการใช้งานระบบ AWB")
         .setDescription("ระบบนี้เป็นเครื่องมือจำลองเศรษฐกิจสำหรับโลกโรลเพลย์ ไม่ใช่คำแนะนำการลงทุนหรือข้อมูลอัตราแลกเปลี่ยนเงินจริง")
@@ -733,8 +842,9 @@ async function onCommand(i) {
         .addFields(
           { name: "คำสั่งสำหรับผู้ใช้งาน", value: "`/createcurrency` ยื่นคำขอเปิดสกุลเงิน\n`/mycurrency` ดูข้อมูลสกุลเงินของตนเอง\n`/rate` อัตราแลกเปลี่ยน · `/convert` แปลงสกุลเงิน\n`/market` ภาพรวมตลาด · `/gold price|market|history` ราคาทองคำ\n`/situation` ส่งรายงานสถานการณ์ · `/events` ดูเหตุการณ์ที่ยอมรับแล้ว\n`/world` สถานการณ์โลกและประเด็นต่อเนื่อง · `/news` ข่าวเศรษฐกิจล่าสุด\n`/history` ประวัติตลาด · `/audit code` ประวัติสกุลเงิน\n`/registry country|currency|union` ทะเบียนข้อมูล\n`/request submit|mine` คำร้อง · `/support open|mine|close` แจ้งปัญหา\n`/feedback send` ข้อเสนอแนะ · `/notify` การแจ้งเตือน" },
           { name: "สัญญารับรองอัตราแลกเปลี่ยน", value: "ระบบส่งสัญญาทางข้อความส่วนตัว (DM) ผู้ใช้งานต้องกดยอมรับด้วยตนเอง การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์" },
+          { name: "แผงบริการแบบกดปุ่ม", value: "ผู้ดูแลติดตั้ง /market-panel setup สำหรับตรวจค่าเงิน และ /service-panel setup type:support หรือ feedback สำหรับเปิด Ticket/ส่งข้อเสนอแนะ สมาชิกกดปุ่มและกรอกแบบฟอร์มได้โดยไม่ต้องพิมพ์คำสั่ง" },
           { name: "เหตุการณ์", value: `ข้อเสนอเหตุการณ์ส่งทางข้อความส่วนตัว ต้องกดยอมรับเป็นรายเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายใน ${OFFER_HOURS} ชั่วโมง เหตุการณ์จะไม่มีผลใดๆ` },
-          { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/event`\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`\n`/auto preset` ตั้งค่าทุกช่อง · `/auto configure` ตั้งรายช่อง · `/auto status|run|pause|resume|remove|global|clear` · `/broadcast` ส่งประกาศทางการ" },
+          { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/market-panel setup` ติดตั้งแผงเช็กค่าเงิน · `/service-panel setup` ติดตั้งแผง Ticket/ข้อเสนอแนะ\n`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/event`\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`\n`/auto preset` ตั้งค่าทุกช่อง · `/auto configure` ตั้งรายช่อง · `/auto status|run|pause|resume|remove|global|clear` · `/broadcast` ส่งประกาศทางการ" },
           { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟและประวัติราคา" },
           { name: "สกุลเงินรวม (สหภาพ/ทวีป/ใช้ร่วมหลายประเทศ)", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` จัดการรายชื่อประเทศสมาชิก\n`/union propose` `/union votes` `/union cohesion` ติดตามข้อเสนอ ผลโหวต และความสามัคคีของสมาชิก" },
           { name: "จัดการข้อมูลของท่าน", value: "`/editcurrency` แก้ชื่อ รหัส หรือประเทศ · `/editlog` ประวัติการแก้ไข\nยศสกุลเงินมอบอัตโนมัติ (สกุลเงินรวมมียศ \"สมาชิก ชื่อสกุลเงิน\" ด้วย)\n`/transfer` โอนเจ้าของ · `/alert add|list|remove` แจ้งเตือนเมื่อราคาถึงเป้าหมาย" },
@@ -846,14 +956,24 @@ async function onCommand(i) {
         const id = i.options.getInteger("id");
         const [r] = id ? await q("select * from analysis_runs where id=?", [id]) : await q("select * from analysis_runs order by id desc limit 1");
         if (!r) return say("ไม่พบรอบการวิเคราะห์ที่ระบุ");
-        const lg = (await q("select code,old_rate as o,new_rate as n,severity,confidence,reason from analysis_log where run_id=?", [r.id])).map(x => ({ ...x, p: pct(x.n, x.o) }));
-        const top = [...lg].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.05).slice(0, 10);
+        const lg = (await q("select code,old_rate as o,new_rate as n,severity,confidence,reason,factors from analysis_log where run_id=?", [r.id])).map(x => ({ ...x, p: pct(x.n, x.o) }));
+        const top = [...lg].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.005).slice(0, 10);
         let iss = []; try { iss = JSON.parse(r.issues || "[]"); } catch { /* ignore */ }
         const e = new EmbedBuilder().setColor(COL.blue).setTitle(`บันทึกรอบการวิเคราะห์ที่ ${r.id} · ${r.key}`)
           .setDescription(`สถานะ **${r.status}** · ประเมิน ${lg.length} สกุลเงิน · ประมวลผลไม่สำเร็จ ${r.failed} ชุด\nแหล่งข้อมูล: ${r.sources || "-"}`)
           .setFooter(foot());
         if (iss.length) e.addFields({ name: "ประเด็นที่นำมาพิจารณา", value: iss.slice(0, 6).map(s => `- [${s.src}] ${s.headline} (ผลต่อ ${(s.affected || []).join(",") || "ทั่วไป"}, ความน่าเชื่อถือ ${s.credibility ?? "-"})`).join("\n").slice(0, 1000) });
-        if (top.length) { e.addFields({ name: "สกุลเงินที่มีการเปลี่ยนแปลงสูงสุด", value: top.slice(0, 5).map(x => `${x.code} ${sgn(x.p)} · ${x.severity} · ความเชื่อมั่น ${x.confidence} · ${(x.reason || "").slice(0, 50)}`).join("\n").slice(0, 1000) }); e.setImage(barURL(top.map(x => x.code), top.map(x => +x.p.toFixed(2)))); }
+        if (top.length) {
+          e.addFields({ name: "สกุลเงินที่มีการเปลี่ยนแปลงสูงสุด", value: top.slice(0, 5).map(x => `${x.code} ${sgn(x.p)} · ${x.severity} · ความเชื่อมั่น ${x.confidence} · ${(x.reason || "").slice(0, 90)}`).join("\n").slice(0, 1000) });
+          const detail = top.slice(0, 5).map(x => {
+            let factors = [];
+            try { const raw = JSON.parse(x.factors || "{}"); factors = Array.isArray(raw) ? raw : (Array.isArray(raw?.factors) ? raw.factors : []); } catch {}
+            const causes = factors.slice(0, 2).map(f => f.label ? `• ${String(f.label).slice(0, 100)} · FX ${Number(f.economic_score) || 0}/100 · ผลหลังถ่วง ${sgn(Number(f.effect_pct) || 0)}` : "").filter(Boolean).join("\n");
+            return `**${x.code} · ${sgn(x.p)}**\n${String(x.reason || "ไม่มีคำอธิบายเพิ่มเติม").slice(0, 150)}${causes ? `\n${causes}` : ""}`;
+          }).join("\n\n");
+          if (detail) e.addFields({ name: "กลไกทางเศรษฐกิจ", value: detail.slice(0, 1024) });
+          e.setImage(barURL(top.map(x => x.code), top.map(x => +x.p.toFixed(2))));
+        }
         return say({ embeds: [e] });
       }
       if (sub === "deleterun") {
@@ -867,6 +987,7 @@ async function onCommand(i) {
       await q(lg.flatMap(x => [`update currencies set rate=${x.old_rate} where code=${sq(x.code)};`,
         `insert into rate_history (code,rate,forecast,reason) values (${sq(x.code)},${x.old_rate},${x.old_rate},${sq(`ผู้ดูแลระบบย้อนกลับผลของรอบที่ ${id}`)});`]).join("\n"));
       await q("update analysis_runs set status='rolledback' where id=?", [id]);
+      await autos.publishLiveRoutes(["rates", "market", "history"]);
       return say(`ย้อนกลับอัตราแลกเปลี่ยนจำนวน ${lg.length} สกุลเงินของรอบที่ ${id} เรียบร้อยแล้ว (ข้อมูลของรอบนี้ถือว่าได้รับการวิเคราะห์แล้ว จะไม่ประมวลผลซ้ำ)`);
     }
     if (n === "analyze") {
@@ -879,6 +1000,7 @@ async function onCommand(i) {
       const [announceRoute] = await q("select channel_id from guild_channel_routes where guild_id=? and route_key='announcements'", [i.guildId]);
       if (i.channelId !== announceRoute?.channel_id) await announce({ embeds: [emb] });
       notifyChanges(r.changes);
+      await autos.publishLiveRoutes(["rates", "market", "history", "economy_news", "world", "economic_events"]);
       return say({ embeds: [emb] });
     }
     if (n === "setrate") {
@@ -889,6 +1011,7 @@ async function onCommand(i) {
       if (!c) return say("ไม่พบสกุลเงินที่ระบุในระบบ");
       await q([`update currencies set rate=${usd}, locked=${lock} where code=${sq(code)};`,
         `insert into rate_history (code,rate,forecast,reason,detail) values (${sq(code)},${usd},${usd},${sq(`ผู้ดูแลระบบกำหนดอัตรา${usd === 0 ? " (สูญเสียมูลค่าทั้งหมด)" : ""}`)},${sq(JSON.stringify({ sev: "admin", factors: [{ src: "system", label: "ผู้ดูแลระบบกำหนดอัตรา", effect_pct: +pct(usd, c.rate).toFixed(2), weight: 1 }] }))});`].join("\n"));
+      await autos.publishLiveRoutes(["rates", "market", "history"]);
       return say({ embeds: [await rateEmbed({ ...c, rate: usd, locked: lock })] });
     }
     if (n === "delcurrency") {
@@ -896,6 +1019,7 @@ async function onCommand(i) {
       if (code === "USD") return say("ไม่สามารถยกเลิกสกุลเงิน USD ได้");
       if (code === "XAU") return say("XAU เป็นราคาทองคำตลาดโลก ไม่สามารถยกเลิกได้ (ปิดการสุ่มราคาท้องถิ่นได้ด้วย /goldadmin toggle)");
       await admin.purgeCurrency(code);
+      await autos.publishLiveRoutes(["rates", "market", "history"]);
       return say(`ยกเลิกสกุลเงิน ${code} เรียบร้อยแล้ว (สัญญาที่เกี่ยวข้องถูกบันทึกว่าสิ้นสุด)`);
     }
     if (n === "addreal") {
@@ -915,6 +1039,7 @@ async function onCommand(i) {
         if (vals.length) await q(`insert into rate_history (code,rate,forecast,reason,created_at) values ${vals.join(",")}`);
       } catch (e) { console.error("backfill:", e.message); }
       await q("insert into rate_history (code,rate,forecast,reason) values (?,?,?,?)", [code, usd, usd, "ข้อมูลจริงจาก Frankfurter"]);
+      await autos.publishLiveRoutes(["rates", "market", "history"]);
       return say({ embeds: [await rateEmbed({ code, name, country, rate: usd, locked: 1 })] });
     }
     if (n === "rep") {
@@ -1153,13 +1278,25 @@ bot.once(Events.ClientReady, async () => {
     console.log(`พร้อมใช้งาน: ${bot.user.tag} | Server ${bot.guilds.cache.size} แห่ง | ห้องที่อ่าน ${watch.size} | ยกเว้น ${ignore.size}`);
   } catch (e) { console.error("เชื่อมฐานข้อมูลไม่สำเร็จ:", e.message); }
   setTimeout(ensureDaily, 45000);
+  setTimeout(async () => {
+    try {
+      const [pending] = await q(`select id from awb_events where status='accepted' and cross_effect_run_id is null
+        and decided_at >= datetime('now','-7 day') order by id limit 1`);
+      if (pending) await analyzeAcceptedEvent(pending.id);
+    } catch (error) { console.error("resume accepted-event analysis:", error?.message || error); }
+  }, 30000);
+  setTimeout(tickVolatility, 60000);
   setTimeout(roles.autoSyncAll, 60000);
+  // Catch up every enabled Auto board after startup, including changes made while the bot was offline.
+  setTimeout(() => autos.publishAllEnabledRoutes().catch(e => console.error("Auto startup sync:", e.message)), 65000);
   setTimeout(tickEvents, 90000);
 });
 bot.on(Events.ChannelDelete, ch => {
   Promise.all([
     q("delete from watch_channels where id=?", [ch.id]),
     q("delete from guild_channel_routes where channel_id=?", [ch.id]),
+    q("delete from guild_market_panels where channel_id=?", [ch.id]),
+    q("delete from guild_service_panels where channel_id=?", [ch.id]),
     q("update guild_auto_posts set enabled=0,channel_id=null,next_run_at=null,last_status='channel_deleted',updated_at=datetime('now') where channel_id=?", [ch.id]),
   ]).then(loadWatch).catch(() => {});
 });
@@ -1173,15 +1310,18 @@ async function isTracked(id) {
 }
 bot.on(Events.MessageCreate, m => {
   if (!m.guildId || m.author.id === bot.user.id) return;
-  if (m.author.bot && E.READ_BOTS !== "true") return;
+  // Webhook roleplay is valid source material even though Discord marks webhook authors as bots.
+  // Ordinary bot messages remain ignored unless READ_BOTS=true.
+  if (m.author.bot && !m.webhookId && E.READ_BOTS !== "true") return;
   const text = m.cleanContent?.trim();
   if (!text || !isWatched(m)) return;
   const th = m.channel.isThread();
   if (tracked.size > 5000) tracked.clear();
   tracked.set(m.id, true);
-  noteMember(m.author, m.member?.displayName);
-  buf.push([(th ? m.channel.parent?.name : m.channel.name) || "?", m.member?.displayName || m.author.username,
-    text.slice(0, 1000), m.author.id, m.id, m.reference?.messageId || null]);
+  if (!m.webhookId) noteMember(m.author, m.member?.displayName);
+  const authorLabel = m.member?.displayName || (m.webhookId ? `Webhook: ${m.author.username}` : m.author.username);
+  buf.push([(th ? m.channel.parent?.name : m.channel.name) || "?", authorLabel,
+    text.slice(0, 1000), m.webhookId ? null : m.author.id, m.id, m.reference?.messageId || null]);
 });
 for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRemove, -1]]) {
   bot.on(ev, async (r, u) => {
@@ -1195,10 +1335,13 @@ for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRe
 
 bot.on(Events.InteractionCreate, i => withGuildContext(i.guildId, async () => {
   try {
-    if (i.isButton()) {
-      const [kind, act, arg] = i.customId.split(":");
-      if (kind === "ev") return await onEventButton(i, act, arg);
-      if (kind === "ct") return await onContract(i, act, arg);
+    if (i.isButton?.() || i.isModalSubmit?.()) {
+      if (await panels.handleComponent(i, { rateEmbed })) return;
+      if (i.isButton?.()) {
+        const [kind, act, arg] = i.customId.split(":");
+        if (kind === "ev") return await onEventButton(i, act, arg);
+        if (kind === "ct") return await onContract(i, act, arg);
+      }
       return;
     }
     if (i.isAutocomplete?.()) { await acHandler(i); return; }
@@ -1206,11 +1349,16 @@ bot.on(Events.InteractionCreate, i => withGuildContext(i.guildId, async () => {
     await onCommand(i);
   } catch (e) {
     console.error("interaction:", e.message);
-    if (i.isButton?.()) i.followUp({ content: "ระบบไม่สามารถดำเนินการได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง หรือแจ้งผู้ดูแลระบบ", ...eph }).catch(() => {});
+    if (i.isButton?.() || i.isModalSubmit?.()) {
+      const payload = { content: "ระบบไม่สามารถดำเนินการได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง หรือแจ้งผู้ดูแลระบบ", ...eph };
+      if (i.deferred || i.replied) i.followUp(payload).catch(() => {});
+      else i.reply(payload).catch(() => {});
+    }
   }
 }));
 
-cron.schedule("0 0,12 * * *", ensureDaily, { timezone: TZN });     // วันละ 2 รอบ: 12:00 น. และเที่ยงคืน
+cron.schedule("0 0,12 * * *", ensureDaily, { timezone: TZN });     // รอบวิเคราะห์เหตุการณ์หลักเดิม: วันละ 2 รอบ
+cron.schedule("*/5 * * * *", tickVolatility, { timezone: TZN }); // ใช้แผนที่ AI เตรียมไว้ อัปเดตค่าเงินทุก 5 นาที
 setInterval(ensureDaily, 3600000);
 setInterval(tickEvents, 3600000);
 setInterval(gold.tickGold, 30 * 60e3);

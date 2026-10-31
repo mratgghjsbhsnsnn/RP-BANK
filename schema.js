@@ -214,6 +214,53 @@ export const SCHEMA = [
      user_id text not null,
      primary key (guild_id, code, kind, user_id)
    );`,
+  // ระบบคาดการณ์อัตราแลกเปลี่ยนรายชั่วโมง: เก็บแผน 12 จังหวะทุก 5 นาทีแยกจากรอบวิเคราะห์เหตุการณ์เดิม
+  `create table if not exists fx_hourly_cycles (
+     cycle_key text primary key,
+     status text not null default 'generating',
+     model text,
+     source_run_id integer,
+     currency_count integer default 0,
+     ai_count integer default 0,
+     fallback_count integer default 0,
+     error text,
+     created_at text default (datetime('now')),
+     updated_at text
+   );`,
+  `create table if not exists fx_forecast_ticks (
+     cycle_key text not null,
+     tick_no integer not null,
+     apply_at text not null,
+     code text not null,
+     change_pct real not null,
+     base_rate real not null,
+     forecast_rate real not null,
+     applied_rate real,
+     reason text,
+     created_at text default (datetime('now')),
+     applied_at text,
+     primary key(cycle_key,tick_no,code)
+   );`,
+  `create index if not exists ix_fx_ticks_due on fx_forecast_ticks(applied_at,apply_at);`,
+  `create index if not exists ix_fx_ticks_code on fx_forecast_ticks(code,apply_at);`,
+  // แผงโต้ตอบสำหรับเช็กค่าเงินและเปิด Ticket โดยไม่ต้องพิมพ์ Slash Command ในช่องบริการ
+  `create table if not exists guild_market_panels (
+     guild_id text primary key,
+     channel_id text not null,
+     panel_message_id text,
+     result_message_id text,
+     updated_by text,
+     updated_at text default (datetime('now'))
+   );`,
+  `create table if not exists guild_service_panels (
+     guild_id text not null,
+     route_key text not null,
+     channel_id text not null,
+     panel_message_id text,
+     updated_by text,
+     updated_at text default (datetime('now')),
+     primary key(guild_id,route_key)
+   );`,
   // ระบบคำร้อง/ข้อเสนอ, ศูนย์ช่วยเหลือ และข้อเสนอแนะ
   `create table if not exists bank_requests (
      id integer primary key autoincrement,
@@ -300,6 +347,20 @@ export async function ensureSchema() {
   }
 
   for (const s of SCHEMA) await q(s);
+  // Track which accepted owner events have already been evaluated for cross-border effects.
+  const awbCols = new Set((await q("select name from pragma_table_info('awb_events')")).map(x => x.name));
+  if (awbCols.size && !awbCols.has("cross_effect_run_id")) await q("alter table awb_events add column cross_effect_run_id integer");
+  // Additive migrations: keep every existing support/feedback row and its status.
+  const supportCols = new Set((await q("select name from pragma_table_info('support_tickets')")).map(x => x.name));
+  if (!supportCols.has("guild_id")) await q("alter table support_tickets add column guild_id text");
+  if (!supportCols.has("channel_id")) await q("alter table support_tickets add column channel_id text");
+  if (!supportCols.has("thread_id")) await q("alter table support_tickets add column thread_id text");
+  if (!supportCols.has("closed_by")) await q("alter table support_tickets add column closed_by text");
+  const feedbackCols = new Set((await q("select name from pragma_table_info('feedback_entries')")).map(x => x.name));
+  if (!feedbackCols.has("guild_id")) await q("alter table feedback_entries add column guild_id text");
+  if (!feedbackCols.has("channel_id")) await q("alter table feedback_entries add column channel_id text");
+  if (!feedbackCols.has("thread_id")) await q("alter table feedback_entries add column thread_id text");
+  if (!feedbackCols.has("closed_by")) await q("alter table feedback_entries add column closed_by text");
   const watchCols = new Set((await q("select name from pragma_table_info('watch_channels')")).map(x => x.name));
   if (watchCols.size && !watchCols.has("guild_id")) await q("alter table watch_channels add column guild_id text");
   const autoCols = new Set((await q("select name from pragma_table_info('auto_posts')")).map(x => x.name));

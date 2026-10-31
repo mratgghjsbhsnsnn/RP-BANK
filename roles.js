@@ -26,7 +26,8 @@ async function desired(code) {
   return { c, kinds };
 }
 
-export async function syncCode(code, { dry = false, guildId = currentGuildId() } = {}) {
+const syncLocks = new Map();
+async function syncCodeUnlocked(code, { dry = false, guildId = currentGuildId() } = {}) {
   const rep = { code, created: [], renamed: 0, added: 0, removed: 0, missing: [], errors: [], skipped: false };
   const d = await desired(code);
   if (!d) { rep.skipped = true; return rep; }
@@ -71,6 +72,25 @@ export async function syncCode(code, { dry = false, guildId = currentGuildId() }
   return rep;
 }
 
+// ป้องกัน autoSyncAll และ queueSync สร้างยศเดียวกันพร้อมกันเมื่อมีหลายรายการเปลี่ยนใกล้กัน
+export async function syncCode(code, options = {}) {
+  const resolved = { ...options, guildId: options.guildId ?? currentGuildId() };
+  const key = `${resolved.guildId || "global"}:${code}`;
+  const active = syncLocks.get(key);
+  if (active) {
+    await active;
+    return syncCode(code, resolved); // อ่านสถานะล่าสุดอีกครั้งหลังงานก่อนหน้าจบ
+  }
+  let unlock;
+  const gate = new Promise(resolve => { unlock = resolve; });
+  syncLocks.set(key, gate);
+  try { return await syncCodeUnlocked(code, resolved); }
+  finally {
+    if (syncLocks.get(key) === gate) syncLocks.delete(key);
+    unlock();
+  }
+}
+
 // ซิงก์ทุกสกุลเงินในครั้งเดียว (ไม่ต้องรู้ว่ามีสกุลเงินอะไรบ้าง) ใช้โดย /roles sync, ตอนบอทเริ่มทำงาน และหลังรอบวิเคราะห์
 export async function syncAll({ dry = false, codes = null, guildId = currentGuildId() } = {}) {
   const list = codes || (await q("select code from currencies where coalesce(kind,'rp') in ('rp','union') order by code")).map(c => c.code);
@@ -83,20 +103,25 @@ export async function syncAll({ dry = false, codes = null, guildId = currentGuil
   return { reports, missing, errors, tot: { created: sum("created"), renamed: sum("renamed"), added: sum("added"), removed: sum("removed") }, codes: list };
 }
 let autoRunning = false;
+let autoSyncPending = false;
 export async function autoSyncAll() {
-  if (autoRunning || !ctx.bot) return;
+  if (!ctx.bot) return;
+  if (autoRunning) { autoSyncPending = true; return; }
   autoRunning = true;
   try {
-    if (!(await autoOn())) return;
-    for (const guild of ctx.bot.guilds.cache.values()) {
-      try {
-        if (!(await canManage(guild))) continue;
-        const r = await syncAll({ guildId: guild.id });
-        if (r.tot.created + r.tot.added + r.tot.removed + r.tot.renamed)
-          console.log(`ซิงก์ยศอัตโนมัติ ${guild.name}:`, JSON.stringify(r.tot));
-        if (r.errors.length) console.error(`ซิงก์ยศ ${guild.id} ข้อผิดพลาด:`, r.errors.slice(0, 3).join(" | "));
-      } catch (e) { console.error(`autoSyncAll ${guild.id}:`, e.message); }
-    }
+    do {
+      autoSyncPending = false;
+      if (!(await autoOn())) break;
+      for (const guild of ctx.bot.guilds.cache.values()) {
+        try {
+          if (!(await canManage(guild))) continue;
+          const r = await syncAll({ guildId: guild.id });
+          if (r.tot.created + r.tot.added + r.tot.removed + r.tot.renamed)
+            console.log(`ซิงก์ยศอัตโนมัติ ${guild.name}:`, JSON.stringify(r.tot));
+          if (r.errors.length) console.error(`ซิงก์ยศ ${guild.id} ข้อผิดพลาด:`, r.errors.slice(0, 3).join(" | "));
+        } catch (e) { console.error(`autoSyncAll ${guild.id}:`, e.message); }
+      }
+    } while (autoSyncPending);
   } catch (e) { console.error("autoSyncAll:", e.message); }
   finally { autoRunning = false; }
 }
@@ -151,7 +176,8 @@ export async function handle(i, say) {
   if (sub === "auto") {
     const on = i.options.getBoolean("on");
     await setMeta("roles_auto", on ? "1" : "0");
-    return say(on ? "เปิดการมอบยศอัตโนมัติแล้ว" : "ปิดการมอบยศอัตโนมัติแล้ว (ยังใช้ /roles sync ได้เมื่อต้องการ)");
+    if (on) await autoSyncAll();
+    return say(on ? "เปิดการมอบยศอัตโนมัติแล้ว และซิงก์ยศที่ควรได้รับจากฐานข้อมูลล่าสุดทันที" : "ปิดการมอบยศอัตโนมัติแล้ว (ยังใช้ /roles sync ได้เมื่อต้องการ)");
   }
   if (sub === "status") {
     const [t] = await q("select (select count(*) from guild_currency_roles where guild_id=?) as roles, (select count(*) from guild_role_grants where guild_id=?) as grants", [i.guildId, i.guildId]);
