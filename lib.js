@@ -87,7 +87,7 @@ const histPts = async (code, n = 30) =>
 
 // ================= Groq AI =================
 
-const GROQ_MODEL = "llama-3.3-70b-versatile";
+const GROQ_MODEL = "openai/gpt-oss-120b";
 
 async function askAI(prompt, json = true) {
   let err;
@@ -110,7 +110,7 @@ async function askAI(prompt, json = true) {
                 content: prompt
               }
             ],
-            max_tokens: 8192,
+            max_completion_tokens: 8192,
             ...(json
               ? { response_format: { type: "json_object" } }
               : {})
@@ -123,7 +123,7 @@ async function askAI(prompt, json = true) {
       if (!r.ok) {
         const detail = JSON.stringify(j.error || j).slice(0, 300);
         const accessHint = [400, 403, 404].includes(r.status)
-          ? " ตรวจสอบสิทธิ์ของ API Key และการเปิดใช้โมเดล llama-3.3-70b-versatile ในบัญชี Groq (โมเดลนี้ต้องมีสิทธิ์ Enterprise ตามสถานะปัจจุบัน)."
+          ? " ตรวจสอบว่า GROQ_API_KEY ถูกต้อง และบัญชี Groq เปิดใช้โมเดล openai/gpt-oss-120b ได้."
           : "";
         throw new Error(`Groq HTTP ${r.status}: ${detail}.${accessHint}`);
       }

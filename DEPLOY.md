@@ -1,4 +1,4 @@
-# RP-BANK Discord Bot v2.4.5 — Multi-Server
+# RP-BANK Discord Bot v2.4.8 — GPT-OSS 120B
 
 โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
 
@@ -28,7 +28,7 @@
 ## AI Configuration
 
 - Provider: Groq API
-- Model: `llama-3.3-70b-versatile`
+- Model: `openai/gpt-oss-120b`
 - API endpoint: `https://api.groq.com/openai/v1/chat/completions`
 - Required secret: `GROQ_API_KEY`
 - ชื่อโมเดลกำหนดไว้ใน `lib.js` ไม่ต้องตั้ง `GROQ_MODEL`

@@ -1,4 +1,4 @@
-# RP-BANK Discord Bot v2.4.7 — Professional Public Presentation
+# RP-BANK Discord Bot v2.4.8 — GPT-OSS 120B
 
 รุ่นนี้รวมระบบเดิมของ RP-BANK กับการปรับปรุงบัญชีเศรษฐกิจต่อเนื่อง การซ่อมอัตราย้อนหลัง และการเชื่อมช่อง Discord ให้เป็นระบบเดียวกัน
 
@@ -113,16 +113,17 @@ ZIP ไม่มี `node_modules` และไม่มี secret keys ผู�
 ## โมเดล AI ที่ใช้งาน
 
 - Provider: Groq API (`https://api.groq.com/openai/v1/chat/completions`)
-- Model: `llama-3.3-70b-versatile` (กำหนดใน `lib.js`)
+- Model: `openai/gpt-oss-120b` (กำหนดใน `lib.js`)
 - Secret ที่ต้องตั้งใน Environment: `GROQ_API_KEY`
-- การเรียก AI ทั้งหมดใช้โมเดล `llama-3.3-70b-versatile` ผ่าน Groq API
+- การเรียก AI ทั้งหมดใช้โมเดล `openai/gpt-oss-120b` ผ่าน Groq API
+- รองรับ JSON mode ผ่าน `response_format: { type: "json_object" }`
 
 ## การแยกโปรเจกต์
 
 โปรเจกต์นี้เป็น Discord Bot เท่านั้น ให้นำโฟลเดอร์นี้ไปติดตั้งบน Node.js host แยกจากโปรเจกต์เว็บไซต์ ห้ามนำ `worker.js`, `public/` หรือ `wrangler.jsonc` มาวางในโฟลเดอร์บอท ทั้งสองระบบประสานข้อมูลผ่าน Cloudflare D1 ฐานเดียวกันเท่านั้น
 
 
-> **ข้อกำหนดสิทธิ์ Groq:** ณ วันที่ 31 ตุลาคม 2026 เอกสาร Groq ระบุว่าโมเดลนี้ถูกยุติสำหรับ Free/Developer ตั้งแต่ 16 สิงหาคม 2026 และระบุเป็น Enterprise model บัญชีที่ไม่มีสิทธิ์ Enterprise จะเรียกโมเดลไม่สำเร็จ ต้องใช้ API Key ที่ได้รับสิทธิ์ดังกล่าว
+> **หมายเหตุ:** ต้องใช้ Groq API Key ที่มีสิทธิ์เรียกโมเดล `openai/gpt-oss-120b` ตามโควตาและข้อกำหนดของบัญชี Groq
 
 ## กระดานอัตโนมัติประจำ 21 ช่อง (v2.4.4)
 
