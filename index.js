@@ -3,7 +3,7 @@ import crypto from "crypto";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
-import { ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage, withGuildContext } from "./lib.js";
+import { ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage, withGuildContext } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild } from "./chatfilter.js";
 import * as economy from "./economy.js";
@@ -19,10 +19,10 @@ import { autocomplete as acHandler, multiOpt } from "./targets.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
 const CONTRACT_TEXT = `**สัญญารับรองอัตราแลกเปลี่ยนสำหรับการโรลเพลย์ · ธนาคารโลกอนิจิน (AWB)**
 คู่สัญญา: เจ้าของสกุลเงิน และ AWB
-1. **ขอบเขตการยอมรับ** คู่สัญญายอมรับข้อมูลสกุลเงิน อัตราแลกเปลี่ยน และสถานะทางเศรษฐกิจที่ระบบ AWB กำหนด เป็นข้อมูลอ้างอิงสำหรับการดำเนินบทบาทสมมติร่วมกัน ภายใต้หลักเกณฑ์และวิธีการประเมินที่ระบบประกาศใช้
+1. **ขอบเขตการยอมรับ** คู่สัญญายอมรับข้อมูลสกุลเงิน อัตราแลกเปลี่ยน และสถานะทางเศรษฐกิจที่เผยแพร่ในระบบ AWB เป็นข้อมูลอ้างอิงสำหรับการดำเนินบทบาทสมมติร่วมกัน
 2. **วิธีอ้างอิงอัตราแลกเปลี่ยน** ใช้อัตราล่าสุดที่ปรากฏในระบบ (คำสั่ง /rate และเว็บไซต์ AWB) ณ เวลาที่ใช้ในการโรลเพลย์ ทุกสกุลเงินเทียบกับดอลลาร์สหรัฐ (USD) ซึ่งเป็นสกุลเงินกลาง
 3. **ผลผูกพันภายในโรลเพลย์** การยอมรับนี้มีผลต่อการดำเนินบทบาทสมมติระหว่างคู่สัญญาเท่านั้น มิใช่การรับรองมูลค่าหรือสถานะทางกฎหมายในโลกแห่งความเป็นจริง
-4. **การเปลี่ยนแปลงในอนาคต** ข้อมูลดังกล่าวเปลี่ยนแปลงได้ตามสถานการณ์และผลการประมวลผลของระบบ ทั้งแข็งค่า อ่อนค่า ทรงตัว หรือสูญเสียมูลค่าทั้งหมด โดยทุกการเปลี่ยนแปลงมีบันทึกเหตุผลและตรวจสอบย้อนหลังได้
+4. **การเปลี่ยนแปลงในอนาคต** ข้อมูลดังกล่าวอาจเปลี่ยนแปลงตามสถานการณ์ของโลกโรลเพลย์ ทั้งแข็งค่า อ่อนค่า ทรงตัว หรือสูญเสียมูลค่าทั้งหมด โดยทุกการเปลี่ยนแปลงมีบันทึกเหตุผลและตรวจสอบย้อนหลังได้
 5. **การแก้ไขข้อพิพาท** แจ้งผู้ดูแลระบบ AWB พร้อมหลักฐาน ผู้ดูแลระบบจะพิจารณาและแจ้งผล หากมีการแก้ไขอัตราแลกเปลี่ยน จะบันทึกไว้ในบันทึกการตรวจสอบ
 6. **การสิ้นสุดข้อตกลง** สิ้นสุดเมื่อสกุลเงินถูกยกเลิก หรือเมื่อฝ่ายใดฝ่ายหนึ่งแจ้งผู้ดูแลระบบเพื่อยุติ โดยไม่กระทบบันทึกการเปลี่ยนแปลงที่เกิดขึ้นแล้ว
 7. **ไม่เกี่ยวข้องกับเหตุการณ์หรือประกาศใด** สัญญานี้ไม่ผูกกับเหตุการณ์ ประกาศ หรือข้อเสนอใดโดยเฉพาะ **การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์** เหตุการณ์ทุกรายการต้องได้รับการยอมรับแยกต่างหาก
@@ -63,10 +63,14 @@ async function pairPts(a, b) {
   return pts;
 }
 
+const publicReason = (value, limit = 500) => String(value || "")
+  .replace(/(?:\s*[·|]\s*)?ผลกระทบตกค้างจากเหตุการณ์ก่อนหน้า[^\n]*/g, "")
+  .trim().slice(0, limit);
+
 async function rateEmbed(c) {
   const hs = await histPts(c.code, 30), pts = hs.map(h => h.rate), last = hs.at(-1), zero = !(c.rate > 0);
   const d = pts.length > 1 ? pct(c.rate, pts.at(-2)) : 0, tr = pts.length > 1 ? pct(c.rate, pts[0]) : 0;
-  let det = null; try { det = last?.detail ? JSON.parse(last.detail) : null; } catch { /* ignore */ }
+  const latestReason = publicReason(last?.reason);
   const e = new EmbedBuilder().setColor(zero ? COL.gray : d >= 0 ? COL.up : COL.down)
     .setTitle(`รายงานอัตราแลกเปลี่ยน · ${c.code} (${c.name})`)
     .setDescription(`**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(c.rate)} USD` +
@@ -76,10 +80,9 @@ async function rateEmbed(c) {
       { name: "การเปลี่ยนแปลงเมื่อเทียบกับรอบก่อนหน้า", value: `${dir(d)} ${sgn(d)}`, inline: true },
       { name: "แนวโน้ม (30 รายการล่าสุด)", value: `${dir(tr)} ${sgn(tr)}`, inline: true },
       { name: "ประเทศ", value: c.country || "-", inline: true });
-  if (det?.factors?.length) e.addFields({ name: "ปัจจัยสำคัญ", value: det.factors.slice(0, 3).map(f => `${SRC_TH[f.src] || f.src}: ${f.label} (${sgn(f.effect_pct)})`).join("\n").slice(0, 900) });
   if (c.owner_id) e.addFields({ name: "เจ้าของสกุลเงิน", value: `<@${c.owner_id}>`, inline: true });
   if (c.kind === "union") { const ms = await q("select country from union_members where union_code=? and status='active'", [c.code]); if (ms.length) e.addFields({ name: "ประเทศสมาชิก", value: ms.map(m => m.country).join(", ").slice(0, 900) }); }
-  if (last?.reason) e.addFields({ name: "เหตุผลของการเปลี่ยนแปลงล่าสุด", value: last.reason.slice(0, 500) });
+  if (latestReason) e.addFields({ name: "สรุปการเปลี่ยนแปลงล่าสุด", value: latestReason.slice(0, 500) });
   e.setImage(lineURL(pts.length ? pts : [c.rate], tr >= 0)).setFooter(foot()).setTimestamp();
   if (E.SITE_URL) e.setURL(E.SITE_URL);
   return e;
@@ -407,13 +410,12 @@ function reportEmbed(r, title) {
   const up = ch.filter(x => x.p > 0.05).length, dn = ch.filter(x => x.p < -0.05 && x.n > 0).length, zero = ch.filter(x => x.n === 0).length;
   const top = [...ch].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.05).slice(0, 12);
   const e = new EmbedBuilder().setColor(COL.blue).setTitle(`รายงานภาวะตลาดสกุลเงิน · ${title}`)
-    .setDescription(`รอบการวิเคราะห์ที่ **${r.run.id}** · ประเมิน **${r.n}** สกุลเงิน · ข้อมูลนำเข้า **${r.events}** รายการ\nแข็งค่า ${up} · อ่อนค่า ${dn} · ทรงตัว ${ch.length - up - dn - zero} · สูญเสียมูลค่าทั้งหมด ${zero}` +
-      (r.failed ? `\nหมายเหตุ: ประมวลผลไม่ครบ ${r.failed} ชุด ระบบจะดำเนินการต่อโดยอัตโนมัติ` : ""))
-    .setFooter({ text: `AWB · ตรวจสอบรายละเอียดด้วยคำสั่ง /audit run id:${r.run.id}` }).setTimestamp();
+    .setDescription(`สกุลเงินที่ประเมิน **${r.n}** สกุล\nแข็งค่า ${up} · อ่อนค่า ${dn} · ทรงตัว ${ch.length - up - dn - zero} · สูญเสียมูลค่าทั้งหมด ${zero}`)
+    .setFooter({ text: "AWB · รายงานข้อมูลตลาด" }).setTimestamp();
   if (r.evts?.length) e.addFields({ name: "เหตุการณ์ที่ได้รับการยอมรับ (24 ชั่วโมงล่าสุด)", value: r.evts.slice(0, 6).map(x => `${x.code}: ${x.title} (${sgn(x.impact)})`).join("\n").slice(0, 900) });
   if (r.world && r.world !== "(ยังไม่มี)") e.addFields({ name: "สรุปสถานการณ์โลก", value: r.world.slice(0, 900) });
   if (top.length) {
-    e.addFields({ name: "สกุลเงินที่มีการเปลี่ยนแปลงสูงสุด", value: top.slice(0, 5).map(x => `${x.code} ${dir(x.p)} ${sgn(x.p)} เป็น ${fmt(x.n)} USD · ${(x.reason || "").slice(0, 60)}`).join("\n").slice(0, 1000) });
+    e.addFields({ name: "สกุลเงินที่มีการเปลี่ยนแปลงสูงสุด", value: top.slice(0, 5).map(x => `${x.code} ${dir(x.p)} ${sgn(x.p)} เป็น ${fmt(x.n)} USD · ${publicReason(x.reason, 60)}`).join("\n").slice(0, 1000) });
     e.setImage(barURL(top.map(x => x.code), top.map(x => +x.p.toFixed(2))));
   }
   return e;
@@ -430,7 +432,7 @@ async function notifyChanges(changes) {
       const p = pct(x.n, x.o), pts = (await histPts(x.code, 20)).map(h => h.rate);
       const ok = await dm(own[x.code], { embeds: [new EmbedBuilder().setColor(x.n > 0 ? (p >= 0 ? COL.up : COL.down) : COL.gray)
         .setTitle(`แจ้งการเปลี่ยนแปลงอัตราแลกเปลี่ยน · ${x.code}`)
-        .setDescription(`**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(x.n)} USD\n${dir(p)} ${sgn(p)} (อัตราเดิม ${fmt(x.o)} USD)\nเหตุผล: ${(x.reason || "-").slice(0, 200)}`)
+        .setDescription(`**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(x.n)} USD\n${dir(p)} ${sgn(p)} (อัตราเดิม ${fmt(x.o)} USD)\nเหตุผล: ${publicReason(x.reason, 200) || "-"}`)
         .setImage(lineURL(pts, p >= 0, 560, 220)).setFooter({ text: "ปิดการแจ้งเตือนได้ด้วยคำสั่ง /notify · ตรวจสอบรายละเอียดด้วยคำสั่ง /audit" })] });
       if (ok) { sent++; await sleep(1000); }
     }
@@ -548,7 +550,7 @@ async function onEventButton(i, act, id) {
     .setImage(lineURL(pts, up, 560, 220)).setFooter(foot())] });
   const eventNotice = { embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)
     .setTitle(`ประกาศเหตุการณ์ · ${ev.title}`)
-    .setDescription(`**${c.name} (${c.code})** · ${c.country}\n${ev.body}\n\nอัตราแลกเปลี่ยน${dir(ev.impact)} ${sgn(ev.impact)} เป็น **${fmt(now.rate)} USD**\nผลตกค้างจะค่อย ๆ ลดแรงลงในรอบถัดไป ไม่ได้ย้อนกลับสู่อัตราเดิมโดยอัตโนมัติ`)
+    .setDescription(`**${c.name} (${c.code})** · ${c.country}\n${ev.body}\n\nอัตราแลกเปลี่ยน${dir(ev.impact)} ${sgn(ev.impact)} เป็น **${fmt(now.rate)} USD**`)
     .setImage(lineURL(pts, up, 560, 220)).setFooter(foot()).setTimestamp()] };
   await announce(eventNotice);
   await routeMessage("economic_events", eventNotice);
@@ -626,7 +628,7 @@ const commands = [
   new SlashCommandBuilder().setName("mycurrency").setDescription("แสดงข้อมูลสกุลเงิน สถิติเหตุการณ์ และสถานะสัญญาของท่าน").addStringOption(multiOpt(false, "สกุลเงินที่จะดู หลายสกุลได้ หรือ ALL = สรุปทุกสกุลของท่าน")),
   new SlashCommandBuilder().setName("events").setDescription("แสดงเหตุการณ์ล่าสุดที่เจ้าของสกุลเงินยอมรับแล้ว").addStringOption(multiOpt(false, "กรองตามสกุลเงิน หลายสกุลได้ (เว้นว่าง = ทั้งหมด)"))
     .addStringOption(o => o.setName("status").setDescription("สถานะเหตุการณ์ (ค่าเริ่มต้น ที่ยอมรับแล้ว)").addChoices({ name: "ยอมรับแล้ว", value: "accepted" }, { name: "ปฏิเสธ", value: "declined" }, { name: "สิ้นสุดระยะเวลา", value: "expired" }, { name: "รอตอบรับ", value: "pending" }, { name: "ทั้งหมด", value: "all" })),
-  new SlashCommandBuilder().setName("situation").setDescription("บันทึกสถานการณ์หรือประกาศเพื่อประกอบการวิเคราะห์")
+  new SlashCommandBuilder().setName("situation").setDescription("บันทึกสถานการณ์หรือประกาศที่เกี่ยวข้อง")
     .addStringOption(o => o.setName("text").setDescription("ข้อความสถานการณ์หรือประกาศ").setRequired(true).setMaxLength(1500)),
   new SlashCommandBuilder().setName("notify").setDescription("ตั้งค่าการรับการแจ้งเตือนทางข้อความส่วนตัว")
     .addBooleanOption(o => o.setName("on").setDescription("เปิดการแจ้งเตือน").setRequired(true)),
@@ -649,7 +651,7 @@ const commands = [
   new SlashCommandBuilder().setName("rep").setDescription("ยืนยันผู้แทนของประเทศหรือองค์กร (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
     .addSubcommand(s => s.setName("add").setDescription("ยืนยันผู้ใช้เป็นผู้แทนของสกุลเงิน")
       .addUserOption(o => o.setName("user").setDescription("ผู้แทน").setRequired(true)).addStringOption(codeOpt)
-      .addStringOption(o => o.setName("role").setDescription("บทบาท").addChoices({ name: "เจ้าหน้าที่รัฐ (น้ำหนัก 2)", value: "official" }, { name: "ผู้แทน (น้ำหนัก 1)", value: "rep" })))
+      .addStringOption(o => o.setName("role").setDescription("บทบาท").addChoices({ name: "เจ้าหน้าที่รัฐ", value: "official" }, { name: "ผู้แทน", value: "rep" })))
     .addSubcommand(s => s.setName("remove").setDescription("ถอนสถานะผู้แทน").addUserOption(o => o.setName("user").setDescription("ผู้แทน").setRequired(true)).addStringOption(codeOpt))
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายชื่อผู้แทน").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน (เว้นว่าง = ทั้งหมด)"))),
   new SlashCommandBuilder().setName("contract").setDescription("จัดการสัญญารับรองอัตราแลกเปลี่ยน (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
@@ -671,7 +673,23 @@ const commands = [
 ].map(c => c.setDMPermission(false));
 
 const ADMIN_CMDS = new Set(["roles", "channels", "request-admin", "support-admin", "feedback-admin", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "event", "watch", "rep", "contract", "auto", "broadcast"]);
-const EPH = new Set(["roles", "channels", "request", "request-admin", "support", "support-admin", "feedback", "feedback-admin", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "rules", "notify", "announce", "event", "situation", "rep", "contract", "auto", "broadcast"]);
+// คำสั่งที่ควรตอบกลับแบบส่วนตัว: ข้อมูลบัญชี/คำร้อง/การตั้งค่าส่วนบุคคล
+// และคำสั่งผู้ดูแลที่เปลี่ยนข้อมูลหรือการตั้งค่าร่วมของระบบ/Server
+// คำสั่งอ่านข้อมูลทั่วไป (เช่น help, rules, rate, market, registry, history) ให้ตอบในช่องตามปกติ
+const PRIVATE_CMDS = new Set([
+  "mycurrency", "createcurrency", "editcurrency", "transfer", "alert", "notify", "situation",
+  "request", "request-admin", "support", "support-admin", "feedback", "feedback-admin",
+  "roles", "channels", "watch", "announce", "event", "rep", "contract", "auto", "broadcast",
+  "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal",
+]);
+function isPrivateCommand(i) {
+  const n = i.commandName;
+  // /audit code เป็นประวัติสาธารณะ ส่วนคำสั่งบริหารใน /audit เป็นการอ่าน/แก้ข้อมูลระบบ
+  if (n === "audit") return i.options.getSubcommand(false) !== "code";
+  // /union info/list/propose/votes/cohesion ต้องแสดงให้สมาชิกเห็น; การตั้งค่าและจัดการสมาชิกเป็นส่วนตัว
+  if (n === "union") return union.isEph(i);
+  return PRIVATE_CMDS.has(n);
+}
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -691,7 +709,7 @@ async function onCommand(i) {
     const [dest] = await q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [i.guildId, required]);
     if (dest?.channel_id && dest.channel_id !== i.channelId) return i.reply({ content: `คำสั่งนี้ใช้ในช่อง <#${dest.channel_id}> เพื่อให้ข้อมูลอยู่ในหมวดที่ถูกต้อง`, ...eph });
   }
-  await i.deferReply(EPH.has(n) || (n === "union" && union.isEph(i)) ? eph : {});
+  await i.deferReply(isPrivateCommand(i) ? eph : {});
   const say = c => i.editReply(typeof c === "string"
     ? { content: c.slice(0, 1990), allowedMentions: { parse: [] } }
     : { content: null, ...c, allowedMentions: { parse: [] } });
@@ -703,22 +721,22 @@ async function onCommand(i) {
         .setDescription("ระบบนี้เป็นเครื่องมือจำลองเศรษฐกิจสำหรับโลกโรลเพลย์ ไม่ใช่คำแนะนำการลงทุนหรือข้อมูลอัตราแลกเปลี่ยนเงินจริง")
         .addFields(
           { name: "1 · ความถูกต้องของบทบาท", value: "ส่งข้อมูลและมาตรการในบริบทโรลเพลย์ให้ชัดเจน แยก OOC/เรื่องส่วนตัวออกจากสถานการณ์เศรษฐกิจ และห้ามปลอมแปลงประกาศจากธนาคาร" },
-          { name: "2 · เหตุการณ์และอัตราแลกเปลี่ยน", value: "เหตุการณ์ที่เจ้าของยอมรับจะปรับอัตราเพียงครั้งเดียว ผลตกค้างอาจมีต่อเนื่องหลายรอบ และการสิ้นสุดเหตุการณ์ไม่ได้ทำให้อัตรากลับค่าเดิมทันที" },
-          { name: "3 · การแก้ไขวิกฤต", value: "มาตรการต้องระบุสาเหตุ ขั้นตอน หน่วยงาน ทรัพยากร และผลที่คาดได้ ระบบจะประเมินความสมเหตุสมผลและให้คะแนน ไม่รับรองข้อความที่เพียงกล่าวว่าแก้ไขแล้ว" },
-          { name: "4 · ความเป็นธรรม", value: "ห้ามปั่นข้อความ ปฏิกิริยา หรือข้อมูลซ้ำเพื่อชี้นำผลวิเคราะห์ ธนาคารอาจตัดข้อมูลที่ไม่เกี่ยวข้องหรือไม่ผ่านการตรวจสอบออก" },
+          { name: "2 · เหตุการณ์และอัตราแลกเปลี่ยน", value: "การเปลี่ยนแปลงอัตราแลกเปลี่ยนต้องมีข้อมูลประกอบและสามารถตรวจสอบย้อนหลังได้" },
+          { name: "3 · การแก้ไขวิกฤต", value: "ข้อเสนอควรระบุสาเหตุ มาตรการ ผู้รับผิดชอบ ทรัพยากร และผลที่คาดหมายให้ชัดเจน" },
+          { name: "4 · ความเป็นธรรม", value: "งดส่งข้อความซ้ำหรือดำเนินการใด ๆ ที่รบกวนการใช้งานระบบ" },
           { name: "5 · การยื่นเรื่อง", value: "ใช้ /request เพื่อยื่นคำร้อง /support เพื่อแจ้งปัญหา และ /feedback เพื่อเสนอแนะ ตรวจสถานะคำร้องได้ด้วย /request mine" }
         ).setFooter(foot()).setTimestamp()] });
     }
     if (n === "help") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
-        .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนวันละ 2 รอบ เวลา 12.00 น. และ 00.00 น. และเมื่อผู้ดูแลระบบสั่งการ")
+        .setDescription("ศูนย์ข้อมูลเศรษฐกิจสำหรับโลกโรลเพลย์ ติดตามอัตราแลกเปลี่ยน ภาวะตลาด ข่าวเศรษฐกิจ และข้อมูลสกุลเงินได้ในที่เดียว")
         .addFields(
-          { name: "คำสั่งสำหรับผู้ใช้งาน", value: "`/createcurrency` ยื่นคำขอเปิดสกุลเงิน\n`/mycurrency` ดูข้อมูลสกุลเงินของตนเอง\n`/rate` อัตราแลกเปลี่ยน · `/convert` แปลงสกุลเงิน\n`/market` ภาพรวมตลาด · `/gold price|market|history` ราคาทองคำ\n`/situation` ส่งรายงานสถานการณ์ · `/events` ดูเหตุการณ์ที่ยอมรับแล้ว\n`/world` สถานการณ์โลกและผลกระทบคงค้าง · `/news` ข่าวเศรษฐกิจล่าสุด\n`/history` ประวัติตลาด · `/audit code` ประวัติสกุลเงิน\n`/registry country|currency|union` ทะเบียนข้อมูล\n`/request submit|mine` คำร้อง · `/support open|mine|close` แจ้งปัญหา\n`/feedback send` ข้อเสนอแนะ · `/notify` การแจ้งเตือน" },
+          { name: "คำสั่งสำหรับผู้ใช้งาน", value: "`/createcurrency` ยื่นคำขอเปิดสกุลเงิน\n`/mycurrency` ดูข้อมูลสกุลเงินของตนเอง\n`/rate` อัตราแลกเปลี่ยน · `/convert` แปลงสกุลเงิน\n`/market` ภาพรวมตลาด · `/gold price|market|history` ราคาทองคำ\n`/situation` ส่งรายงานสถานการณ์ · `/events` ดูเหตุการณ์ที่ยอมรับแล้ว\n`/world` สถานการณ์โลกและประเด็นต่อเนื่อง · `/news` ข่าวเศรษฐกิจล่าสุด\n`/history` ประวัติตลาด · `/audit code` ประวัติสกุลเงิน\n`/registry country|currency|union` ทะเบียนข้อมูล\n`/request submit|mine` คำร้อง · `/support open|mine|close` แจ้งปัญหา\n`/feedback send` ข้อเสนอแนะ · `/notify` การแจ้งเตือน" },
           { name: "สัญญารับรองอัตราแลกเปลี่ยน", value: "ระบบส่งสัญญาทางข้อความส่วนตัว (DM) ผู้ใช้งานต้องกดยอมรับด้วยตนเอง การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์" },
           { name: "เหตุการณ์", value: `ข้อเสนอเหตุการณ์ส่งทางข้อความส่วนตัว ต้องกดยอมรับเป็นรายเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายใน ${OFFER_HOURS} ชั่วโมง เหตุการณ์จะไม่มีผลใดๆ` },
           { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/event`\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`\n`/auto preset` ตั้งค่าทุกช่อง · `/auto configure` ตั้งรายช่อง · `/auto status|run|pause|resume|remove|global|clear` · `/broadcast` ส่งประกาศทางการ" },
-          { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟ\nราคาโลกเป็นข้อมูลจริง ส่วนต่างราคาท้องถิ่นระบบสุ่มตามสกุลเงินและสถานการณ์โลก" },
-          { name: "สกุลเงินรวม (สหภาพ/ทวีป/ใช้ร่วมหลายประเทศ)", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` ลงทะเบียนประเทศสมาชิกด้วย Discord ID\n`/union propose` `/union votes` `/union cohesion`\nปฏิกิริยา ✅ เพิ่มน้ำหนัก ❌ ลดน้ำหนัก สมาชิกที่ผู้สร้างรับรองมีน้ำหนักเท่ากัน บุคคลภายนอกมีน้ำหนักต่ำมาก" },
+          { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟและประวัติราคา" },
+          { name: "สกุลเงินรวม (สหภาพ/ทวีป/ใช้ร่วมหลายประเทศ)", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` จัดการรายชื่อประเทศสมาชิก\n`/union propose` `/union votes` `/union cohesion` ติดตามข้อเสนอ ผลโหวต และความสามัคคีของสมาชิก" },
           { name: "จัดการข้อมูลของท่าน", value: "`/editcurrency` แก้ชื่อ รหัส หรือประเทศ · `/editlog` ประวัติการแก้ไข\nยศสกุลเงินมอบอัตโนมัติ (สกุลเงินรวมมียศ \"สมาชิก ชื่อสกุลเงิน\" ด้วย)\n`/transfer` โอนเจ้าของ · `/alert add|list|remove` แจ้งเตือนเมื่อราคาถึงเป้าหมาย" },
           { name: "เลือกหลายสกุลเงิน", value: "`/rate` `/events` `/gold price` `/setrate` `/event trigger` `/resetrate` รองรับหลายสกุล เช่น `THB,JPY` หรือ `ALL` `RP` `UNION` `MINE` และ `ALL -THB` เพื่อยกเว้น พิมพ์แล้วบอทจะแนะนำรหัสให้" })
         .setFooter(foot())] });
@@ -804,7 +822,7 @@ async function onCommand(i) {
       noteMember(i.user, i.member?.displayName);
       await q("insert into events (channel,author,content,author_id) values ('บันทึกสถานการณ์',?,?,?)",
         [i.member?.displayName || i.user.username, i.options.getString("text").trim().slice(0, 1500), i.user.id]);
-      return say("บันทึกข้อมูลสถานการณ์เรียบร้อยแล้ว ระบบจะนำไปประกอบการวิเคราะห์ในรอบถัดไป");
+      return say("บันทึกข้อมูลสถานการณ์เรียบร้อยแล้ว");
     }
     if (n === "notify") {
       const on = i.options.getBoolean("on");
@@ -820,9 +838,9 @@ async function onCommand(i) {
         if (!hs.length) return say("ไม่พบประวัติของสกุลเงินที่ระบุ");
         const ch = hs.map((h, k) => (k ? pct(h.rate, hs[k - 1].rate) : 0));
         return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`บันทึกการเปลี่ยนแปลงอัตราแลกเปลี่ยน · ${code}`)
-          .setDescription(hs.map((h, k) => k ? `<t:${unix(h.created_at)}:d> ${dir(ch[k])} **${sgn(ch[k])}** เป็น ${fmt(h.rate)} USD${h.run_id ? ` (รอบที่ ${h.run_id})` : ""}\n> ${(h.reason || "").slice(0, 90)}` : null).filter(Boolean).reverse().slice(0, 8).join("\n") || "ยังไม่มีการเปลี่ยนแปลง")
+          .setDescription(hs.map((h, k) => k ? `<t:${unix(h.created_at)}:d> ${dir(ch[k])} **${sgn(ch[k])}** เป็น ${fmt(h.rate)} USD${h.run_id ? ` (รอบที่ ${h.run_id})` : ""}\n> ${publicReason(h.reason, 90)}` : null).filter(Boolean).reverse().slice(0, 8).join("\n") || "ยังไม่มีการเปลี่ยนแปลง")
           .setImage(barURL(hs.slice(1).map(h => h.created_at.slice(5, 10)), ch.slice(1).map(v => +v.toFixed(2))))
-          .setFooter({ text: "แหล่งข้อมูลและน้ำหนักปัจจัยของแต่ละรอบ ตรวจสอบได้ด้วยคำสั่ง /audit run (ผู้ดูแลระบบ)" })] });
+          .setFooter(foot())] });
       }
       if (sub === "run") {
         const id = i.options.getInteger("id");
@@ -921,7 +939,7 @@ async function onCommand(i) {
       await q("insert or replace into representatives (user_id,code,role,weight,verified_by) values (?,?,?,?,?)", [u.id, code, role, ROLE_W[role], i.user.id]);
       roles.queueSync(code);
       return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("ยืนยันผู้แทนเรียบร้อยแล้ว")
-        .setDescription(`<@${u.id}> (${u.username}) เป็นผู้แทนของสกุลเงิน **${code}**\nบทบาท: ${ROLE_TH[role]} · น้ำหนัก ${ROLE_W[role]}\nยืนยันโดย <@${i.user.id}>`).setFooter(foot())] });
+        .setDescription(`<@${u.id}> (${u.username}) ได้รับการยืนยันเป็น${ROLE_TH[role]}ของสกุลเงิน **${code}**\nยืนยันโดย <@${i.user.id}>`).setFooter(foot())] });
     }
     if (n === "contract") {
       if (sub === "pending") {

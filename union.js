@@ -336,7 +336,7 @@ export const commands = [
 ];
 
 export const isEph = i => i.options.getSubcommandGroup(false) === "member" || ["create", "settings", "leave"].includes(i.options.getSubcommand(false));
-const memberLine = m => `${m.status === "left" ? "~~" : ""}**${m.country}**${m.member_code ? ` (${m.member_code})` : ""} · น้ำหนัก ${m.weight} · <@${m.user_id}>${m.status === "left" ? "~~ (ถอนตัวแล้ว)" : ""}`;
+const memberLine = m => `${m.status === "left" ? "~~" : ""}**${m.country}**${m.member_code ? ` (${m.member_code})` : ""} · <@${m.user_id}>${m.status === "left" ? "~~ (ถอนตัวแล้ว)" : ""}`;
 
 export async function handle(i, say, deps) {
   if (i.commandName !== "union") return false;
@@ -378,7 +378,7 @@ export async function handle(i, say, deps) {
       await q("update union_members set status='left', left_at=datetime('now') where id=?", [cur.id]);
       queueSync(code);
       announce({ embeds: [new EmbedBuilder().setColor(COL.down).setTitle(`ถอดประเทศสมาชิก · ${code}`).setDescription(`**${cur.country}** ไม่ได้เป็นสมาชิกของ ${u.name} อีกต่อไป`).setFooter(foot()).setTimestamp()] });
-      return say(`ถอด ${cur.country} (<@${user.id}>) ออกจาก ${code} แล้ว การโต้ตอบหลังจากนี้ไม่มีน้ำหนัก`);
+      return say(`ถอด ${cur.country} (<@${user.id}>) ออกจาก ${code} เรียบร้อยแล้ว`);
     }
     const country = i.options.getString("country")?.trim(), ccy = i.options.getString("currency")?.toUpperCase(), w = i.options.getNumber("weight");
     if (ccy) { const [c] = await q("select code from currencies where code=? and coalesce(kind,'rp')='rp'", [ccy]); if (!c) return say("ไม่พบรหัสสกุลเงินของประเทศนี้ในโลกโรลเพลย์"); }
@@ -389,12 +389,12 @@ export async function handle(i, say, deps) {
       await q("insert into union_members (union_code,user_id,country,member_code,weight,added_by) values (?,?,?,?,?,?)", [code, user.id, country, ccy || null, w ?? 1, uid]);
       queueSync(code);
       return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("ลงทะเบียนสมาชิกเรียบร้อยแล้ว")
-        .setDescription(`<@${user.id}> เป็นตัวแทนของ **${country}** ใน ${u.name} (${code})${ccy ? `\nสกุลเงินประเทศ: ${ccy}` : ""}\nน้ำหนัก ${w ?? 1}\nมีน้ำหนักเท่ากับสมาชิกทุกคน ไม่ว่าปฏิกิริยา/การตอบโต้จะเกิดก่อนหรือหลังลงทะเบียน`).setFooter(foot())] });
+        .setDescription(`<@${user.id}> ได้รับการลงทะเบียนเป็นตัวแทนของ **${country}** ใน ${u.name} (${code})${ccy ? `\nสกุลเงินประเทศ: ${ccy}` : ""}`).setFooter(foot())] });
     }
     if (!cur) return say("ผู้ใช้นี้ไม่ได้เป็นสมาชิกที่ใช้งานอยู่ ใช้ /union member add");
     if (!country && !ccy && w == null) return say("กรุณาระบุข้อมูลที่ต้องการแก้ไข (country, currency หรือ weight)");
     await q("update union_members set country=?, member_code=?, weight=? where id=?", [country || cur.country, ccy || cur.member_code, w ?? cur.weight, cur.id]);
-    return say(`แก้ไขข้อมูลสมาชิก <@${user.id}> เรียบร้อยแล้ว: ${country || cur.country}${ccy || cur.member_code ? ` (${ccy || cur.member_code})` : ""} น้ำหนัก ${w ?? cur.weight}`);
+    return say(`บันทึกการแก้ไขข้อมูลสมาชิก <@${user.id}> เรียบร้อยแล้ว`);
   }
 
   if (sub === "settings") {
@@ -412,7 +412,7 @@ export async function handle(i, say, deps) {
     await q("update union_members set status='left', left_at=datetime('now') where id=?", [cur.id]);
     queueSync(code);
     announce({ embeds: [new EmbedBuilder().setColor(COL.down).setTitle(`ประเทศสมาชิกถอนตัว · ${code}`)
-      .setDescription(`**${cur.country}** (น้ำหนัก ${cur.weight}) ถอนตัวจาก ${u.name} ระบบจะนำไปประกอบการวิเคราะห์ในรอบถัดไป`).setFooter(foot()).setTimestamp()] });
+      .setDescription(`**${cur.country}** ถอนตัวจาก ${u.name} เรียบร้อยแล้ว`).setFooter(foot()).setTimestamp()] });
     return say(`ท่านถอนตัวจาก ${code} ในนามของ ${cur.country} เรียบร้อยแล้ว`);
   }
 
@@ -427,8 +427,8 @@ export async function handle(i, say, deps) {
     const [p] = await q("select id from union_proposals where union_code=? order by id desc limit 1", [code]);
     deps.noteMember(i.user, i.member?.displayName);
     const msg = await i.editReply({ content: null, allowedMentions: { parse: [] }, embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`ข้อเสนอที่ ${p.id} · ${u.name} (${code})`)
-      .setDescription(text).addFields({ name: "ผู้เสนอ", value: `<@${uid}>`, inline: true }, { name: "ปิดโหวต", value: `<t:${unix(closes)}:R>`, inline: true }, { name: "องค์ประชุมขั้นต่ำ", value: `${Math.round(u.quorum * 100)}% ของน้ำหนัก`, inline: true })
-      .setFooter({ text: "กด ✅ เห็นด้วย หรือ ❌ คัดค้าน · นับเฉพาะสมาชิกที่ผู้สร้างรับรองไว้ในระบบ" })] });
+      .setDescription(text).addFields({ name: "ผู้เสนอ", value: `<@${uid}>`, inline: true }, { name: "ปิดโหวต", value: `<t:${unix(closes)}:R>`, inline: true })
+      .setFooter({ text: "สมาชิกสามารถกด ✅ เพื่อสนับสนุน หรือ ❌ เพื่อคัดค้าน" })] });
     await q("update union_proposals set msg_id=?, channel_id=? where id=?", [msg.id, msg.channelId, p.id]);
     await q("insert into events (channel,author,content,author_id,msg_id) values (?,?,?,?,?)", ["union:" + code, i.member?.displayName || i.user.username, `[ข้อเสนอที่ ${p.id} ของ ${u.name}] ${text}`.slice(0, 1000), uid, msg.id]);
     try { await msg.react("✅"); await msg.react("❌"); } catch { /* ไม่มีสิทธิ์เพิ่มปฏิกิริยา */ }
@@ -439,15 +439,15 @@ export async function handle(i, say, deps) {
   if (sub === "votes") {
     const r = await proposalResults(u, members);
     return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`ผลโหวตข้อเสนอ · ${u.name} (${code})`)
-      .setDescription(r.list.map(p => `**#${p.id}** [${PST[p.status]}] ${p.text.slice(0, 80)}\n> ✅ ${p.s.toFixed(1)} น้ำหนัก${p.S.length ? ` [${p.S.join(",")}]` : ""} · ❌ ${p.o.toFixed(1)} น้ำหนัก${p.O.length ? ` [${p.O.join(",")}]` : ""} · เข้าร่วม ${Math.round(p.part * 100)}% (ต้องการ ${Math.round(u.quorum * 100)}%)`).join("\n").slice(0, 3900) || "ยังไม่มีข้อเสนอ")
-      .setFooter({ text: "นับเฉพาะสมาชิกที่ลงทะเบียน แต่ละประเทศนับเสียงของผู้มีน้ำหนักสูงสุดต่อฝ่าย" })] });
+      .setDescription(r.list.map(p => `**#${p.id}** · ${PST[p.status]}\n${p.text.slice(0, 120)}\n> ✅ สนับสนุน ${p.S.length} ประเทศ · ❌ คัดค้าน ${p.O.length} ประเทศ · การมีส่วนร่วม ${Math.round(p.part * 100)}%`).join("\n\n").slice(0, 3900) || "ยังไม่มีข้อเสนอ")
+      .setFooter({ text: "สรุปผลการลงมติของสมาชิก" })] });
   }
   const sig = await unionSignals(u, members);
   if (sub === "cohesion") {
     const e = new EmbedBuilder().setColor(sig.cohR == null ? COL.gray : sig.cohR >= 0 ? COL.up : COL.down).setTitle(`ความสามัคคีของสมาชิก · ${u.name} (${code})`)
-      .setDescription(sig.cohR == null ? "ยังไม่มีปฏิกิริยาต่อเรื่องที่เกี่ยวข้องในช่วง 7 วันล่าสุด" :
-        `**ดัชนีความสามัคคี ${sig.cohR >= 0 ? "+" : ""}${(sig.cohR * 100).toFixed(0)}%** (${sig.cohR >= 0 ? "สมาชิกสนับสนุนมากกว่า" : "สมาชิกคัดค้านมากกว่า"})\nเข้าร่วม ${Math.round(sig.part * 100)}% ของน้ำหนัก · องค์ประชุม ${Math.round(u.quorum * 100)}% **${sig.quorumMet ? "ครบ มีผลต่อการคำนวณ" : "ไม่ครบ ยังไม่มีผลต่อการคำนวณ"}**`)
-      .addFields({ name: "ข้อมูล 7 วันล่าสุด", value: `ข้อความที่เกี่ยวข้อง ${sig.nMsg} · การตอบโต้ ${sig.nReplies} (จากสมาชิก ${sig.memberReplies} คน)\nปฏิกิริยาจากบุคคลภายนอก (นับด้วยน้ำหนักต่ำมาก) ${sig.outside} รายการ` }).setFooter(foot());
+      .setDescription(sig.cohR == null ? "ยังไม่มีข้อมูลการมีส่วนร่วมในช่วง 7 วันล่าสุด" :
+        `**ดัชนีความสามัคคี ${sig.cohR >= 0 ? "+" : ""}${(sig.cohR * 100).toFixed(0)}%** (${sig.cohR >= 0 ? "สมาชิกสนับสนุนมากกว่า" : "สมาชิกคัดค้านมากกว่า"})\nการมีส่วนร่วม ${Math.round(sig.part * 100)}% · สถานะองค์ประชุม: ${sig.quorumMet ? "ครบ" : "ยังไม่ครบ"}`)
+      .addFields({ name: "ข้อมูล 7 วันล่าสุด", value: `ประเด็นที่เกี่ยวข้อง ${sig.nMsg} · การตอบกลับ ${sig.nReplies} (จากสมาชิก ${sig.memberReplies} คน)` }).setFooter(foot());
     return say({ embeds: [e] });
   }
   // info
@@ -457,7 +457,7 @@ export async function handle(i, say, deps) {
     .setDescription(`${u.description ? u.description + "\n\n" : ""}**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(u.rate)} USD\n${dir(p)} ${sgn(p)} เทียบกับรอบก่อนหน้า · แนวโน้ม ${dir(tr)} ${sgn(tr)}`)
     .addFields({ name: "ภูมิภาค/กลุ่มประเทศ", value: u.country || "-", inline: true }, { name: "ผู้สร้าง", value: u.owner_id ? `<@${u.owner_id}>` : "-", inline: true },
       { name: `ประเทศสมาชิก (${members.length})`, value: members.map(memberLine).join("\n").slice(0, 1000) || "ยังไม่มีสมาชิก ใช้ /union member add" },
-      { name: "ความสามัคคี", value: sig.cohR == null ? "ยังไม่มีข้อมูล" : `${sig.cohR >= 0 ? "+" : ""}${(sig.cohR * 100).toFixed(0)}% · เข้าร่วม ${Math.round(sig.part * 100)}% (${sig.quorumMet ? "ครบองค์ประชุม" : "ไม่ครบองค์ประชุม"})`, inline: true },
+      { name: "ความสามัคคี", value: sig.cohR == null ? "ยังไม่มีข้อมูล" : `${sig.cohR >= 0 ? "+" : ""}${(sig.cohR * 100).toFixed(0)}% · การมีส่วนร่วม ${Math.round(sig.part * 100)}%`, inline: true },
       { name: "ข้อเสนอที่กำลังโหวต", value: String(props), inline: true })
     .setImage(lineURL(hs.length ? hs : [u.rate], tr >= 0)).setFooter(foot());
   return say({ embeds: [e] });

@@ -80,7 +80,7 @@ export const commands = [
     .addSubcommand(s => s.setName("country").setDescription("ทะเบียนประเทศในระบบ").addStringOption(o => o.setName("search").setDescription("ค้นหาชื่อประเทศหรือรหัสสกุลเงิน").setMaxLength(60)))
     .addSubcommand(s => s.setName("currency").setDescription("ทะเบียนสกุลเงินทั้งหมด").addStringOption(o => o.setName("search").setDescription("ค้นหาชื่อหรือรหัสสกุลเงิน").setMaxLength(60)))
     .addSubcommand(s => s.setName("union").setDescription("ทะเบียนสหภาพและสกุลเงินร่วม").addStringOption(o => o.setName("search").setDescription("ค้นหาชื่อหรือรหัสสหภาพ").setMaxLength(60))),
-  new SlashCommandBuilder().setName("world").setDescription("ดูสถานการณ์โลกและแรงกดดันทางเศรษฐกิจที่ยังคงค้าง"),
+  new SlashCommandBuilder().setName("world").setDescription("ดูสถานการณ์โลกและประเด็นที่ยังส่งผลต่อเนื่อง"),
   new SlashCommandBuilder().setName("request").setDescription("ยื่นคำร้องหรือข้อเสนอถึงธนาคาร")
     .addSubcommand(s => s.setName("submit").setDescription("ส่งคำร้องใหม่")
       .addStringOption(o => o.setName("type").setDescription("ประเภทคำร้อง").setRequired(true).addChoices(
@@ -142,10 +142,10 @@ export async function handle(i, say) {
   if (n === "world") {
     const [w] = await q("select v from meta where k='world'");
     const shocks = await q("select code,title,kind,carry_pct,intensity,rounds_left from economic_shocks where active=1 and rounds_left>0 order by abs(carry_pct*intensity) desc,id desc limit 15");
-    const active = shocks.map(x => `**${x.code} · ${x.title}**\nแรงกดดันรอบถัดไป ${Number(x.carry_pct * x.intensity).toFixed(2)}% · เหลือ ${x.rounds_left} รอบ`);
+    const active = shocks.map(x => `**${x.code} · ${x.title}**\nสถานะ: ยังส่งผลต่อเนื่อง`);
     const e = new EmbedBuilder().setColor(COL.blue).setTitle("สถานการณ์โลกและเสถียรภาพทางเศรษฐกิจ")
-      .setDescription((w?.v || "ยังไม่มีสรุปสถานการณ์โลก") + "\n\nผลกระทบเก่าถูกคำนวณจากทะเบียนแรงกดดันแยกต่างหาก ไม่ส่งกลับให้ AI วิเคราะห์ซ้ำ")
-      .addFields({ name: `ผลกระทบที่ยังคงค้าง (${shocks.length})`, value: active.join("\n\n").slice(0, 1000) || "ไม่มีแรงกดดันคงค้าง" })
+      .setDescription(w?.v || "ยังไม่มีสรุปสถานการณ์โลก")
+      .addFields({ name: `ประเด็นที่ยังส่งผลต่อเนื่อง (${shocks.length})`, value: active.join("\n\n").slice(0, 1000) || "ไม่มีประเด็นที่ยังส่งผลต่อเนื่อง" })
       .setFooter(foot()).setTimestamp();
     return say({ embeds: [e] });
   }

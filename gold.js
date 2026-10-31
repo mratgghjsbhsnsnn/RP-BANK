@@ -233,7 +233,7 @@ export async function handle(i, say) {
       const key = sq(`adm:${Date.now()}`);
       if (w.usd > 0) for (const c of rows) if (c.rate > 0) st.push(`insert or replace into gold_log (key,code,world_usd,premium,local_oz) values (${key},${sq(c.code)},${w.usd},${p},${p8(w.usd / c.rate * (1 + p / 100))});`);
       await chunkQ(st);
-      return say(`กำหนดส่วนต่างราคาทองคำเป็น ${sgn(p)} ให้ ${rows.length === 1 ? rows[0].code : rows.length + " สกุลเงิน"} เรียบร้อยแล้ว (ระบบสุ่มจะค่อย ๆ ดึงค่ากลับสู่ภาวะปกติในรอบถัดไป)${problems(R) ? "\n" + problems(R) : ""}`);
+      return say(`บันทึกส่วนต่างราคาทองคำ ${sgn(p)} ให้ ${rows.length === 1 ? rows[0].code : rows.length + " สกุลเงิน"} เรียบร้อยแล้ว${problems(R) ? "\n" + problems(R) : ""}`);
     }
     if (sub === "reset") {
       const input = i.options.getString("code");

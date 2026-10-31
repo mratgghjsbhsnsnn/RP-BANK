@@ -14,9 +14,10 @@ const clean = (v, n = 180) => String(v ?? "").replace(/@everyone|@here/g, "(ment
 const safeJSON = (v, fallback = null) => { try { return JSON.parse(v || ""); } catch { return fallback; } };
 const dateText = v => v ? String(v).replace("T", " ").slice(0, 16) : "-";
 const num = v => Number.isFinite(Number(v)) ? Number(v) : 0;
+const publicReason = v => String(v || "").replace(/(?:\s*[·|]\s*)?ผลกระทบตกค้างจากเหตุการณ์ก่อนหน้า[^\n]*/g, "").trim();
 
 export const commands = [
-  new SlashCommandBuilder().setName("news").setDescription("อ่านข่าวเศรษฐกิจและประเด็นจาก AI รอบล่าสุด"),
+  new SlashCommandBuilder().setName("news").setDescription("อ่านข่าวเศรษฐกิจและประเด็นล่าสุด"),
   new SlashCommandBuilder().setName("history").setDescription("ดูประวัติตลาดและการเปลี่ยนแปลงอัตราแลกเปลี่ยน")
     .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน (เว้นว่าง = ทั้งตลาด)").setMaxLength(8))
     .addIntegerOption(o => o.setName("limit").setDescription("จำนวนรายการ 5–20 (ค่าเริ่มต้น 12)").setMinValue(5).setMaxValue(20)),
@@ -79,7 +80,7 @@ async function boardPayload(routeKey, layout = "detailed") {
     return { embeds: [baseEmbed("คู่มือการใช้งานธนาคาร", text)] };
   }
   if (routeKey === "rules") {
-    const text = "1. ระบบ RP-BANK เป็นระบบจำลองเศรษฐกิจสำหรับบทบาทสมมติ ไม่ใช่บริการทางการเงินจริง\n2. การเปลี่ยนแปลงอัตราต้องมีข้อมูลและเหตุผลที่ตรวจสอบได้\n3. เหตุการณ์ที่ยอมรับแล้วมีผลต่ออัตราเพียงครั้งเดียว ส่วนแรงกดดันคงค้างส่งผลต่อรอบถัดไปตามแบบจำลอง\n4. การแก้ไขวิกฤตต้องระบุมาตรการ ผู้รับผิดชอบ ทรัพยากร และผลที่คาดหมาย\n5. ห้ามปั่นข้อความหรือส่งข้อมูลซ้ำเพื่อชี้นำ AI\n6. ห้ามปลอมแปลงประกาศหรือสวมสิทธิ์ผู้ดูแล\n7. ใช้ `/request`, `/support` และ `/feedback` สำหรับติดต่อธนาคาร\n8. คำตัดสินของผู้ดูแลต้องมีบันทึกและเหตุผลประกอบ";
+    const text = "1. RP-BANK เป็นระบบจำลองเศรษฐกิจสำหรับโลกบทบาทสมมติ ไม่ใช่บริการทางการเงินจริง\n2. การเปลี่ยนแปลงอัตราแลกเปลี่ยนต้องมีข้อมูลประกอบและตรวจสอบย้อนหลังได้\n3. การแก้ไขวิกฤตควรระบุมาตรการ ผู้รับผิดชอบ ทรัพยากร และผลที่คาดหมายให้ชัดเจน\n4. ห้ามปลอมแปลงประกาศหรือแอบอ้างเป็นผู้ดูแลระบบ\n5. งดส่งข้อความซ้ำหรือดำเนินการที่รบกวนการใช้งานระบบ\n6. ใช้ `/request`, `/support` และ `/feedback` สำหรับติดต่อธนาคาร\n7. คำตัดสินของผู้ดูแลต้องมีบันทึกและเหตุผลประกอบ";
     return { embeds: [baseEmbed("กฎระเบียบธนาคาร RP-BANK", text, COL.gray)] };
   }
   if (routeKey === "rates" || routeKey === "market") {
@@ -114,7 +115,7 @@ async function boardPayload(routeKey, layout = "detailed") {
   }
   if (routeKey === "history") {
     const rs = await q("select code,rate,reason,created_at from rate_history order by id desc limit ?", [topN]);
-    return { embeds: [baseEmbed("ประวัติการเปลี่ยนแปลงตลาดล่าสุด", rs.map(x => `**${x.code}** · ${fmt(x.rate)} USD · ${dateText(x.created_at)}\n${clean(x.reason, 100)}`).join("\n\n") || "ยังไม่มีประวัติ", COL.gray)] };
+    return { embeds: [baseEmbed("ประวัติการเปลี่ยนแปลงตลาดล่าสุด", rs.map(x => `**${x.code}** · ${fmt(x.rate)} USD · ${dateText(x.created_at)}\n${clean(publicReason(x.reason), 100)}`).join("\n\n") || "ยังไม่มีประวัติ", COL.gray)] };
   }
   if (routeKey === "economy_news") {
     const [r] = await q("select id,issues,world,started_at,status from analysis_runs order by id desc limit 1");
@@ -125,8 +126,8 @@ async function boardPayload(routeKey, layout = "detailed") {
   if (routeKey === "world") {
     const world = await getMeta("world");
     const shocks = await q("select code,title,kind,carry_pct,rounds_left from economic_shocks where active=1 order by abs(carry_pct) desc limit ?", [compact ? 6 : 12]);
-    const shockText = shocks.map(x => `**${x.code}** · ${clean(x.title, 90)} · ${sgn(x.carry_pct)} · เหลือ ${num(x.rounds_left)} รอบ`).join("\n");
-    return { embeds: [baseEmbed("สถานการณ์โลกและแรงกดดันคงค้าง", `${clean(world || "ยังไม่มีบทสรุปสถานการณ์โลก", 1200)}\n\n**แรงกดดันที่ยังดำเนินอยู่**\n${shockText || "ไม่มีแรงกดดันคงค้างที่บันทึกไว้"}`, COL.gold)] };
+    const shockText = shocks.map(x => `**${x.code}** · ${clean(x.title, 90)} · ยังส่งผลต่อเนื่อง`).join("\n");
+    return { embeds: [baseEmbed("สถานการณ์โลกและเสถียรภาพทางเศรษฐกิจ", `${clean(world || "ยังไม่มีบทสรุปสถานการณ์โลก", 1200)}\n\n**ประเด็นที่ยังส่งผลต่อเนื่อง**\n${shockText || "ไม่มีประเด็นที่ยังส่งผลต่อเนื่อง"}`, COL.gold)] };
   }
   if (routeKey === "economic_events") {
     const rs = await q("select code,title,body,impact,status,created_at from awb_events order by id desc limit ?", [compact ? 6 : 12]);
