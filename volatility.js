@@ -86,11 +86,22 @@ function fallbackForecast(c) {
   return { drift, volatility, reason: "ประเมินต่อเนื่องจากข้อมูลตลาดรอบก่อน" };
 }
 
-async function createHourlyPlan() {
+// ช่วงเวลาที่เหลือของชั่วโมงปัจจุบัน (ทุก 5 นาทีที่ยังไม่ถึง) ใช้เติมช่องว่างหลังเปิดบอทหรือบอทหลุด
+function catchupTicks(now = new Date()) {
+  const p = localParts(now);
+  const hourStart = now.getTime() - Number(p.minute) * 60_000 - now.getSeconds() * 1000 - now.getMilliseconds();
+  const out = [];
+  for (let k = 1; k <= 12; k++) { const t = hourStart + k * TICK_MS; if (t > now.getTime() + 20_000) out.push(new Date(t).toISOString()); }
+  return out;
+}
+
+async function createHourlyPlan(catchup = false) {
   if (generationRunning) return false;
+  const catchTimes = catchup ? catchupTicks(new Date()) : null;
+  if (catchup && !catchTimes.length) return false;
   generationRunning = true;
   const targetStart = cycleStart(new Date());
-  const key = hourKey(targetStart);
+  const key = catchup ? `${hourKey(new Date())}C` : hourKey(targetStart);
   try {
     const [existing] = await q("select cycle_key,status,created_at from fx_hourly_cycles where cycle_key=?", [key]);
     if (existing?.status === "ready" || existing?.status === "ready_fallback" || existing?.status === "complete") return false;
@@ -120,7 +131,7 @@ async function createHourlyPlan() {
     try { aiForecasts = await makeAiForecast(currencies, world, issues); }
     catch (error) { aiError = String(error?.message || error).slice(0, 600); console.error("[FX volatility] AI forecast failed; using previous market data:", aiError); }
 
-    const times = dateTicks(new Date());
+    const times = catchTimes || dateTicks(new Date());
     const inserts = [];
     let fallbackCount = 0;
     for (const c of currencies) {
@@ -153,6 +164,8 @@ async function createHourlyPlan() {
 
 async function applyDueTicks() {
   const nowIso = new Date().toISOString();
+  // หลังบอทหลุดนาน ข้ามช่วงที่เลยมาเกิน 90 นาที แทนการเทอัตราทบกันทีเดียวจนกระโดด
+  await q("update fx_forecast_ticks set applied_at=datetime('now') where applied_at is null and apply_at<?", [new Date(Date.now() - 90 * 60_000).toISOString()]);
   const due = await q(`select cycle_key,tick_no,apply_at,code,change_pct,reason
     from fx_forecast_ticks where applied_at is null and apply_at<=?
     order by apply_at,cycle_key,tick_no,code limit 1200`, [nowIso]);
@@ -199,6 +212,9 @@ export async function tickVolatility() {
       const live = await publishLiveRoutes(["rates", "market"]);
       if (live.updated) console.log(`[FX volatility] refreshed ${live.updated} automatic market boards immediately`);
     }
+    // ไม่มีแผนที่รอใช้งานในอนาคตเลย (เพิ่งเปิดบอท/บอทหลุด/สร้างแผนไม่สำเร็จ) → สร้างแผนเร่งด่วนของชั่วโมงนี้ก่อน
+    const [future] = await q("select count(*) as n from fx_forecast_ticks where applied_at is null and apply_at>?", [new Date().toISOString()]);
+    if (!Number(future?.n)) await createHourlyPlan(true);
     await createHourlyPlan();
     // Keep forecast storage bounded; the ordinary rate_history audit remains intact.
     await q("delete from fx_forecast_ticks where julianday(apply_at) < julianday('now','-14 day')").catch(() => {});
@@ -208,4 +224,4 @@ export async function tickVolatility() {
   } finally { workerRunning = false; }
 }
 
-export const _test = { hourKey, dateTicks, fallbackForecast };
+export const _test = { hourKey, dateTicks, fallbackForecast, catchupTicks };

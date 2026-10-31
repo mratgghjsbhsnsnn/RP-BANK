@@ -77,7 +77,13 @@ function notifyDatabaseChange(tables) {
   }, 250);
   databaseWriteTimer.unref?.();
 }
-async function q(sql, params = []) {
+// แคชคำสั่งอ่าน (select) อายุสั้น + รวมคำขอที่ซ้ำกันขณะกำลังรอ เพื่อลดการเรียก D1 ซ้ำ ๆ ในคำสั่งเดียว
+// ทุกคำสั่งเขียนจะล้างแคชทันที (generation) และผลที่เริ่มอ่านก่อนการเขียนจะไม่ถูกเก็บ จึงไม่ย้อนกลับเป็นค่าเก่าในโปรเซสนี้
+const READ_TTL_MS = 1500, READ_CACHE_MAX = 400;
+const readCache = new Map(), readInflight = new Map();
+let dbGeneration = 0;
+const isReadOnlySQL = sql => /^\s*(select|with)\b/i.test(sql) && !/\b(insert|update|delete|replace|returning)\b/i.test(sql);
+async function d1(sql, params) {
   const r = await fetch(
     `https://api.cloudflare.com/client/v4/accounts/${E.CF_ACCOUNT}/d1/database/${E.CF_DB}/query`,
     { method: "POST",
@@ -85,8 +91,30 @@ async function q(sql, params = []) {
       body: JSON.stringify({ sql, params }) });
   const j = await r.json();
   if (!j.success) throw new Error("D1: " + JSON.stringify(j.errors));
-  notifyDatabaseChange(changedTablesFromSQL(sql));
   return j.result[0]?.results || [];
+}
+async function q(sql, params = []) {
+  if (!isReadOnlySQL(sql)) {
+    dbGeneration++; readCache.clear();
+    const res = await d1(sql, params);
+    dbGeneration++; readCache.clear();
+    notifyDatabaseChange(changedTablesFromSQL(sql));
+    return res;
+  }
+  const key = sql + "\u0000" + JSON.stringify(params);
+  const hit = readCache.get(key);
+  if (hit && hit.exp > Date.now()) return structuredClone(hit.rows);
+  if (readInflight.has(key)) return structuredClone(await readInflight.get(key));
+  const gen = dbGeneration;
+  const pending = d1(sql, params).then(rows => {
+    if (gen === dbGeneration) {
+      if (readCache.size >= READ_CACHE_MAX) readCache.delete(readCache.keys().next().value);
+      readCache.set(key, { rows, exp: Date.now() + READ_TTL_MS });
+    }
+    return rows;
+  }).finally(() => readInflight.delete(key));
+  readInflight.set(key, pending);
+  return structuredClone(await pending);
 }
 const getMeta = async k => (await q("select v from meta where k=?", [k]))[0]?.v;
 const setMeta = (k, v) => q("insert or replace into meta (k,v) values (?,?)", [k, v]);
@@ -119,6 +147,19 @@ const histPts = async (code, n = 30) =>
 const GROQ_MODEL = "openai/gpt-oss-120b";
 console.info(`[RP-BANK] Groq model configured: ${GROQ_MODEL}`);
 
+// ดึง JSON จากข้อความของโมเดล ทนต่อ code fence ข้อความนำ/ท้าย และการตอบเป็น array
+function parseModelJSON(raw) {
+  const t = String(raw).trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  try { return JSON.parse(t); } catch {}
+  const a = t.indexOf("{"), b = t.indexOf("[");
+  const start = a < 0 ? b : b < 0 ? a : Math.min(a, b);
+  if (start < 0) throw new Error("Groq: ตอบกลับไม่ใช่ JSON " + t.slice(0, 120));
+  const close = t[start] === "{" ? "}" : "]";
+  const end = t.lastIndexOf(close);
+  if (end <= start) throw new Error("Groq: JSON ไม่สมบูรณ์ " + t.slice(0, 120));
+  return JSON.parse(t.slice(start, end + 1));
+}
+
 async function askAI(prompt, json = true) {
   let err;
 
@@ -134,51 +175,44 @@ async function askAI(prompt, json = true) {
           },
           body: JSON.stringify({
             model: GROQ_MODEL,
-            messages: [
-              {
-                role: "user",
-                content: prompt
-              }
-            ],
-            max_completion_tokens: 8192,
-            ...(json
-              ? { response_format: { type: "json_object" } }
-              : {})
+            messages: [{ role: "user", content: prompt }],
+            // โมเดล reasoning ใช้โควตา token ส่วนหนึ่งกับการคิด ถ้าน้อยไป JSON จะถูกตัดกลางคัน
+            max_completion_tokens: 16384,
+            reasoning_effort: "medium",
+            ...(json ? { response_format: { type: "json_object" } } : {})
           })
         }
       );
 
-      const j = await r.json();
+      const j = await r.json().catch(() => ({}));
 
       if (!r.ok) {
         const detail = JSON.stringify(j.error || j).slice(0, 300);
         const accessHint = [400, 403, 404].includes(r.status)
           ? " ตรวจสอบว่า GROQ_API_KEY ถูกต้อง และบัญชี Groq เปิดใช้โมเดล openai/gpt-oss-120b ได้."
           : "";
-        throw new Error(`Groq HTTP ${r.status} (model: ${GROQ_MODEL}): ${detail}.${accessHint}`);
+        // 400 json_validate_failed = โมเดลสร้าง JSON ผิดรูปแบบครั้งนี้ ลองใหม่ได้ ไม่ใช่ปัญหาการตั้งค่า
+        const transient = r.status === 400 && /json_validate_failed|failed_generation/i.test(detail);
+        throw new Error(`Groq HTTP ${r.status}${transient ? " (retry)" : ""} (model: ${GROQ_MODEL}): ${detail}.${accessHint}`);
       }
 
-      const raw = j.choices?.[0]?.message?.content;
+      const choice = j.choices?.[0];
+      const raw = choice?.message?.content;
 
       if (!raw) {
-        throw new Error(
-          "Groq: ไม่พบข้อความตอบกลับ " +
-          JSON.stringify(j).slice(0, 200)
-        );
+        throw new Error("Groq: ไม่พบข้อความตอบกลับ (finish_reason=" + (choice?.finish_reason || "?") + ") " + JSON.stringify(j).slice(0, 200));
+      }
+      if (choice?.finish_reason === "length" && json) {
+        throw new Error("Groq: คำตอบถูกตัดเพราะยาวเกินโควตา token");
       }
 
-      return json
-        ? JSON.parse(
-            raw.replace(/^[`\s]*(json)?/i, "")
-               .replace(/[`\s]+$/, "")
-          )
-        : raw.trim();
+      return json ? parseModelJSON(raw) : raw.trim();
 
     } catch (e) {
       err = e;
 
       // Model/access/config errors do not improve by retrying; fail fast with the provider response.
-      if (/Groq HTTP (400|401|403|404)/.test(String(e?.message || e))) throw e;
+      if (/Groq HTTP (400|401|403|404)(?! \(retry\))/.test(String(e?.message || e))) throw e;
 
       if (t < 2) {
         await sleep(15000 * (t + 1));
@@ -259,8 +293,8 @@ const promptBatch = (world, overview, rel, batch, acceptedEvents = []) => `ค�
 - หากเปลี่ยนค่าเพราะผลกระทบคงค้าง ให้ระบุว่าเป็นแรงกดดันต่อเนื่อง ไม่ใช่เหตุการณ์ใหม่
 
 สกุลเงินที่ต้องประเมิน: ${JSON.stringify(batch)}
-ตอบเป็น JSON array ครบทุกสกุลเงิน:
-[{"code":"XYZ","change_pct":-2.5,"severity":"minor","confidence":0.8,"reason":"คำอธิบายเหตุและผลด้านอุปสงค์-อุปทาน","factors":[{"issue_id":1,"source_event_id":null,"src":"system","label":"กลไกอุปสงค์-อุปทาน","channel":"services_exports","stage":"announced","scale":"small","scope":"domestic","flow_evidence":"planned","effect_pct":-0.2,"weight":0.4,"persistence":0.1}]}]`;
+ตอบเป็น JSON object เดียวที่มีคีย์ "results" เป็น array ครบทุกสกุลเงิน (ห้ามตอบเป็น array เปล่า ห้ามมีข้อความอื่นนอก JSON):
+{"results":[{"code":"XYZ","change_pct":-2.5,"severity":"minor","confidence":0.8,"reason":"คำอธิบายเหตุและผลด้านอุปสงค์-อุปทาน","factors":[{"issue_id":1,"source_event_id":null,"src":"system","label":"กลไกอุปสงค์-อุปทาน","channel":"services_exports","stage":"announced","scale":"small","scope":"domestic","flow_evidence":"planned","effect_pct":-0.2,"weight":0.4,"persistence":0.1}]}]}`;
 
 
 // ================= กำหนดอัตราใหม่ (กฎอยู่ในโค้ด) =================

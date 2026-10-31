@@ -16,6 +16,7 @@ import * as roles from "./roles.js";
 import * as community from "./community.js";
 import * as autos from "./auto.js";
 import * as panels from "./panels.js";
+import * as insights from "./insights.js";
 import { tickVolatility } from "./volatility.js";
 import { autocomplete as acHandler, multiOpt } from "./targets.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
@@ -248,6 +249,19 @@ function carryoverSQL(runId, list, remedies = []) {
 
 // ================= รอบการวิเคราะห์ =================
 let running = false;
+// รับผลวิเคราะห์ของ AI ได้ทั้ง [..], {results:[..]}, {ชื่ออื่น:[..]} และ {THB:{..},EUR:{..}}
+function extractBatchResults(o, slice) {
+  if (Array.isArray(o)) return o;
+  if (!o || typeof o !== "object") return [];
+  if (Array.isArray(o.results)) return o.results;
+  const arr = Object.values(o).find(v => Array.isArray(v) && v.some(x => x && typeof x === "object" && "code" in x));
+  if (arr) return arr;
+  if (typeof o.code === "string") return [o];
+  const codes = new Set(slice.map(c => c.code));
+  return Object.entries(o).filter(([k, v]) => codes.has(String(k).toUpperCase()) && v && typeof v === "object")
+    .map(([k, v]) => ({ code: String(k).toUpperCase(), ...v }));
+}
+
 async function runAnalysis(key, kind) {
   if (running) throw new Error("ระบบกำลังวิเคราะห์อยู่ กรุณารอสักครู่");
   running = true;
@@ -320,7 +334,8 @@ async function processRun(run) {
         if (ai) await sleep(7000);
         ai = true;
         const o = await askAI(promptBatch(world, overview, rel, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate })), acceptedEventContext));
-        out = Array.isArray(o) ? o : o.results || [];
+        out = extractBatchResults(o, slice);
+        if (!out.length) console.warn(`ชุดที่ ${k / 20 + 1}: AI ไม่ส่งผลรายสกุลเงินที่อ่านได้ (${Object.keys(o || {}).slice(0, 5).join(",")})`);
       }
       const carried = await loadCarryovers(run.id, slice.map(c => c.code));
       const stmts = [];
@@ -776,7 +791,7 @@ const commands = [
     .addSubcommand(s => s.setName("ignore").setDescription("ยกเว้นห้องหรือหมวดหมู่นี้ (มีผลเหนือการอ่านทั้งหมวด)").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("remove").setDescription("นำออกจากรายการ").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
-  ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands, ...community.commands, ...autos.commands, ...panels.commands,
+  ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands, ...community.commands, ...autos.commands, ...panels.commands, ...insights.commands,
 ].map(c => c.setDMPermission(false));
 
 const ADMIN_CMDS = new Set(["roles", "channels", "request-admin", "support-admin", "feedback-admin", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "event", "watch", "rep", "contract", "auto", "broadcast", "market-panel", "service-panel"]);
@@ -812,11 +827,16 @@ async function onCommand(i) {
   const n = i.commandName;
   const sub = i.options.getSubcommand(false);
   if ((ADMIN_CMDS.has(n) || (n === "audit" && sub !== "code")) && !i.memberPermissions?.has(ADMIN)) return i.reply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ", ...eph });
-  const required = await community.requiredRoute(i);
-  if (required) {
-    const [dest] = await q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [i.guildId, required]);
-    if (dest?.channel_id && dest.channel_id !== i.channelId) return i.reply({ content: `คำสั่งนี้ใช้ในช่อง <#${dest.channel_id}> เพื่อให้ข้อมูลอยู่ในหมวดที่ถูกต้อง`, ...eph });
-  }
+  // ตรวจช่องที่กำหนดก่อนตอบ: ถ้าฐานข้อมูลช้า/ผิดพลาด ต้องไม่ทำให้คำสั่งค้างจน Discord หมดเวลา (3 วินาที)
+  try {
+    const required = await Promise.race([community.requiredRoute(i), new Promise(r => setTimeout(() => r(null), 2000))]);
+    if (required) {
+      const [dest] = await Promise.race([
+        q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [i.guildId, required]),
+        new Promise(r => setTimeout(() => r([]), 1500))]);
+      if (dest?.channel_id && dest.channel_id !== i.channelId) return i.reply({ content: `คำสั่งนี้ใช้ในช่อง <#${dest.channel_id}> เพื่อให้ข้อมูลอยู่ในหมวดที่ถูกต้อง`, ...eph });
+    }
+  } catch (e) { console.error("route check:", e.message); }
   await i.deferReply(isPrivateCommand(i) ? eph : {});
   const say = c => i.editReply(typeof c === "string"
     ? { content: c.slice(0, 1990), allowedMentions: { parse: [] } }
@@ -824,7 +844,7 @@ async function onCommand(i) {
   try {
     const deps = { sendContract, noteMember, flush, rateEmbed, createOffer,
       refreshMarket: () => autos.publishLiveRoutes(["rates", "market", "history"]) };
-    for (const m of [panels, multi, gold, union, admin, roles, community, autos]) if ((await m.handle(i, say, deps)) !== false) return;
+    for (const m of [panels, multi, gold, union, admin, roles, community, autos, insights]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "rules") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("กฎระเบียบการใช้งานระบบ AWB")
         .setDescription("ระบบนี้เป็นเครื่องมือจำลองเศรษฐกิจสำหรับโลกโรลเพลย์ ไม่ใช่คำแนะนำการลงทุนหรือข้อมูลอัตราแลกเปลี่ยนเงินจริง")
