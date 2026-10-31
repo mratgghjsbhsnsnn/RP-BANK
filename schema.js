@@ -199,6 +199,24 @@ export const SCHEMA = [
      created_at text default (datetime('now'))
    );`,
   `create index if not exists ix_fb_created on feedback_entries(id desc);`,
+  // กระดานอัตโนมัติรายช่อง: แก้ไขข้อความเดิมแทนการส่งซ้ำเพื่อไม่ให้ช่องรก
+  `create table if not exists auto_posts (
+     route_key text primary key,
+     enabled integer not null default 0,
+     channel_id text,
+     interval_minutes integer not null default 60,
+     layout text not null default 'detailed',
+     delivery text not null default 'board',
+     last_fingerprint text,
+     message_id text,
+     last_sent_at text,
+     next_run_at text,
+     last_status text,
+     last_error text,
+     updated_by text,
+     updated_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_auto_posts_due on auto_posts(enabled,next_run_at);`,
 
 ];
 
@@ -231,6 +249,9 @@ export async function ensureSchema() {
   }
 
   for (const s of SCHEMA) await q(s);
+  const autoCols = new Set((await q("select name from pragma_table_info('auto_posts')")).map(x => x.name));
+  if (!autoCols.has("delivery")) await q("alter table auto_posts add column delivery text not null default 'board'");
+  if (!autoCols.has("last_fingerprint")) await q("alter table auto_posts add column last_fingerprint text");
   const currentShockCols = new Set((await q("select name from pragma_table_info('economic_shocks')")).map(x => x.name));
   if (!currentShockCols.has("last_refresh_run_id")) await q("alter table economic_shocks add column last_refresh_run_id integer");
   const currentShockLogCols = new Set((await q("select name from pragma_table_info('economic_shock_log')")).map(x => x.name));

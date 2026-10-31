@@ -1,4 +1,4 @@
-# RP-BANK Discord Bot v2.4.3 — ติดตั้งแยกจากเว็บไซต์
+# RP-BANK Discord Bot v2.4.4 — ติดตั้งแยกจากเว็บไซต์
 
 โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
 

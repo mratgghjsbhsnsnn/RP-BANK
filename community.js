@@ -31,10 +31,10 @@ const commandRoute = {
   gold: "gold", events: "economic_events", situation: "economic_events", world: "world",
   request: "applications", createcurrency: "applications", support: "support", feedback: "feedback",
   editcurrency: "currencies", transfer: "currencies", editlog: "history", audit: "history", union: "unions",
-  help: "manual", rules: "rules", notify: "community",
+  help: "manual", rules: "rules", notify: "community", news: "economy_news", history: "history", broadcast: "admin",
   // คำสั่งบริหารทั้งหมดต้องอยู่ในศูนย์บริหาร ไม่ส่งผู้ดูแลไปใช้คำสั่งในช่องประชาชน
   "request-admin": "admin", "support-admin": "admin", "feedback-admin": "admin",
-  channels: "admin", reconcile: "admin", resetall: "admin", resetrate: "admin", setrate: "admin",
+  auto: "admin", channels: "admin", reconcile: "admin", resetall: "admin", resetrate: "admin", setrate: "admin",
   delcurrency: "admin", addreal: "admin", analyze: "admin", watch: "admin", rep: "admin",
   roles: "admin", goldadmin: "admin", announce: "admin", event: "admin", contract: "admin", test: "testing",
 };

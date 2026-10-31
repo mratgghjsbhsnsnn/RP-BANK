@@ -14,6 +14,7 @@ import * as admin from "./admin.js";
 import * as multi from "./multi.js";
 import * as roles from "./roles.js";
 import * as community from "./community.js";
+import * as autos from "./auto.js";
 import { autocomplete as acHandler, multiOpt } from "./targets.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
 const CONTRACT_TEXT = `**สัญญารับรองอัตราแลกเปลี่ยนสำหรับการโรลเพลย์ · ธนาคารโลกอนิจิน (AWB)**
@@ -656,11 +657,11 @@ const commands = [
     .addSubcommand(s => s.setName("ignore").setDescription("ยกเว้นห้องหรือหมวดหมู่นี้ (มีผลเหนือการอ่านทั้งหมวด)").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("remove").setDescription("นำออกจากรายการ").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
-  ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands, ...community.commands,
+  ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands, ...community.commands, ...autos.commands,
 ].map(c => c.setDMPermission(false));
 
-const ADMIN_CMDS = new Set(["roles", "channels", "request-admin", "support-admin", "feedback-admin", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "event", "watch", "rep", "contract"]);
-const EPH = new Set(["roles", "channels", "request", "request-admin", "support", "support-admin", "feedback", "feedback-admin", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "rules", "notify", "announce", "event", "situation", "rep", "contract"]);
+const ADMIN_CMDS = new Set(["roles", "channels", "request-admin", "support-admin", "feedback-admin", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "event", "watch", "rep", "contract", "auto", "broadcast"]);
+const EPH = new Set(["roles", "channels", "request", "request-admin", "support", "support-admin", "feedback", "feedback-admin", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "rules", "notify", "announce", "event", "situation", "rep", "contract", "auto", "broadcast"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -686,7 +687,7 @@ async function onCommand(i) {
     : { content: null, ...c, allowedMentions: { parse: [] } });
   try {
     const deps = { sendContract, noteMember, flush, rateEmbed, createOffer };
-    for (const m of [multi, gold, union, admin, roles, community]) if ((await m.handle(i, say, deps)) !== false) return;
+    for (const m of [multi, gold, union, admin, roles, community, autos]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "rules") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("กฎระเบียบการใช้งานระบบ AWB")
         .setDescription("ระบบนี้เป็นเครื่องมือจำลองเศรษฐกิจสำหรับโลกโรลเพลย์ ไม่ใช่คำแนะนำการลงทุนหรือข้อมูลอัตราแลกเปลี่ยนเงินจริง")
@@ -702,10 +703,10 @@ async function onCommand(i) {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
         .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนวันละ 2 รอบ เวลา 12.00 น. และ 00.00 น. และเมื่อผู้ดูแลระบบสั่งการ")
         .addFields(
-          { name: "คำสั่งสำหรับผู้ใช้งาน", value: "`/createcurrency` ยื่นคำขอเปิดสกุลเงิน\n`/mycurrency` ดูข้อมูลสกุลเงินของตนเอง\n`/rate` อัตราแลกเปลี่ยน · `/convert` แปลงสกุลเงิน\n`/market` ภาพรวมตลาด · `/gold price|market|history` ราคาทองคำ\n`/situation` ส่งรายงานสถานการณ์ · `/events` ดูเหตุการณ์ที่ยอมรับแล้ว\n`/world` สถานการณ์โลกและผลกระทบคงค้าง\n`/audit code` ประวัติการเปลี่ยนแปลง\n`/registry country|currency|union` ทะเบียนข้อมูล\n`/request submit|mine` คำร้อง · `/support open|mine|close` แจ้งปัญหา\n`/feedback send` ข้อเสนอแนะ · `/notify` การแจ้งเตือน" },
+          { name: "คำสั่งสำหรับผู้ใช้งาน", value: "`/createcurrency` ยื่นคำขอเปิดสกุลเงิน\n`/mycurrency` ดูข้อมูลสกุลเงินของตนเอง\n`/rate` อัตราแลกเปลี่ยน · `/convert` แปลงสกุลเงิน\n`/market` ภาพรวมตลาด · `/gold price|market|history` ราคาทองคำ\n`/situation` ส่งรายงานสถานการณ์ · `/events` ดูเหตุการณ์ที่ยอมรับแล้ว\n`/world` สถานการณ์โลกและผลกระทบคงค้าง · `/news` ข่าวเศรษฐกิจล่าสุด\n`/history` ประวัติตลาด · `/audit code` ประวัติสกุลเงิน\n`/registry country|currency|union` ทะเบียนข้อมูล\n`/request submit|mine` คำร้อง · `/support open|mine|close` แจ้งปัญหา\n`/feedback send` ข้อเสนอแนะ · `/notify` การแจ้งเตือน" },
           { name: "สัญญารับรองอัตราแลกเปลี่ยน", value: "ระบบส่งสัญญาทางข้อความส่วนตัว (DM) ผู้ใช้งานต้องกดยอมรับด้วยตนเอง การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์" },
           { name: "เหตุการณ์", value: `ข้อเสนอเหตุการณ์ส่งทางข้อความส่วนตัว ต้องกดยอมรับเป็นรายเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายใน ${OFFER_HOURS} ชั่วโมง เหตุการณ์จะไม่มีผลใดๆ` },
-          { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/event`\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`" },
+          { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/event`\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`\n`/auto preset` ตั้งค่าทุกช่อง · `/auto configure` ตั้งรายช่อง · `/auto status|run|pause|resume|remove|global|clear` · `/broadcast` ส่งประกาศทางการ" },
           { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟ\nราคาโลกเป็นข้อมูลจริง ส่วนต่างราคาท้องถิ่นระบบสุ่มตามสกุลเงินและสถานการณ์โลก" },
           { name: "สกุลเงินรวม (สหภาพ/ทวีป/ใช้ร่วมหลายประเทศ)", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` ลงทะเบียนประเทศสมาชิกด้วย Discord ID\n`/union propose` `/union votes` `/union cohesion`\nปฏิกิริยา ✅ เพิ่มน้ำหนัก ❌ ลดน้ำหนัก สมาชิกที่ผู้สร้างรับรองมีน้ำหนักเท่ากัน บุคคลภายนอกมีน้ำหนักต่ำมาก" },
           { name: "จัดการข้อมูลของท่าน", value: "`/editcurrency` แก้ชื่อ รหัส หรือประเทศ · `/editlog` ประวัติการแก้ไข\nยศสกุลเงินมอบอัตโนมัติ (สกุลเงินรวมมียศ \"สมาชิก ชื่อสกุลเงิน\" ด้วย)\n`/transfer` โอนเจ้าของ · `/alert add|list|remove` แจ้งเตือนเมื่อราคาถึงเป้าหมาย" },
@@ -1091,6 +1092,7 @@ cron.schedule("0 0,12 * * *", ensureDaily, { timezone: TZN });     // วัน�
 setInterval(ensureDaily, 3600000);
 setInterval(tickEvents, 3600000);
 setInterval(gold.tickGold, 30 * 60e3);
+setInterval(autos.tickAuto, 30 * 1000); // อัปเดตกระดานอัตโนมัติที่ถึงกำหนด ทุก 30 วินาที
 setTimeout(gold.tickGold, 120000);
 http.createServer((_, res) => res.end("ok")).listen(E.PORT || 3000);
 process.on("unhandledRejection", e => console.error(e));

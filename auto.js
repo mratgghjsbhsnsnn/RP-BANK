@@ -1,0 +1,356 @@
+// RP-BANK automatic channel boards and scheduled publishing.
+// Admin-only configuration; each route is maintained as one editable bot message.
+import { SlashCommandBuilder, EmbedBuilder, ChannelType } from "discord.js";
+import crypto from "node:crypto";
+import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, routeMessage } from "./lib.js";
+import { ROUTES } from "./community.js";
+
+const routeChoices = ROUTES.map(r => ({ name: r.name, value: r.key }));
+const routeMap = new Map(ROUTES.map(r => [r.key, r]));
+const running = new Set();
+const MAX_DESC = 3900;
+const clean = (v, n = 180) => String(v ?? "").replace(/@everyone|@here/g, "(mention ปิดไว้)").replace(/<@&?\d+>/g, "").slice(0, n);
+const safeJSON = (v, fallback = null) => { try { return JSON.parse(v || ""); } catch { return fallback; } };
+const dateText = v => v ? String(v).replace("T", " ").slice(0, 16) : "-";
+const num = v => Number.isFinite(Number(v)) ? Number(v) : 0;
+
+export const commands = [
+  new SlashCommandBuilder().setName("news").setDescription("อ่านข่าวเศรษฐกิจและประเด็นจาก AI รอบล่าสุด"),
+  new SlashCommandBuilder().setName("history").setDescription("ดูประวัติตลาดและการเปลี่ยนแปลงอัตราแลกเปลี่ยน")
+    .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน (เว้นว่าง = ทั้งตลาด)").setMaxLength(8))
+    .addIntegerOption(o => o.setName("limit").setDescription("จำนวนรายการ 5–20 (ค่าเริ่มต้น 12)").setMinValue(5).setMaxValue(20)),
+  new SlashCommandBuilder().setName("broadcast").setDescription("เผยแพร่ประกาศหรือข้อความทางการไปยังช่องที่เลือก (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
+    .addStringOption(o => o.setName("route").setDescription("ช่องปลายทางที่ผูกไว้").setRequired(true).addChoices(...routeChoices))
+    .addStringOption(o => o.setName("title").setDescription("หัวข้อประกาศ").setRequired(true).setMaxLength(180))
+    .addStringOption(o => o.setName("message").setDescription("เนื้อหาประกาศ").setRequired(true).setMaxLength(1800)),
+  new SlashCommandBuilder().setName("auto").setDescription("ตั้งค่ากระดานและการแจ้งข้อมูลอัตโนมัติของทุกช่อง (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
+    .addSubcommand(s => s.setName("configure").setDescription("ตั้งค่าการอัปเดตอัตโนมัติของช่องที่เลือก")
+      .addStringOption(o => o.setName("route").setDescription("เลือกช่องตามหมวดธนาคาร").setRequired(true).addChoices(...routeChoices))
+      .addBooleanOption(o => o.setName("enabled").setDescription("เปิดหรือปิดการอัปเดตอัตโนมัติ").setRequired(true))
+      .addIntegerOption(o => o.setName("interval").setDescription("ความถี่เป็นนาที (15–10080)").setMinValue(15).setMaxValue(10080))
+      .addChannelOption(o => o.setName("channel").setDescription("ช่องปลายทาง (ไม่ระบุ = ใช้ช่องที่ผูกกับหมวดนี้)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
+      .addStringOption(o => o.setName("layout").setDescription("รูปแบบกระดาน").addChoices({ name: "สรุปย่อ", value: "compact" }, { name: "รายละเอียด", value: "detailed" }))
+      .addStringOption(o => o.setName("delivery").setDescription("รูปแบบการส่ง").addChoices({ name: "กระดานเดิม (แก้ไขข้อความเดิม)", value: "board" }, { name: "แจ้งเตือน (ส่งเมื่อข้อมูลเปลี่ยน)", value: "alert" })))
+    .addSubcommand(s => s.setName("preset").setDescription("ติดตั้งค่าความถี่แนะนำให้ทุกช่องที่ผูกไว้ในครั้งเดียว")
+      .addStringOption(o => o.setName("profile").setDescription("รูปแบบความถี่").setRequired(true).addChoices({ name: "สมดุล", value: "balanced" }, { name: "อัปเดตถี่", value: "live" }, { name: "ประหยัดข้อความ", value: "quiet" }))
+      .addBooleanOption(o => o.setName("enabled").setDescription("เปิดหรือปิดกระดานทั้งหมดที่ติดตั้งด้วย preset").setRequired(true)))
+    .addSubcommand(s => s.setName("status").setDescription("ดูสถานะระบบอัตโนมัติทั้งหมดหรือเฉพาะช่อง")
+      .addStringOption(o => o.setName("route").setDescription("หมวดที่ต้องการตรวจสอบ").addChoices(...routeChoices)))
+    .addSubcommand(s => s.setName("run").setDescription("สั่งอัปเดตกระดานของช่องทันที")
+      .addStringOption(o => o.setName("route").setDescription("หมวดที่ต้องการอัปเดต").setRequired(true).addChoices(...routeChoices)))
+    .addSubcommand(s => s.setName("pause").setDescription("หยุดการอัปเดตอัตโนมัติของช่อง")
+      .addStringOption(o => o.setName("route").setDescription("หมวดที่ต้องการหยุด").setRequired(true).addChoices(...routeChoices)))
+    .addSubcommand(s => s.setName("resume").setDescription("เปิดการอัปเดตอัตโนมัติของช่องอีกครั้ง")
+      .addStringOption(o => o.setName("route").setDescription("หมวดที่ต้องการเปิด").setRequired(true).addChoices(...routeChoices)))
+    .addSubcommand(s => s.setName("remove").setDescription("ยกเลิกการตั้งค่าอัตโนมัติของช่อง โดยไม่ลบข้อความเดิม")
+      .addStringOption(o => o.setName("route").setDescription("หมวดที่ต้องการยกเลิก").setRequired(true).addChoices(...routeChoices)))
+    .addSubcommand(s => s.setName("global").setDescription("เปิดหรือปิดตัวประมวลผลอัตโนมัติทั้งธนาคาร")
+      .addBooleanOption(o => o.setName("enabled").setDescription("เปิดหรือปิดระบบอัตโนมัติทั้งหมด").setRequired(true)))
+    .addSubcommand(s => s.setName("clear").setDescription("ลบเฉพาะกระดานอัตโนมัติที่บอทสร้างในช่องนั้น")
+      .addStringOption(o => o.setName("route").setDescription("หมวดที่ต้องการลบกระดาน").setRequired(true).addChoices(...routeChoices)))
+].map(c => c.setDMPermission(false));
+
+function baseEmbed(title, description, color = COL.blue) {
+  return new EmbedBuilder().setColor(color).setTitle(title).setDescription(String(description || "ไม่มีข้อมูล").slice(0, MAX_DESC))
+    .setFooter({ text: "RP-BANK · กระดานข้อมูลอัตโนมัติ · ใช้คำสั่ง Slash เพื่อดูรายละเอียด" }).setTimestamp();
+}
+
+async function getMarketRows() {
+  return q(`select c.code,c.name,c.country,c.rate,coalesce(c.kind,'rp') as kind,
+    (select h.rate from rate_history h where h.code=c.code order by h.id desc limit 1 offset 1) as previous
+    from currencies c where c.code<>'USD' and coalesce(c.kind,'rp')<>'gold' order by c.code limit 300`);
+}
+function pctChange(r) { return r.previous > 0 && r.rate > 0 ? pct(r.rate, r.previous) : 0; }
+
+async function boardPayload(routeKey, layout = "detailed") {
+  const routeName = routeMap.get(routeKey)?.name || routeKey;
+  const compact = layout === "compact";
+  const topN = compact ? 8 : 18;
+  const titlePrefix = "RP-BANK";
+
+  if (routeKey === "announcements") {
+    const [r] = await q("select id,started_at,finished_at,status,n,failed from analysis_runs order by id desc limit 1");
+    const [count] = await q("select count(*) as n from currencies where code<>'USD' and coalesce(kind,'rp')<>'gold'");
+    return { embeds: [baseEmbed("ประกาศจากธนาคาร RP-BANK", `ประกาศสถานะระบบและรายงานทางการ\n\nรอบวิเคราะห์ล่าสุด: **${r?.id ?? "ยังไม่มี"}**\nสถานะ: **${r?.status || "รอเริ่มต้น"}**\nสกุลเงินในตลาด: **${num(count?.n)}**\nเริ่มรอบ: ${dateText(r?.started_at)}\nสิ้นสุดรอบ: ${dateText(r?.finished_at)}\n\nติดตามคำสั่งและประกาศเพิ่มเติมได้จากช่องนี้`, COL.blue)] };
+  }
+  if (routeKey === "manual") {
+    const text = "**คู่มือเริ่มต้น**\n`/help` คู่มือคำสั่งทั้งหมด · `/rules` กฎของธนาคาร\n\n**ตลาดการเงิน**\n`/rate` อัตราแลกเปลี่ยน · `/market` ภาพรวมตลาด · `/convert` แปลงเงิน · `/gold` ราคาทองคำ\n\n**เศรษฐกิจ**\n`/world` สถานการณ์โลก · `/events` เหตุการณ์ · `/situation` ส่งรายงานสถานการณ์\n\n**ประเทศและสหภาพ**\n`/registry country|currency|union` ทะเบียน · `/union` จัดการสหภาพ\n\n**บริการสมาชิก**\n`/request submit` ยื่นคำร้อง · `/support open` แจ้งปัญหา · `/feedback send` เสนอแนะ\n\n**เจ้าของสกุลเงิน**\n`/mycurrency` ข้อมูลของตน · `/editcurrency` แก้ข้อมูล · `/transfer` โอนเจ้าของ · `/alert` แจ้งเตือนราคา";
+    return { embeds: [baseEmbed("คู่มือการใช้งานธนาคาร", text)] };
+  }
+  if (routeKey === "rules") {
+    const text = "1. ระบบ RP-BANK เป็นระบบจำลองเศรษฐกิจสำหรับบทบาทสมมติ ไม่ใช่บริการทางการเงินจริง\n2. การเปลี่ยนแปลงอัตราต้องมีข้อมูลและเหตุผลที่ตรวจสอบได้\n3. เหตุการณ์ที่ยอมรับแล้วมีผลต่ออัตราเพียงครั้งเดียว ส่วนแรงกดดันคงค้างส่งผลต่อรอบถัดไปตามแบบจำลอง\n4. การแก้ไขวิกฤตต้องระบุมาตรการ ผู้รับผิดชอบ ทรัพยากร และผลที่คาดหมาย\n5. ห้ามปั่นข้อความหรือส่งข้อมูลซ้ำเพื่อชี้นำ AI\n6. ห้ามปลอมแปลงประกาศหรือสวมสิทธิ์ผู้ดูแล\n7. ใช้ `/request`, `/support` และ `/feedback` สำหรับติดต่อธนาคาร\n8. คำตัดสินของผู้ดูแลต้องมีบันทึกและเหตุผลประกอบ";
+    return { embeds: [baseEmbed("กฎระเบียบธนาคาร RP-BANK", text, COL.gray)] };
+  }
+  if (routeKey === "rates" || routeKey === "market") {
+    const rows = await getMarketRows();
+    if (!rows.length) return { embeds: [baseEmbed(routeName, "ยังไม่มีข้อมูลสกุลเงินในทะเบียน")] };
+    const moved = rows.map(r => ({ ...r, change: pctChange(r) }));
+    const sorted = [...moved].sort((a, b) => b.change - a.change);
+    const fmtRow = x => `**${x.code}** · ${fmt(x.rate)} USD · ${dir(x.change)} ${sgn(x.change)}`;
+    if (routeKey === "rates") {
+      return { embeds: [baseEmbed("อัตราแลกเปลี่ยนล่าสุด", sorted.slice(0, topN).map(fmtRow).join("\n") + `\n\nจำนวนสกุลเงิน ${rows.length} · อ้างอิง USD`, COL.blue)] };
+    }
+    const gain = moved.filter(x => x.change > 0).sort((a, b) => b.change - a.change).slice(0, 5);
+    const loss = moved.filter(x => x.change < 0).sort((a, b) => a.change - b.change).slice(0, 5);
+    const highest = [...rows].sort((a, b) => b.rate - a.rate).slice(0, 5);
+    const e = baseEmbed("ภาพรวมตลาดการเงิน", `สกุลเงินที่ติดตาม **${rows.length}** สกุล\nแข็งค่า ${moved.filter(x => x.change > 0).length} · อ่อนค่า ${moved.filter(x => x.change < 0).length} · ทรงตัว ${moved.filter(x => x.change === 0).length}`);
+    e.addFields(
+      { name: "แข็งค่ามากที่สุด", value: gain.map(fmtRow).join("\n") || "-", inline: true },
+      { name: "อ่อนค่ามากที่สุด", value: loss.map(fmtRow).join("\n") || "-", inline: true },
+      { name: "อัตราต่อหน่วยสูงสุด", value: highest.map(x => `**${x.code}** · ${fmt(x.rate)} USD`).join("\n") || "-" }
+    );
+    return { embeds: [e] };
+  }
+  if (routeKey === "converter") {
+    const [c] = await q("select count(*) as n from currencies where rate>0");
+    return { embeds: [baseEmbed("ศูนย์แปลงสกุลเงิน", `ใช้คำสั่ง **/convert** เพื่อคำนวณอัตราแลกเปลี่ยน\n\nตัวอย่าง: \`/convert amount:100 from:USD to:THB\`\n\nสกุลเงินที่มีอัตราใช้งานได้: **${num(c?.n)}** สกุล\nระบบใช้อัตราล่าสุดจากฐานข้อมูลกลางเดียวกับเว็บไซต์ RP-BANK`, COL.blue)] };
+  }
+  if (routeKey === "gold") {
+    const [xau] = await q("select rate from currencies where code='XAU' limit 1");
+    const [last] = await q("select world_usd,created_at from gold_log order by created_at desc,rowid desc limit 1");
+    const [state] = await q("select count(*) as n,avg(premium) as p from gold_state");
+    return { embeds: [baseEmbed("ราคาทองคำตลาดโลกและตลาดท้องถิ่น", `ราคาอ้างอิง XAU: **${xau?.rate > 0 ? `${fmt(xau.rate)} USD/ทรอยออนซ์` : "ยังไม่มีข้อมูล"}**\nราคาโลกที่บันทึก: **${last?.world_usd > 0 ? `${fmt(last.world_usd)} USD/ทรอยออนซ์` : "-"}**\nส่วนต่างท้องถิ่นเฉลี่ย: **${num(state?.p).toFixed(2)}%**\nสกุลเงินที่ติดตามส่วนต่าง: **${num(state?.n)}**\n\nใช้ \`/gold price\`, \`/gold market\` และ \`/gold history\` เพื่อดูรายละเอียด`, COL.gold)] };
+  }
+  if (routeKey === "history") {
+    const rs = await q("select code,rate,reason,created_at from rate_history order by id desc limit ?", [topN]);
+    return { embeds: [baseEmbed("ประวัติการเปลี่ยนแปลงตลาดล่าสุด", rs.map(x => `**${x.code}** · ${fmt(x.rate)} USD · ${dateText(x.created_at)}\n${clean(x.reason, 100)}`).join("\n\n") || "ยังไม่มีประวัติ", COL.gray)] };
+  }
+  if (routeKey === "economy_news") {
+    const [r] = await q("select id,issues,world,started_at,status from analysis_runs order by id desc limit 1");
+    const issues = safeJSON(r?.issues, []);
+    const text = (Array.isArray(issues) ? issues : []).slice(0, compact ? 4 : 10).map(x => `**${clean(x.headline || x.title || "ประเด็นเศรษฐกิจ", 120)}**\n${clean(x.detail || x.support || "", 240)}\nกระทบ: ${(Array.isArray(x.affected) ? x.affected : []).join(", ") || "ติดตามภาพรวม"}`).join("\n\n");
+    return { embeds: [baseEmbed(`ข่าวเศรษฐกิจ · รอบ ${r?.id ?? "-"}`, text || r?.world || "ยังไม่มีข่าวที่ผ่านการวิเคราะห์ในรอบล่าสุด", COL.gold)] };
+  }
+  if (routeKey === "world") {
+    const world = await getMeta("world");
+    const shocks = await q("select code,title,kind,carry_pct,rounds_left from economic_shocks where active=1 order by abs(carry_pct) desc limit ?", [compact ? 6 : 12]);
+    const shockText = shocks.map(x => `**${x.code}** · ${clean(x.title, 90)} · ${sgn(x.carry_pct)} · เหลือ ${num(x.rounds_left)} รอบ`).join("\n");
+    return { embeds: [baseEmbed("สถานการณ์โลกและแรงกดดันคงค้าง", `${clean(world || "ยังไม่มีบทสรุปสถานการณ์โลก", 1200)}\n\n**แรงกดดันที่ยังดำเนินอยู่**\n${shockText || "ไม่มีแรงกดดันคงค้างที่บันทึกไว้"}`, COL.gold)] };
+  }
+  if (routeKey === "economic_events") {
+    const rs = await q("select code,title,body,impact,status,created_at from awb_events order by id desc limit ?", [compact ? 6 : 12]);
+    return { embeds: [baseEmbed("เหตุการณ์ทางเศรษฐกิจ", rs.map(x => `**${x.code} · ${clean(x.title, 100)}**\n${clean(x.body, 180)}\nผลกระทบ ${sgn(x.impact)} · ${clean(x.status, 30)} · ${dateText(x.created_at)}`).join("\n\n") || "ยังไม่มีเหตุการณ์", COL.gold)] };
+  }
+  if (routeKey === "countries") {
+    const rs = await q("select country,count(*) as n,group_concat(code, ', ') as codes from currencies where country is not null and country<>'' and coalesce(kind,'rp') in ('rp','union') group by country order by country limit ?", [compact ? 15 : 30]);
+    return { embeds: [baseEmbed("ทะเบียนประเทศ", rs.map(x => `**${clean(x.country, 90)}** · ${num(x.n)} สกุลเงิน\n${clean(x.codes, 180)}`).join("\n\n") || "ยังไม่มีประเทศในทะเบียน")] };
+  }
+  if (routeKey === "currencies") {
+    const rs = await q("select code,name,country,rate,coalesce(kind,'rp') as kind from currencies where code<>'USD' order by code limit ?", [compact ? 15 : 30]);
+    return { embeds: [baseEmbed("ทะเบียนสกุลเงิน", rs.map(x => `**${x.code}** · ${clean(x.name, 70)}\nประเทศ ${clean(x.country || "-", 60)} · ${x.rate > 0 ? `${fmt(x.rate)} USD` : "สูญเสียมูลค่า"} · ${clean(x.kind, 20)}`).join("\n\n") || "ยังไม่มีสกุลเงินในทะเบียน")] };
+  }
+  if (routeKey === "unions") {
+    const rs = await q(`select c.code,c.name,c.country,coalesce(u.utype,'union') as utype,
+      (select count(*) from union_members m where m.union_code=c.code and m.status='active') as members
+      from currencies c left join unions u on u.code=c.code where coalesce(c.kind,'rp')='union' order by c.code limit ?`, [compact ? 12 : 25]);
+    return { embeds: [baseEmbed("ทะเบียนสหภาพและสกุลเงินร่วม", rs.map(x => `**${x.code} · ${clean(x.name, 80)}**\n${clean(x.country || x.utype, 80)} · สมาชิก ${num(x.members)} ประเทศ`).join("\n\n") || "ยังไม่มีสหภาพที่เปิดใช้งาน")] };
+  }
+  if (routeKey === "applications") {
+    const rs = await q("select status,count(*) as n from bank_requests group by status order by status");
+    const count = Object.fromEntries(rs.map(x => [x.status, num(x.n)]));
+    return { embeds: [baseEmbed("ศูนย์คำร้องและข้อเสนอ", `จำนวนคำร้องแยกตามสถานะ\nรอพิจารณา **${count.pending || 0}** · อนุมัติ **${count.accepted || 0}** · ปฏิเสธ **${count.rejected || 0}**\n\nเพื่อคุ้มครองข้อมูลผู้ยื่น ระบบแสดงเฉพาะสถิติรวมในกระดานสาธารณะ ผู้ยื่นตรวจสอบรายละเอียดได้ด้วย \`/request mine\``)] };
+  }
+  if (routeKey === "community") {
+    return { embeds: [baseEmbed("ชุมชน RP-BANK", "พื้นที่พูดคุยแลกเปลี่ยนข้อมูลเศรษฐกิจและบทบาทสมมติ\n\nโปรดแยกข้อมูล IC/OOC ให้ชัดเจน ไม่เผยแพร่ข้อมูลส่วนตัว และไม่ส่งสแปมหรือข้อความที่มุ่งชี้นำการวิเคราะห์\n\nหากต้องการแจ้งปัญหาใช้ `/support open` · ส่งแนวคิดใช้ `/feedback send`")] };
+  }
+  if (routeKey === "support") {
+    const rs = await q("select status,count(*) as n from support_tickets group by status");
+    const count = Object.fromEntries(rs.map(x => [x.status, num(x.n)]));
+    return { embeds: [baseEmbed("ศูนย์สอบถามและแจ้งปัญหา", `เรื่องที่เปิดอยู่ **${count.open || 0}** · ปิดแล้ว **${count.closed || 0}**\n\nกระดานนี้แสดงเฉพาะสถิติ ไม่เปิดเผยชื่อผู้แจ้งหรือรายละเอียดปัญหา`, COL.gray)] };
+  }
+  if (routeKey === "feedback") {
+    const rs = await q("select status,count(*) as n from feedback_entries group by status");
+    const count = Object.fromEntries(rs.map(x => [x.status, num(x.n)]));
+    return { embeds: [baseEmbed("ข้อเสนอแนะถึงธนาคาร", `ข้อเสนอแนะทั้งหมด **${Object.values(count).reduce((a,b)=>a+b,0)}** รายการ\nใหม่ **${count.new || 0}** · อยู่ระหว่างพิจารณา **${count.reviewing || 0}** · นำไปใช้ **${count.accepted || 0}**\n\nเนื้อหาข้อเสนอแนะจะไม่ถูกเผยแพร่ในกระดานสาธารณะ`, COL.gray)] };
+  }
+  if (routeKey === "admin") {
+    const [a] = await q("select count(*) as n from auto_posts where enabled=1");
+    const [r] = await q("select count(*) as n from channel_routes");
+    const [c] = await q("select count(*) as n from currencies");
+    return { embeds: [baseEmbed("ศูนย์บริหารระบบ RP-BANK", `หมวดที่ผูกช่องแล้ว **${num(r?.n)}/${ROUTES.length}**\nกระดานอัตโนมัติที่เปิด **${num(a?.n)}**\nรายการสกุลเงิน **${num(c?.n)}**\nระบบประมวลผลอัตโนมัติ: **${(await getMeta("auto_global")) === "0" ? "ปิด" : "เปิด"}\n\nคำสั่งตั้งค่า: \`/auto status\`, \`/auto configure\`, \`/auto run\`, \`/auto pause\`, \`/auto resume\``, COL.gray)] };
+  }
+  if (routeKey === "logs") {
+    const [r] = await q("select id,kind,status,n,failed,started_at,finished_at from analysis_runs order by id desc limit 1");
+    const edits = await q("select code,field,old_v,new_v,created_at from edit_log order by id desc limit 8");
+    return { embeds: [baseEmbed("บันทึกระบบล่าสุด", `รอบวิเคราะห์ล่าสุด: **${r?.id ?? "-"}** · ${clean(r?.kind || "-", 20)} · ${clean(r?.status || "-", 20)}\nประมวลผล ${num(r?.n)} · ผิดพลาด ${num(r?.failed)}\nเริ่ม ${dateText(r?.started_at)} · เสร็จ ${dateText(r?.finished_at)}\n\n**การแก้ไขข้อมูลล่าสุด**\n${edits.map(x => `${x.code} · ${x.field}: ${clean(x.old_v, 35)} → ${clean(x.new_v, 35)} · ${dateText(x.created_at)}`).join("\n") || "ไม่มีประวัติแก้ไข"}`, COL.gray)] };
+  }
+  if (routeKey === "testing") {
+    const [snap] = await q("select created_at from snapshots where k='test'");
+    const [mode] = await q("select v from meta where k='test_mode'");
+    return { embeds: [baseEmbed("สถานะศูนย์ทดสอบ", `โหมดทดสอบ: **${mode?.v === "1" ? "กำลังเปิดใช้งาน" : "ปิดใช้งาน"}**\nจุดบันทึกสถานะ: **${snap ? dateText(snap.created_at) : "ไม่มี"}**\n\nใช้ \`/test start\`, \`/test status\`, \`/test reset\` และ \`/test end\` โดยผู้ดูแลระบบเท่านั้น`, COL.gray)] };
+  }
+  return { embeds: [baseEmbed(titlePrefix + " · " + routeName, "หมวดนี้ยังไม่มีตัวสร้างกระดานอัตโนมัติ")] };
+}
+
+async function resolveChannel(routeKey, configuredId = null) {
+  const id = configuredId || (await q("select channel_id from channel_routes where route_key=?", [routeKey]))[0]?.channel_id;
+  if (!id) throw new Error(`ยังไม่ได้ผูกช่อง Discord สำหรับหมวด ${routeMap.get(routeKey)?.name || routeKey}; ใช้ /channels set ก่อน`);
+  const ch = await ctx.bot?.channels?.fetch(id);
+  if (!ch?.isTextBased?.() || !ch.send) throw new Error("ไม่พบช่องปลายทางหรือช่องนี้ไม่รองรับการส่งข้อความ");
+  return ch;
+}
+
+async function publish(routeKey, { force = false } = {}) {
+  if (running.has(routeKey)) return { ok: false, reason: "กำลังอัปเดตช่องนี้อยู่" };
+  running.add(routeKey);
+  try {
+    const [cfg] = await q("select * from auto_posts where route_key=?", [routeKey]);
+    const ch = await resolveChannel(routeKey, cfg?.channel_id || null);
+    const payload = await boardPayload(routeKey, cfg?.layout || "detailed");
+    payload.allowedMentions = { parse: [] };
+    const delivery = cfg?.delivery === "alert" ? "alert" : "board";
+    // Embed timestamps are presentation metadata; exclude them so unchanged data never triggers duplicate alerts.
+    const fingerprintPayload = payload.embeds?.map(e => {
+      const json = { ...(e.toJSON?.() || e) };
+      delete json.timestamp;
+      return json;
+    }) || payload;
+    const fingerprint = crypto.createHash("sha256").update(JSON.stringify(fingerprintPayload)).digest("hex");
+    if (delivery === "alert" && !force && cfg?.last_fingerprint === fingerprint) {
+      await q("update auto_posts set last_status='unchanged',last_error=null,updated_at=datetime('now') where route_key=?", [routeKey]);
+      return { ok: true, unchanged: true, channelId: ch.id };
+    }
+    let msg = null;
+    if (delivery === "board" && cfg?.message_id) {
+      try { msg = await ch.messages.fetch(cfg.message_id); } catch { msg = null; }
+    }
+    if (delivery === "board" && msg && msg.author?.id === ctx.bot?.user?.id) await msg.edit(payload);
+    else msg = await ch.send(payload);
+    await q(`insert into auto_posts (route_key,enabled,channel_id,interval_minutes,layout,delivery,last_fingerprint,message_id,last_sent_at,next_run_at,last_status,last_error,updated_at)
+      values (?,coalesce((select enabled from auto_posts where route_key=?),0),?,coalesce((select interval_minutes from auto_posts where route_key=?),60),?, ?,?,?,datetime('now'),
+      datetime('now','+' || coalesce((select interval_minutes from auto_posts where route_key=?),60) || ' minutes'),'ok',null,datetime('now'))
+      on conflict(route_key) do update set channel_id=excluded.channel_id,layout=excluded.layout,delivery=excluded.delivery,last_fingerprint=excluded.last_fingerprint,message_id=excluded.message_id,last_sent_at=datetime('now'),last_status='ok',last_error=null,updated_at=datetime('now')`,
+      [routeKey, routeKey, ch.id, routeKey, cfg?.layout || "detailed", delivery, fingerprint, msg.id, routeKey]);
+    return { ok: true, channelId: ch.id, messageId: msg.id };
+  } catch (e) {
+    await q("update auto_posts set last_status='error',last_error=?,updated_at=datetime('now'),next_run_at=datetime('now','+5 minutes') where route_key=?", [clean(e.message, 400), routeKey]).catch(() => {});
+    return { ok: false, reason: e.message };
+  } finally { running.delete(routeKey); }
+}
+
+export async function tickAuto() {
+  try {
+    if (!ctx.bot?.isReady?.()) return;
+    if ((await getMeta("auto_global")) === "0") return;
+    const due = await q("select route_key,interval_minutes from auto_posts where enabled=1 and (next_run_at is null or datetime(next_run_at)<=datetime('now')) order by coalesce(next_run_at,'1970-01-01') limit 10");
+    for (const x of due) {
+      if (running.has(x.route_key)) continue;
+      // Reserve the next slot before network work to avoid duplicate posts across overlapping timer ticks.
+      await q("update auto_posts set next_run_at=datetime('now','+' || max(15,interval_minutes) || ' minutes') where route_key=? and enabled=1", [x.route_key]);
+      const result = await publish(x.route_key);
+      if (!result.ok) console.error(`[auto:${x.route_key}]`, result.reason);
+    }
+  } catch (e) { console.error("tickAuto:", e.message); }
+}
+
+async function listStatus(routeKey = null) {
+  const rs = routeKey ? await q("select * from auto_posts where route_key=?", [routeKey]) : await q("select * from auto_posts order by route_key");
+  const globalOn = (await getMeta("auto_global")) !== "0";
+  if (routeKey && !rs.length) return `หมวดนี้ยังไม่ได้ตั้งค่าอัตโนมัติ · ระบบรวม ${globalOn ? "เปิด" : "ปิด"}`;
+  const lines = rs.map(x => `${routeMap.get(x.route_key)?.name || x.route_key}\nสถานะ: ${x.enabled ? "เปิด" : "หยุด"} · ทุก ${num(x.interval_minutes)} นาที · ${x.delivery === "alert" ? "แจ้งเตือนเมื่อข้อมูลเปลี่ยน" : "แก้ไขกระดานเดิม"} · ${x.layout === "compact" ? "สรุปย่อ" : "รายละเอียด"}\nช่อง: ${x.channel_id ? `<#${x.channel_id}>` : "ใช้ช่องที่ผูกไว้"}\nอัปเดตล่าสุด: ${dateText(x.last_sent_at)} · ผล: ${clean(x.last_status || "ยังไม่ทำงาน", 40)}${x.last_error ? `\nข้อผิดพลาด: ${clean(x.last_error, 160)}` : ""}`);
+  return `ระบบรวม: **${globalOn ? "เปิด" : "ปิด"}**\n\n${lines.join("\n\n") || "ยังไม่มีการตั้งค่ากระดานอัตโนมัติ"}`;
+}
+
+export async function handle(i, say) {
+  if (i.commandName === "news") {
+    return say(await boardPayload("economy_news", "detailed"));
+  }
+  if (i.commandName === "history") {
+    const code = (i.options.getString("code") || "").trim().toUpperCase();
+    const limit = i.options.getInteger("limit") || 12;
+    const rs = code
+      ? await q("select code,rate,reason,created_at from rate_history where code=? order by id desc limit ?", [code, limit])
+      : await q("select code,rate,reason,created_at from rate_history order by id desc limit ?", [limit]);
+    if (code && !rs.length) return say(`ไม่พบประวัติของสกุลเงิน ${code}`);
+    return say({ embeds: [baseEmbed(`ประวัติตลาด${code ? ` · ${code}` : " · ล่าสุด"}`, rs.map(x => `**${x.code}** · ${fmt(x.rate)} USD · ${dateText(x.created_at)}\n${clean(x.reason, 110)}`).join("\n\n") || "ยังไม่มีประวัติ", COL.gray)] });
+  }
+  if (i.commandName === "broadcast") {
+    if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบเท่านั้น");
+    const route = i.options.getString("route"), title = clean(i.options.getString("title"), 180), message = clean(i.options.getString("message"), 1800);
+    const [target] = await q("select channel_id from channel_routes where route_key=?", [route]);
+    if (!target?.channel_id) return say("ยังไม่ได้ผูกช่องปลายทาง ใช้ `/channels set` ก่อน");
+    const ch = await ctx.bot?.channels?.fetch(target.channel_id);
+    if (!ch?.isTextBased?.() || !ch.send) return say("ไม่พบช่องปลายทางหรือบอทไม่มีสิทธิ์ส่งข้อความ");
+    const msg = await ch.send({ embeds: [baseEmbed(title, message, COL.blue)], allowedMentions: { parse: [] } });
+    await routeMessage("logs", { content: `ผู้ดูแล ${i.user.id} เผยแพร่ประกาศไปยัง ${route} · ข้อความ ${msg.id}` });
+    return say(`เผยแพร่ประกาศไปยัง **${routeMap.get(route)?.name || route}** แล้ว <#${target.channel_id}>`);
+  }
+  if (i.commandName !== "auto") return false;
+  if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบเท่านั้น");
+  const sub = i.options.getSubcommand();
+  if (sub === "global") {
+    const on = i.options.getBoolean("enabled");
+    await setMeta("auto_global", on ? "1" : "0");
+    return say(`ระบบอัปเดตอัตโนมัติทั้งธนาคาร${on ? "เปิด" : "ปิด"}แล้ว`);
+  }
+  if (sub === "status") {
+    const route = i.options.getString("route");
+    return say({ embeds: [baseEmbed("สถานะกระดานอัตโนมัติ", await listStatus(route), COL.blue)] });
+  }
+  if (sub === "preset") {
+    const profile = i.options.getString("profile"), enabled = i.options.getBoolean("enabled");
+    const intervals = {
+      balanced: { announcements: 360, manual: 1440, rules: 1440, rates: 30, market: 30, converter: 1440, gold: 60, history: 60, economy_news: 60, world: 60, economic_events: 30, countries: 1440, currencies: 1440, unions: 1440, applications: 30, community: 1440, support: 30, feedback: 60, admin: 60, logs: 15, testing: 60 },
+      live: { announcements: 120, manual: 1440, rules: 1440, rates: 15, market: 15, converter: 1440, gold: 30, history: 30, economy_news: 30, world: 30, economic_events: 15, countries: 720, currencies: 720, unions: 720, applications: 15, community: 720, support: 15, feedback: 30, admin: 30, logs: 15, testing: 30 },
+      quiet: { announcements: 720, manual: 1440, rules: 1440, rates: 120, market: 120, converter: 1440, gold: 120, history: 240, economy_news: 180, world: 180, economic_events: 120, countries: 1440, currencies: 1440, unions: 1440, applications: 120, community: 1440, support: 120, feedback: 240, admin: 240, logs: 120, testing: 240 },
+    }[profile];
+    const mappings = new Map((await q("select route_key,channel_id from channel_routes")).map(x => [x.route_key, x.channel_id]));
+    let configured = 0;
+    const missing = [];
+    for (const r of ROUTES) {
+      const channelId = mappings.get(r.key);
+      if (!channelId) { missing.push(r.name); continue; }
+      const interval = intervals[r.key] || 60;
+      await q(`insert into auto_posts (route_key,enabled,channel_id,interval_minutes,layout,next_run_at,updated_by,updated_at)
+        values (?,?,?,?, 'detailed',case when ?=1 then datetime('now') else null end,?,datetime('now'))
+        on conflict(route_key) do update set enabled=excluded.enabled,channel_id=excluded.channel_id,interval_minutes=excluded.interval_minutes,
+        next_run_at=case when excluded.enabled=1 then datetime('now') else null end,updated_by=excluded.updated_by,updated_at=datetime('now')`,
+        [r.key, enabled ? 1 : 0, channelId, interval, enabled ? 1 : 0, i.user.id]);
+      configured++;
+    }
+    const globalOn = (await getMeta("auto_global")) !== "0";
+    return say(`ติดตั้ง preset **${profile}** แล้ว ${configured}/${ROUTES.length} ช่อง · สถานะ ${enabled ? "เปิด" : "ปิด"}${enabled && !globalOn ? "\nหมายเหตุ: ระบบรวมยังปิดอยู่ ให้ใช้ `/auto global enabled:true` เพื่อเริ่มงาน" : ""}${missing.length ? `\nยังไม่ได้ผูกช่อง ${missing.length} ช่อง: ${missing.join(", ")}` : ""}`);
+  }
+  const route = i.options.getString("route");
+  if (sub === "configure") {
+    const enabled = i.options.getBoolean("enabled"), interval = i.options.getInteger("interval") || 60;
+    const ch = i.options.getChannel("channel"), layout = i.options.getString("layout") || "detailed", delivery = i.options.getString("delivery") || "board";
+    const mapped = ch?.id || (await q("select channel_id from channel_routes where route_key=?", [route]))[0]?.channel_id;
+    if (!mapped) return say("ยังไม่ได้ผูกช่องสำหรับหมวดนี้ กรุณาใช้ `/channels set` หรือระบุ `channel` ในคำสั่งนี้");
+    await q(`insert into auto_posts (route_key,enabled,channel_id,interval_minutes,layout,delivery,next_run_at,updated_by,updated_at)
+      values (?,?,?,?,?,?,case when ?=1 then datetime('now') else null end,?,datetime('now'))
+      on conflict(route_key) do update set enabled=excluded.enabled,channel_id=excluded.channel_id,interval_minutes=excluded.interval_minutes,layout=excluded.layout,delivery=excluded.delivery,
+      next_run_at=case when excluded.enabled=1 then datetime('now') else null end,updated_by=excluded.updated_by,updated_at=datetime('now')`,
+      [route, enabled ? 1 : 0, mapped, interval, layout, delivery, enabled ? 1 : 0, i.user.id]);
+    if (!enabled) return say(`บันทึกการตั้งค่าแล้ว · ปิดการอัปเดตอัตโนมัติของ **${routeMap.get(route)?.name || route}** · ช่อง <#${mapped}>`);
+    const result = await publish(route, { force: true });
+    return say(result.ok ? `เปิดกระดานอัตโนมัติแล้ว · **${routeMap.get(route)?.name || route}** · <#${mapped}> · อัปเดตทุก ${interval} นาที · ${delivery === "board" ? "แก้ไขกระดานเดิม" : "ส่งแจ้งเตือนเมื่อข้อมูลเปลี่ยน"}` : `บันทึกการตั้งค่าแล้ว แต่ส่งกระดานไม่สำเร็จ: ${result.reason}`);
+  }
+  if (sub === "run") {
+    const result = await publish(route, { force: true });
+    return say(result.ok ? `อัปเดตกระดาน **${routeMap.get(route)?.name || route}** เรียบร้อยแล้ว <#${result.channelId}>` : `อัปเดตไม่สำเร็จ: ${result.reason}`);
+  }
+  if (sub === "pause" || sub === "resume") {
+    const on = sub === "resume";
+    const [exists] = await q("select route_key from auto_posts where route_key=?", [route]);
+    if (!exists) return say("หมวดนี้ยังไม่ได้ตั้งค่า ใช้ `/auto configure` ก่อน");
+    await q("update auto_posts set enabled=?,next_run_at=case when ?=1 then datetime('now') else null end,updated_by=?,updated_at=datetime('now') where route_key=?", [on ? 1 : 0, on ? 1 : 0, i.user.id, route]);
+    return say(`${on ? "เปิด" : "หยุด"}การอัปเดตอัตโนมัติของ **${routeMap.get(route)?.name || route}** แล้ว`);
+  }
+  if (sub === "remove") {
+    await q("delete from auto_posts where route_key=?", [route]);
+    return say(`ลบการตั้งค่าอัตโนมัติของ **${routeMap.get(route)?.name || route}** แล้ว (ข้อความเดิมใน Discord จะยังคงอยู่)`);
+  }
+  if (sub === "clear") {
+    const [cfg] = await q("select * from auto_posts where route_key=?", [route]);
+    if (!cfg?.message_id) return say("ไม่พบข้อความกระดานอัตโนมัติที่บันทึกไว้");
+    try {
+      const ch = await resolveChannel(route, cfg.channel_id);
+      const msg = await ch.messages.fetch(cfg.message_id);
+      if (msg.author?.id === ctx.bot?.user?.id) await msg.delete();
+    } catch { /* already deleted or channel unavailable */ }
+    await q("update auto_posts set enabled=0,message_id=null,last_status='cleared',last_sent_at=null,next_run_at=null,updated_at=datetime('now') where route_key=?", [route]);
+    return say(`ปิดการทำงานอัตโนมัติและลบข้อความล่าสุดของ **${routeMap.get(route)?.name || route}** แล้ว (ข้อความแจ้งเตือนเก่าที่ส่งไว้ก่อนหน้ายังคงเป็นประวัติ)`);
+  }
+  return false;
+}
