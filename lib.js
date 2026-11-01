@@ -180,7 +180,9 @@ async function askAI(prompt, json = true) {
             max_completion_tokens: 16384,
             reasoning_effort: "medium",
             ...(json ? { response_format: { type: "json_object" } } : {})
-          })
+          }),
+          // Bound provider stalls so lease renewal/recovery can progress predictably.
+          signal: AbortSignal.timeout(180_000)
         }
       );
 
@@ -399,19 +401,20 @@ async function dm(uid, payload, force = false) {
     return true;
   } catch { return false; }
 }
+async function broadcastRoute(routeKey, payload) {
+  if (!ctx.bot) return 0;
+  let sent = 0;
+  // A background/DM-triggered operation has no guild context. Broadcast only through
+  // each guild's own configured route; never fall back to a legacy global channel ID.
+  for (const guild of ctx.bot.guilds.cache.values()) {
+    if (await routeMessage(routeKey, payload, guild.id)) sent++;
+  }
+  return sent;
+}
 async function announce(payload) {
-  const routed = await routeMessage("announcements", payload);
-  if (routed) return true;
-  try {
-    const id = await getMeta("announce");
-    if (!id || !ctx.bot) return false;
-    const ch = await ctx.bot.channels.fetch(id);
-    const guildId = currentGuildId();
-    if (guildId && ch?.guildId !== guildId) return false;
-    if (!ch?.isTextBased?.() || !ch.send) return false;
-    await ch.send({ ...payload, allowedMentions: payload.allowedMentions || { parse: [] } });
-    return true;
-  } catch (e) { console.error("announce:", e.message); return false; }
+  const guildId = currentGuildId();
+  if (guildId) return routeMessage("announcements", payload, guildId);
+  return (await broadcastRoute("announcements", payload)) > 0;
 }
 async function routeMessage(routeKey, payload, guildId = currentGuildId()) {
   try {
@@ -425,4 +428,4 @@ async function routeMessage(routeKey, payload, guildId = currentGuildId()) {
   } catch (e) { console.error(`routeMessage(${routeKey}):`, e.message); return false; }
 }
 
-export { slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, glideSQL, glideSteps, dm, announce, routeMessage };
+export { slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, glideSQL, glideSteps, dm, announce, routeMessage, broadcastRoute };

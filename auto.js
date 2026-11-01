@@ -294,14 +294,32 @@ async function boardPayload(routeKey, layout = "detailed") {
     return { embeds: [baseEmbed("ประวัติการเปลี่ยนแปลงตลาดล่าสุด", rs.map(x => `**${x.code}** · ${fmt(x.rate)} USD · ${dateText(x.created_at)}\n${clean(publicReason(x.reason), 100)}`).join("\n\n") || "ยังไม่มีประวัติ", COL.gray)] };
   }
   if (routeKey === "economy_news") {
-    const [r] = await q("select id,issues,world,started_at,status from analysis_runs order by id desc limit 1");
-    const issues = safeJSON(r?.issues, []);
-    const text = (Array.isArray(issues) ? issues : []).slice(0, compact ? 4 : 10).map(x => `**${clean(x.headline || x.title || "ประเด็นเศรษฐกิจ", 120)}**\n${clean(x.detail || x.support || "", 240)}\nกระทบ: ${(Array.isArray(x.affected) ? x.affected : []).join(", ") || "ติดตามภาพรวม"}`).join("\n\n");
-    return { embeds: [baseEmbed(`ข่าวเศรษฐกิจ · รอบ ${r?.id ?? "-"}`, text || r?.world || "ยังไม่มีข่าวที่ผ่านการวิเคราะห์ในรอบล่าสุด", COL.gold)] };
+    const [r] = await q("select id,kind,issues,world,started_at,finished_at,status from analysis_runs order by id desc limit 1");
+    // Only publish issue content after the same round has fully completed.
+    // Running/partial rows remain a status notice; they must not masquerade as the latest news round.
+    const completed = r?.status === "done";
+    const issues = completed ? safeJSON(r?.issues, []) : [];
+    const list = (Array.isArray(issues) ? issues : []).slice(0, compact ? 4 : 10);
+    const text = list.map(x => `**${clean(x.headline || x.title || "ประเด็นเศรษฐกิจ", 120)}**\n${clean(x.detail || x.support || "", 240)}\nกระทบ: ${(Array.isArray(x.affected) ? x.affected : []).join(", ") || "ติดตามภาพรวม"}`).join("\n\n");
+    const accepted = completed && r?.id ? await q("select code,title,body,impact from awb_events where status='accepted' and cross_effect_run_id=? order by id desc limit 5", [r.id]) : [];
+    const eventText = accepted.map(x => `**เหตุการณ์ที่ได้รับการยอมรับ · ${clean(x.code, 3)} · ${clean(x.title, 120)}**\n${clean(x.body, 220)}\nผลโดยตรง ${sgn(x.impact)} (ปรับเข้าสู่อัตราต้นทางแล้ว)`).join("\n\n");
+    const parts = [text, eventText].filter(Boolean);
+    const body = parts.length ? parts.join("\n\n") : (r
+      ? completed
+        ? `รอบวิเคราะห์ #${r.id} ประเภท ${clean(r.kind || "analysis", 24)} · สถานะ ${clean(r.status || "unknown", 24)}\n\nไม่มีข่าวใหม่ที่ผ่านเกณฑ์ในรอบนี้ ระบบอัปเดตรอบข้อมูลแล้ว และไม่แสดงข่าวเก่าเสมือนเป็นข่าวใหม่`
+        : `รอบวิเคราะห์ล่าสุด #${r.id} ยังไม่เสร็จสมบูรณ์ · สถานะ ${clean(r.status || "unknown", 24)}\n\nระบบจะเผยแพร่ข่าวของรอบนี้หลังประมวลผลครบแล้ว โดยไม่ดึงข่าวจากรอบก่อนมาปะปน`
+      : "ยังไม่มีรอบวิเคราะห์ในฐานข้อมูลกลาง");
+    return { embeds: [baseEmbed(`ข่าวเศรษฐกิจ · รอบ ${r?.id ?? "-"}`, body, COL.gold)] };
   }
   if (routeKey === "world") {
-    const world = await getMeta("world");
-    const shocks = await q("select code,title,kind,carry_pct,rounds_left from economic_shocks where active=1 order by abs(carry_pct) desc limit ?", [compact ? 6 : 12]);
+    // The public world board must describe the latest completed round, never a
+    // newer running/partial round whose AI summary has not been fully committed.
+    const [completedWorld] = await q("select world from analysis_runs where status='done' and coalesce(world,'')<>'' order by id desc limit 1");
+    const world = completedWorld?.world || await getMeta("world");
+    const shocks = await q(`select s.code,s.title,s.kind,s.carry_pct,s.rounds_left
+      from economic_shocks s left join analysis_runs r on r.id=coalesce(s.last_refresh_run_id,s.source_run_id)
+      where s.active=1 and (r.id is null or r.status='done')
+      order by abs(s.carry_pct) desc limit ?`, [compact ? 6 : 12]);
     const shockText = shocks.map(x => `**${x.code}** · ${clean(x.title, 90)} · ยังส่งผลต่อเนื่อง`).join("\n");
     return { embeds: [baseEmbed("สถานการณ์โลกและเสถียรภาพทางเศรษฐกิจ", `${clean(world || "ยังไม่มีบทสรุปสถานการณ์โลก", 1200)}\n\n**ประเด็นที่ยังส่งผลต่อเนื่อง**\n${shockText || "ไม่มีประเด็นที่ยังส่งผลต่อเนื่อง"}`, COL.gold)] };
   }
@@ -555,8 +573,15 @@ export async function handle(i, say) {
   if (sub === "configure") {
     const enabled = i.options.getBoolean("enabled"), interval = i.options.getInteger("interval") || 60;
     const ch = i.options.getChannel("channel"), layout = i.options.getString("layout") || "detailed", delivery = i.options.getString("delivery") || "board";
+    if (ch && ch.guildId !== i.guildId) return say("กรุณาเลือกช่องที่อยู่ใน Server นี้เท่านั้น");
     const mapped = ch?.id || (await q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [i.guildId, route]))[0]?.channel_id;
     if (!mapped) return say("ยังไม่ได้ผูกช่องสำหรับหมวดนี้ กรุณาใช้ `/channels set` หรือระบุ `channel` ในคำสั่งนี้");
+    // Keep the canonical per-guild route in sync with the auto-board target so hourly
+    // analysis announcements and scheduled boards always resolve to the same local channel.
+    if (ch) await q(`insert into guild_channel_routes (guild_id,route_key,channel_id,updated_by,updated_at)
+      values (?,?,?,?,datetime('now')) on conflict(guild_id,route_key) do update set
+      channel_id=excluded.channel_id,updated_by=excluded.updated_by,updated_at=datetime('now')`,
+      [i.guildId, route, ch.id, i.user.id]);
     await q(`insert into guild_auto_posts (guild_id,route_key,enabled,channel_id,interval_minutes,layout,delivery,next_run_at,updated_by,updated_at)
       values (?,?,?,?,?,?,?,case when ?=1 then datetime('now','+' || ? || ' minutes') else null end,?,datetime('now'))
       on conflict(guild_id,route_key) do update set enabled=excluded.enabled,channel_id=excluded.channel_id,interval_minutes=excluded.interval_minutes,layout=excluded.layout,delivery=excluded.delivery,

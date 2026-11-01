@@ -39,6 +39,7 @@ export const commands = [
 
 async function getRouteChannel(guildId, route, selected) {
   if (selected) {
+    if (selected.guildId !== guildId) return null;
     await q(`insert into guild_channel_routes (guild_id,route_key,channel_id,updated_by,updated_at)
       values (?,?,?,'panel',datetime('now')) on conflict(guild_id,route_key) do update set channel_id=excluded.channel_id,updated_by='panel',updated_at=datetime('now')`,
       [guildId, route, selected.id]);

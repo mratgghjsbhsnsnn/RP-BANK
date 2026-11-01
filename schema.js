@@ -315,6 +315,52 @@ export const SCHEMA = [
      updated_at text default (datetime('now'))
    );`,
   `create index if not exists ix_auto_posts_due on auto_posts(enabled,next_run_at);`,
+  // Distributed leases prevent duplicate hourly analysis/event jobs across multiple bot instances.
+  `create table if not exists system_locks (
+     lock_key text primary key,
+     owner_token text not null,
+     expires_at text not null,
+     updated_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_system_locks_expiry on system_locks(expires_at);`,
+  // Durable outbox: completed analysis rounds retry Discord delivery after temporary API/network failures.
+  `create table if not exists analysis_run_deliveries (
+     run_id integer not null,
+     guild_id text not null,
+     route_key text not null,
+     batch_no integer not null default 0,
+     payload_json text not null,
+     status text not null default 'pending',
+     attempts integer not null default 0,
+     next_attempt_at text default (datetime('now')),
+     last_error text,
+     created_at text default (datetime('now')),
+     updated_at text default (datetime('now')),
+     delivered_at text,
+     primary key (run_id,guild_id,route_key,batch_no)
+   );`,
+  `create index if not exists ix_analysis_deliveries_pending on analysis_run_deliveries(status,next_attempt_at);`,
+  // AI-generated event concepts. Each concept can be offered at most 10 times to one country.
+  `create table if not exists event_catalog (
+     event_key text primary key,
+     category text not null,
+     title text not null,
+     body text not null,
+     impact_min real not null,
+     impact_max real not null,
+     active integer not null default 1,
+     expires_at text not null,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_event_catalog_active on event_catalog(active,expires_at,created_at);`,
+  `create table if not exists event_catalog_usage (
+     event_key text not null,
+     country_key text not null,
+     use_count integer not null default 0,
+     last_used_at text,
+     primary key(event_key,country_key)
+   );`,
+  `create index if not exists ix_event_catalog_usage_country on event_catalog_usage(country_key,use_count);`,
 
 ];
 

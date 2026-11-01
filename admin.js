@@ -168,6 +168,7 @@ export async function handle(i, say, deps) {
     if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
     if (sub === "set") {
       const key = i.options.getString("route"), ch = i.options.getChannel("channel");
+      if (!ch || ch.guildId !== i.guildId) return say("กรุณาเลือกช่องที่อยู่ใน Server นี้เท่านั้น");
       await q("insert into guild_channel_routes (guild_id,route_key,channel_id,updated_by,updated_at) values (?,?,?, ?,datetime('now')) on conflict(guild_id,route_key) do update set channel_id=excluded.channel_id,updated_by=excluded.updated_by,updated_at=datetime('now')", [i.guildId, key, ch.id, uid]);
       await routeMessage("logs", { content: `ผู้ดูแล ${uid} กำหนดช่อง ${ROUTES.find(x => x.key === key)?.name || key} เป็น <#${ch.id}>` });
       return say(`กำหนดช่อง ${ROUTES.find(x => x.key === key)?.name || key} เป็น <#${ch.id}> เรียบร้อยแล้ว`);
