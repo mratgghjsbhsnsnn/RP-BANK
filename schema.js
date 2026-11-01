@@ -214,7 +214,7 @@ export const SCHEMA = [
      user_id text not null,
      primary key (guild_id, code, kind, user_id)
    );`,
-  // ระบบคาดการณ์อัตราแลกเปลี่ยนรายชั่วโมง: เก็บแผน 12 จังหวะทุก 5 นาทีแยกจากรอบวิเคราะห์เหตุการณ์เดิม
+  // ตาราง Forecast รุ่นเก่า (คงไว้เพื่ออ่านประวัติ; worker 5 นาทีถูกปิดใน v2.8.4)
   `create table if not exists fx_hourly_cycles (
      cycle_key text primary key,
      status text not null default 'generating',
@@ -315,7 +315,7 @@ export const SCHEMA = [
      updated_at text default (datetime('now'))
    );`,
   `create index if not exists ix_auto_posts_due on auto_posts(enabled,next_run_at);`,
-  // Distributed leases prevent duplicate hourly analysis/event jobs across multiple bot instances.
+  // Distributed leases prevent duplicate analysis/event jobs across multiple bot instances.
   `create table if not exists system_locks (
      lock_key text primary key,
      owner_token text not null,

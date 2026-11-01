@@ -1,0 +1,46 @@
+export const ANALYSIS_INTERVAL_HOURS = 2;
+export const ANALYSIS_BATCH_SIZE = 12;
+export const MAX_ACCEPTED_EVENTS_PER_CURRENCY = 12;
+export const MAX_ACCEPTED_EVENTS_PER_RUN = 48;
+export const MAX_MESSAGES_PER_SOURCE = 12;
+export const MAX_MESSAGES_PER_RUN = 120;
+
+/** Stable two-hour slot key in the configured local timezone. */
+export function analysisSlotKey(now = new Date(), timeZone = "Asia/Bangkok") {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", hourCycle: "h23"
+  }).formatToParts(now).map(part => [part.type, part.value]));
+  const hour = Math.floor(Number(parts.hour) / ANALYSIS_INTERVAL_HOURS) * ANALYSIS_INTERVAL_HOURS;
+  return `b:${parts.year}-${parts.month}-${parts.day}:${String(hour).padStart(2, "0")}`;
+}
+
+/** Split currency work into small, durable batches to bound each AI request. */
+export function chunkCurrencies(items, size = ANALYSIS_BATCH_SIZE) {
+  const width = Math.max(1, Math.trunc(Number(size) || ANALYSIS_BATCH_SIZE));
+  const out = [];
+  for (let i = 0; i < items.length; i += width) out.push(items.slice(i, i + width));
+  return out;
+}
+
+export function remainingBatches(total, completed, size = ANALYSIS_BATCH_SIZE) {
+  const totalBatches = Math.ceil(Math.max(0, Number(total) || 0) / size);
+  return Math.max(0, totalBatches - Math.max(0, Number(completed) || 0));
+}
+
+/** FIFO cap per source and per round; unselected records stay in D1 for the next round. */
+export function takePerKey(items, keyOf, perKey = MAX_MESSAGES_PER_SOURCE, totalMax = MAX_MESSAGES_PER_RUN) {
+  const counts = new Map();
+  const out = [];
+  const perLimit = Math.max(1, Math.trunc(Number(perKey) || MAX_MESSAGES_PER_SOURCE));
+  const totalLimit = Math.max(1, Math.trunc(Number(totalMax) || MAX_MESSAGES_PER_RUN));
+  for (const item of items || []) {
+    if (out.length >= totalLimit) break;
+    const key = String(keyOf(item) ?? '');
+    const count = counts.get(key) || 0;
+    if (count >= perLimit) continue;
+    counts.set(key, count + 1);
+    out.push(item);
+  }
+  return out;
+}

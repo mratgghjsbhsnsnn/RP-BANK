@@ -34,11 +34,17 @@ ${msgs}
 ตอบเป็น JSON object เดียว: {"results":[{"event_id":0,"is_remedy":true,"score":0.0,"msgs":[เลขข้อความ],"reason":"เหตุผลไม่เกิน 160 ตัวอักษร","gaps":"สิ่งที่ยังไม่ได้แก้ ไม่เกิน 100 ตัวอักษร"}]}`;
 
 // kept = ข้อความที่ผ่านการคัดกรองแล้ว [{n, author_id, created_at, text}] คืนผลประเมินและเลขข้อความที่ถูกใช้ไป
-export async function assessRemedies(kept) {
+export async function assessRemedies(kept, acceptedEventIds = []) {
   const out = { results: [], used: new Set() };
-  const evs = await q(`select a.id,a.code,a.title,a.body,a.impact,a.decided_at,c.owner_id from awb_events a join currencies c on c.code=a.code
-    where a.status='accepted' and a.impact<0 and a.decided_at >= datetime('now','-${DAYS} day') and coalesce(c.kind,'rp') in ('rp','union') and c.locked=0 and c.rate>0 order by a.id`);
-  if (!evs.length || !kept.length) return out;
+  const ids = [...new Set((acceptedEventIds || []).map(Number).filter(x => Number.isInteger(x) && x > 0))];
+  if (!ids.length || !kept.length) return out;
+  const evs = await q(`select a.id,a.code,a.title,a.body,a.impact,a.decided_at,c.owner_id
+    from awb_events a join currencies c on c.code=a.code
+    where a.id in (${ids.join(",")}) and a.status='accepted' and a.impact<0
+      and a.decided_at >= datetime('now','-${DAYS} day')
+      and coalesce(c.kind,'rp') in ('rp','union') and c.locked=0 and c.rate>0
+    order by a.id`);
+  if (!evs.length) return out;
   const rec = new Map((await q("select event_id, sum(share) as s from event_remedy_log group by event_id")).map(r => [r.event_id, r.s || 0]));
   const consumed = new Set((await q("select msg_id from event_remedy_messages")).map(r => String(r.msg_id)));
   const open = evs.filter(e => (rec.get(e.id) || 0) < DONE_AT);

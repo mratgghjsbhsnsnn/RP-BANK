@@ -1,10 +1,11 @@
 import http from "http";
 import crypto from "crypto";
 import { createSerialQueue } from "./analysis-queue.js";
+import { ANALYSIS_BATCH_SIZE, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN, MAX_MESSAGES_PER_SOURCE, MAX_MESSAGES_PER_RUN, analysisSlotKey, chunkCurrencies, takePerKey } from "./analysis-policy.js";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
-import { ctx, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, glideSQL, dm, announce, routeMessage, broadcastRoute, withGuildContext } from "./lib.js";
+import { ctx, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage, broadcastRoute, withGuildContext } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild } from "./chatfilter.js";
 import * as economy from "./economy.js";
@@ -18,7 +19,6 @@ import * as community from "./community.js";
 import * as autos from "./auto.js";
 import * as panels from "./panels.js";
 import * as insights from "./insights.js";
-import { tickVolatility, planSituation } from "./volatility.js";
 import { autocomplete as acHandler, multiOpt } from "./targets.js";
 import { reserveGeneratedEvent, releaseGeneratedEvent } from "./event-catalog.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
@@ -174,23 +174,42 @@ function tally(list, authorId, reps, uc) {
 const fx = s => `${s.countries.length} ประเทศ${s.countries.length ? ` [${s.countries.join(",")}]` : ""} น้ำหนัก ${s.w.toFixed(1)} (ผู้เล่นทั่วไป ${s.pub} คน)`;
 
 async function collect(run, reps) {
-  const ev = await q(`select author,author_id,channel,content,msg_id,ref_id,created_at from events e
+  const alreadyUsed = await q(`select e.id from events e where e.analyzed=0 and e.id<=?
+    and exists (select 1 from event_remedy_messages rm where rm.msg_id=e.msg_id) order by e.id`, [run.to_id]);
+  const allEvents = await q(`select id,author,author_id,channel,content,msg_id,ref_id,created_at from events e
     where analyzed=0 and id<=? and not exists (select 1 from event_remedy_messages rm where rm.msg_id=e.msg_id)
     order by id`, [run.to_id]);
-  const idx = new Map(), per = {}, items = [], info = new Map();
+  const ev = takePerKey(allEvents, e => e.author_id || e.author || "unknown", MAX_MESSAGES_PER_SOURCE, MAX_MESSAGES_PER_RUN);
+  // Reactions may arrive after a parent message was consumed. Rehydrate only the
+  // parent text as context (never as a new story) so those reactions cannot remain
+  // stranded forever in D1 and cannot replay the original message's economic impact.
+  const oldReactionParents = await q(`select e.id,e.msg_id,e.author_id,e.author,e.channel,e.content,e.ref_id,e.created_at
+    from events e where e.analyzed=1 and e.msg_id is not null
+      and exists (select 1 from reactions r where r.msg_id=e.msg_id and r.analyzed=0 and r.created_at<=?)
+    order by e.id limit ?`, [run.started_at, MAX_MESSAGES_PER_RUN]);
+  const idx = new Map(), items = [], info = new Map(), consumedEventIds = alreadyUsed.map(x => Number(x.id));
   let n = 0, notes = 0, sys = 0;
   for (const e of ev) {
+    consumedEventIds.push(Number(e.id));
     if (e.author === "AWB EVENT") { sys++; continue; }       // เหตุการณ์ที่ปรับอัตราไปแล้วไม่ถูกนำมาวิเคราะห์เป็นข่าวซ้ำ (กันการนับซ้ำจนค่าเงินตกต่อ)
-    const tag = tagOf(e.author_id, reps), key = e.author_id || e.author;
-    per[key] = (per[key] || 0) + 1;
-    if (per[key] > (tag ? 60 : 30)) continue;
+    const tag = tagOf(e.author_id, reps);
     n++;
     if (e.channel === "บันทึกสถานการณ์") notes++;
     if (e.msg_id) { idx.set(e.msg_id, n); info.set(e.msg_id, { n, author_id: e.author_id }); }
     const re = e.ref_id && idx.has(e.ref_id) ? ` (ตอบ #${idx.get(e.ref_id)})` : "";
     items.push({ n, content: e.content, author_id: e.author_id, created_at: e.created_at, msg_id: e.msg_id, keepAlways: e.channel === "บันทึกสถานการณ์", text: `#${n} [${e.channel}] ${e.author}${tag}${re}: ${e.content}` });
   }
-  const rx = await q("select msg_id,user_id,emoji from reactions where msg_id in (select msg_id from reactions where analyzed=0 and created_at<=?)", [run.started_at]);
+  for (const e of oldReactionParents) {
+    const id = Number(e.id);
+    if (!Number.isInteger(id) || !e.msg_id) continue;
+    consumedEventIds.push(id);
+    info.set(e.msg_id, { n: -id, author_id: e.author_id, contextOnly: true, author: e.author, channel: e.channel, content: e.content });
+  }
+  const selectedIds = [...new Set(consumedEventIds.filter(Number.isInteger))];
+  const rx = selectedIds.length
+    ? await q(`select msg_id,user_id,emoji from reactions where analyzed=0 and created_at<=?
+        and msg_id in (select msg_id from events where id in (${selectedIds.join(",")}) and msg_id is not null)`, [run.started_at])
+    : [];
   const by = new Map();
   for (const r of rx) { if (!by.has(r.msg_id)) by.set(r.msg_id, []); by.get(r.msg_id).push(r); }
   // ปฏิกิริยาต่อข้อความเก่าที่เคยถูกวิเคราะห์ไปแล้วจะไม่ถูกนำกลับมาตีความใหม่ (ใช้ข้อมูลครั้งเดียว)
@@ -200,9 +219,14 @@ async function collect(run, reps) {
     if (!m) continue;
     const t = tally(list, m.author_id, reps, uc);
     if (!t.sup.w && !t.opp.w) continue;
-    rlItems.push({ n: m.n, text: `↳ ปฏิกิริยาต่อ #${m.n}: สนับสนุน ${fx(t.sup)} | คัดค้าน ${fx(t.opp)}` });
+    if (m.contextOnly) {
+      rlItems.push({ n: m.n, contextOnly: true, text: `↳ ปฏิกิริยารอบใหม่ต่อข้อความเดิมจาก ${String(m.author || "ผู้ใช้").slice(0, 50)} ในช่อง ${String(m.channel || "ไม่ทราบ").slice(0, 50)}: “${String(m.content || "").slice(0, 220)}” · สนับสนุน ${fx(t.sup)} | คัดค้าน ${fx(t.opp)}` });
+    } else {
+      rlItems.push({ n: m.n, text: `↳ ปฏิกิริยาต่อ #${m.n}: สนับสนุน ${fx(t.sup)} | คัดค้าน ${fx(t.opp)}` });
+    }
   }
-  return { items, rlItems, count: { messages: ev.length, used: n, reactions: rx.length, notes, system: sys } };
+  return { items, rlItems, consumedEventIds, count: { messages: allEvents.length + alreadyUsed.length, selected: ev.length + alreadyUsed.length,
+    deferredMessages: Math.max(0, allEvents.length - ev.length), reactionContext: oldReactionParents.length, used: n, reactions: rx.length, notes, system: sys } };
 }
 
 // ================= ผลกระทบทางเศรษฐกิจที่คงค้างข้ามรอบ =================
@@ -237,11 +261,183 @@ function carryoverSQL(runId, list, remedies = []) {
 }
 
 // ================= รอบการวิเคราะห์ =================
-let hourlyCheckRunning = false;
+let scheduledAnalysisCheckRunning = false;
 let activeAnalysisLockToken = null;
+let activeAnalysisLeaseLost = false;
 const analysisQueue = createSerialQueue({
   onError: (error, key) => console.error(`[analysis queue ${key}]`, error?.message || error)
 });
+let analysisProgress = {
+  key: null, kind: null, stage: "idle", startedAt: null, updatedAt: null,
+  totalCurrencies: 0, processedCurrencies: 0, totalBatches: 0,
+  completedBatches: 0, failedBatches: 0, currentBatch: 0,
+  snapshotToId: null, snapshotStartedAt: null, acceptedEventIds: [], consumedEventIds: [], note: "ยังไม่มีงานวิเคราะห์"
+};
+let scheduledRetryTimer = null;
+let scheduledRetryAt = 0;
+function scheduleScheduledRetry(recent) {
+  const completed = Date.parse(String(recent?.finished_at || recent?.started_at || "").replace(" ", "T") + "Z");
+  const target = (Number.isFinite(completed) ? completed : Date.now()) + 2 * 60 * 60_000 + 1500;
+  if (scheduledRetryTimer && scheduledRetryAt <= target) return;
+  if (scheduledRetryTimer) clearTimeout(scheduledRetryTimer);
+  scheduledRetryAt = target;
+  scheduledRetryTimer = setTimeout(() => {
+    scheduledRetryTimer = null;
+    scheduledRetryAt = 0;
+    ensureScheduledAnalysis().catch(error => console.error("scheduled cooldown retry:", error?.message || error));
+  }, Math.max(1500, target - Date.now()));
+  scheduledRetryTimer.unref?.();
+}
+function updateAnalysisProgress(patch) {
+  analysisProgress = { ...analysisProgress, ...patch, updatedAt: Date.now() };
+}
+function nextAnalysisTime(now = new Date()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
+    timeZone: TZN, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+  }).formatToParts(now).map(part => [part.type, part.value]));
+  const hour = Number(parts.hour), minute = Number(parts.minute);
+  let minutesAhead = (2 - (hour % 2)) * 60 - minute;
+  if (minutesAhead <= 0) minutesAhead = 120;
+  return new Intl.DateTimeFormat("th-TH", { timeZone: TZN, dateStyle: "medium", timeStyle: "short" })
+    .format(new Date(now.getTime() + minutesAhead * 60_000));
+}
+function analysisQueueStatusText(key, backlog = {}) {
+  const qState = analysisQueue.status();
+  const pos = analysisQueue.positionOf(key);
+  const rawProgress = analysisProgress.key === String(key) ? analysisProgress : null;
+  const progressFresh = rawProgress && Date.now() - Number(rawProgress.updatedAt || 0) < 2 * 60_000;
+  const p = progressFresh ? rawProgress : null;
+  const remoteBusy = !!backlog.leaseExpiresAt;
+  const activeLocal = Number(qState.active) > 0;
+  const pendingLocal = Number(qState.pending) > 0;
+  const recoverableRun = backlog.activeRun && ["running", "partial"].includes(backlog.activeRun.status);
+  const stageLabels = {
+    queued: "รอคิววิเคราะห์",
+    waiting_lock: "รอสิทธิ์ประมวลผลจากฐานข้อมูลกลาง",
+    collecting: "กำลังรวบรวมข้อมูลรอบนี้",
+    analyzing: "กำลังวิเคราะห์ชุดข้อมูล",
+    calculating: "กำลังคำนวณผลรายสกุลเงิน",
+    committing: "กำลังบันทึกผลและตรวจสอบความครบถ้วน",
+    completed: "เสร็จสิ้น",
+    partial: "รอกู้คืนรอบที่ทำไม่ครบ",
+    no_data: "ไม่มีข้อมูลใหม่ที่ต้องวิเคราะห์",
+    cooldown: "ยังไม่ถึงรอบวิเคราะห์ถัดไป",
+    error: "เกิดข้อผิดพลาด · งานหยุดเพื่อป้องกันการเขียนข้อมูลซ้ำ",
+    idle: "รอรอบที่กำหนด"
+  };
+  // Never label an active local job as queued merely because its last progress
+  // update is stale. A DB row without a live lease is a recovery candidate, not
+  // evidence that an analysis is currently running.
+  const stage = remoteBusy && !activeLocal && !pendingLocal
+    ? "กำลังทำงานบน Worker อื่น"
+    : activeLocal
+      ? (p ? (stageLabels[p.stage] || "กำลังประมวลผล") : "กำลังประมวลผล · สถานะล่าสุดเกิน 2 นาที แต่ Worker ยังทำงานอยู่")
+      : pendingLocal ? "รอคิววิเคราะห์"
+        : recoverableRun && !remoteBusy ? "พบรอบค้าง · รอกู้คืน ไม่ได้กำลังวิเคราะห์อยู่"
+          : stageLabels[p?.stage] || (pos ? "รอคิววิเคราะห์" : "ไม่มีงานที่กำลังทำ");
+  const totalCurrencies = Number(p?.totalCurrencies) || 0;
+  const processedCurrencies = Number(p?.processedCurrencies) || 0;
+  const totalBatches = Number(p?.totalBatches) || 0;
+  const completedBatches = Number(p?.completedBatches) || 0;
+  const remaining = Math.max(0, totalCurrencies - processedCurrencies);
+  const batchRemaining = Math.max(0, totalBatches - completedBatches);
+  const queueLine = qState.activeKey === String(key)
+    ? "คำขอนี้: กำลังประมวลผลอยู่"
+    : pos ? `คำขอนี้: รอคิวลำดับที่ ${pos}`
+      : remoteBusy ? `คำขอนี้: ไม่สร้างงานซ้ำ · D1 มีล็อกกลาง${backlog.activeRun ? ` ของรอบ #${backlog.activeRun.id}` : ""}`
+        : "คำขอนี้: ไม่อยู่ในคิวแล้ว";
+  const activeLine = qState.activeKey
+    ? `งานที่กำลังทำอยู่ในโปรเซสนี้: ${qState.activeKey}`
+    : remoteBusy ? (backlog.activeRun
+      ? `งานที่กำลังทำใน D1: รอบ #${backlog.activeRun.id} (${backlog.activeRun.key}) · เริ่ม ${backlog.activeRun.started_at || "ไม่ทราบเวลา"}`
+      : `D1 มีล็อกวิเคราะห์ใช้งานอยู่ถึง ${backlog.leaseExpiresAt}`)
+      : recoverableRun ? `รอบ #${backlog.activeRun.id} (${backlog.activeRun.key}) สถานะ ${backlog.activeRun.status} · ไม่มีล็อกที่ยังใช้งาน จึงรอกู้คืนรอบนี้ก่อนเริ่มรอบใหม่`
+        : "ไม่มีงานวิเคราะห์อื่นกำลังทำอยู่";
+  const eventByCurrency = (backlog.eventsByCurrency || []).map(x => `${x.code} ${x.n}`).join(" · ");
+  const messageByCurrency = (backlog.messagesByCurrency || []).map(x => `${x.code} ${x.n}`).join(" · ");
+  const nextAt = backlog.nextAllowedAt || nextAnalysisTime();
+  return [
+    "**สถานะระบบวิเคราะห์ RP-BANK**",
+    `สถานะคำขอนี้: **${stage}**`,
+    queueLine,
+    activeLine,
+    `คิวในโปรเซสนี้: กำลังทำ ${qState.active} · รอ ${qState.pending} งาน`,
+    `ความคืบหน้ารอบนี้: ${processedCurrencies}/${totalCurrencies} สกุลเงิน · เหลือ ${remaining}`,
+    `ชุดประมวลผล: ${completedBatches}/${totalBatches} · เหลือ ${batchRemaining} ชุด (ไม่เกิน ${ANALYSIS_BATCH_SIZE} สกุล/ชุด)`,
+    `ชุดที่ผิดพลาด: ${Number(p?.failedBatches) || 0}`,
+    `ช่องรอรอบถัดไป (#2): ${Number(backlog.messages) || 0} ข้อความ · ${Number(backlog.reactions) || 0} ปฏิกิริยา · ${Number(backlog.events) || 0} Event ที่ยอมรับ`,
+    messageByCurrency ? `ข้อความรอตามสกุลที่ผูกผู้ส่ง: ${messageByCurrency}${backlog.genericMessages ? ` · ข้อความทั่วไป ${backlog.genericMessages}` : ""}` : `ข้อความทั่วไป/ยังไม่ผูกสกุลเงิน: ${Number(backlog.genericMessages) || 0}`,
+    eventByCurrency ? `Event รอแยกตามสกุล: ${eventByCurrency}${backlog.moreEventCurrencies ? ` · และอีก ${backlog.moreEventCurrencies} สกุล` : ""}` : "Event ที่รอแยกตามสกุล: ไม่มี",
+    `เพดานต่อรอบ: ${MAX_MESSAGES_PER_SOURCE} ข้อความ/ผู้ส่ง · ${MAX_MESSAGES_PER_RUN} ข้อความรวม · ${MAX_ACCEPTED_EVENTS_PER_CURRENCY} Event/สกุลเงิน · ${MAX_ACCEPTED_EVENTS_PER_RUN} Event รวม`,
+    `รอบถัดไปได้เร็วสุด: ${nextAt}`,
+    `หมายเหตุ: ${p?.note || "รายการที่เกินเพดานหรือเข้ามาหลังจุดตัดจะยังคงอยู่ใน D1 เป็นคิวรอบ #2 ไม่ถูกลบหรือทำเครื่องหมายว่าเสร็จ"}`
+  ].join("\n");
+}
+async function getAnalysisBacklog() {
+  const consumedIds = (analysisProgress.consumedEventIds || []).map(Number).filter(Number.isInteger);
+  const consumedSql = consumedIds.length ? ` and id not in (${consumedIds.join(",")})` : "";
+  const messageRows = await q(`select count(*) as n from events where analyzed=0${consumedSql}`);
+  // Reactions are counted independently. A reaction may arrive after its parent message
+  // was analyzed and will be carried into the next round as context-only input.
+  const reactionRows = await q("select count(*) as n from reactions where analyzed=0");
+  const acceptedIds = (analysisProgress.acceptedEventIds || []).map(Number).filter(Number.isInteger);
+  const acceptedSql = acceptedIds.length ? ` and id not in (${acceptedIds.join(",")})` : "";
+  const [eventCount] = await q(`select count(*) as n from awb_events where status='accepted' and cross_effect_run_id is null${acceptedSql}`);
+  const eventsByCurrency = await q(`select code,count(*) as n from awb_events where status='accepted' and cross_effect_run_id is null${acceptedSql} group by code order by n desc,code limit 5`);
+  const allCodes = await q(`select count(distinct code) as n from awb_events where status='accepted' and cross_effect_run_id is null${acceptedSql}`);
+  const authors = await q(`select coalesce(author_id,'') as author_id,count(*) as n from events where analyzed=0${consumedSql} group by coalesce(author_id,'')`);
+  const reps = await loadReps().catch(() => new Map());
+  const perCurrency = new Map();
+  let genericMessages = 0;
+  for (const row of authors) {
+    const assigned = reps.get(String(row.author_id || "")) || [];
+    if (!assigned.length) { genericMessages += Number(row.n) || 0; continue; }
+    for (const code of new Set(assigned.map(x => String(x.code).toUpperCase()))) {
+      perCurrency.set(code, (perCurrency.get(code) || 0) + (Number(row.n) || 0));
+    }
+  }
+  const messagesByCurrency = [...perCurrency.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 5).map(([code, n]) => ({ code, n }));
+  const [recent] = await q("select finished_at,started_at from analysis_runs where status='done' order by id desc limit 1");
+  const lastEnd = Date.parse(String(recent?.finished_at || recent?.started_at || "").replace(" ", "T") + "Z");
+  const allowed = Number.isFinite(lastEnd) ? lastEnd + 2 * 60 * 60_000 : 0;
+  const nextAllowedAt = allowed > Date.now()
+    ? new Intl.DateTimeFormat("th-TH", { timeZone: TZN, dateStyle: "medium", timeStyle: "short" }).format(new Date(allowed))
+    : nextAnalysisTime();
+  const [activeRun] = await q("select id,key,kind,status,started_at from analysis_runs where status in ('running','partial') order by id desc limit 1");
+  const [lease] = await q("select expires_at from system_locks where lock_key='analysis' and expires_at>datetime('now') limit 1");
+  return {
+    messages: Number(messageRows?.[0]?.n) || 0,
+    reactions: Number(reactionRows?.[0]?.n) || 0,
+    events: Number(eventCount?.n) || 0,
+    eventsByCurrency: eventsByCurrency.map(x => ({ code: x.code, n: Number(x.n) || 0 })),
+    moreEventCurrencies: Math.max(0, (Number(allCodes?.[0]?.n) || 0) - eventsByCurrency.length),
+    messagesByCurrency,
+    genericMessages,
+    activeRun: activeRun || null,
+    leaseExpiresAt: lease?.expires_at || null,
+    nextAllowedAt
+  };
+}
+function assertAnalysisLease() {
+  if (activeAnalysisLeaseLost) throw new Error("ระบบสูญเสียสิทธิ์ล็อกกลางระหว่างประมวลผล จึงหยุดเขียนข้อมูลเพื่อป้องกันผลซ้ำ; งานจะถูกกู้คืนจาก D1 ในรอบถัดไป");
+}
+async function markConsumedInputs(counts, run) {
+  const hasExplicitQueue = Array.isArray(counts?.consumedEventIds);
+  if (!hasExplicitQueue) {
+    // Compatibility for a run started by v2.8.4 or earlier.
+    await q("update events set analyzed=1 where analyzed=0 and id<=?", [run.to_id]);
+    await q("update reactions set analyzed=1 where analyzed=0 and created_at<=?", [run.started_at]);
+    return;
+  }
+  const ids = [...new Set(counts.consumedEventIds.map(Number).filter(x => Number.isInteger(x) && Number.isFinite(x)))];
+  if (!ids.length) return;
+  const sqlIds = ids.join(",");
+  await q(`update events set analyzed=1 where analyzed=0 and id in (${sqlIds})`);
+  await q(`update reactions set analyzed=1 where analyzed=0 and created_at<=?
+    and msg_id in (select msg_id from events where id in (${sqlIds}) and msg_id is not null)`, [run.started_at]);
+}
 
 // D1-backed leases coordinate schedules across multiple bot workers/instances.
 // A worker may renew only the lease it owns; expired leases can be reclaimed safely.
@@ -311,40 +507,62 @@ async function acquireSystemLockWithWait(lockKey, token, minutes = 15, maxWaitMs
 async function executeAnalysis(key, kind) {
   const token = crypto.randomUUID();
   let heartbeat = null;
+  updateAnalysisProgress({ key, kind, stage: "waiting_lock", startedAt: Date.now(),
+    totalCurrencies: 0, processedCurrencies: 0, totalBatches: 0, completedBatches: 0,
+    failedBatches: 0, currentBatch: 0, snapshotToId: null, snapshotStartedAt: null,
+    acceptedEventIds: [], consumedEventIds: [], note: "รอสิทธิ์ล็อกกลางเพื่อไม่ให้หลายโปรเซสเขียนผลพร้อมกัน" });
   try {
     await acquireSystemLockWithWait("analysis", token, 15);
     activeAnalysisLockToken = token;
+    activeAnalysisLeaseLost = false;
     // Heartbeat keeps a live long analysis leased; a crashed worker releases naturally
-    // after 15 minutes instead of blocking every hourly retry for 90 minutes.
-    heartbeat = setInterval(() => renewSystemLock("analysis", token, 15)
-      .catch(e => console.error("analysis lock heartbeat:", e.message)), 60_000);
+    // after 15 minutes so the next two-hour check can recover it.
+    heartbeat = setInterval(() => {
+      updateAnalysisProgress({ heartbeatAt: Date.now() });
+      renewSystemLock("analysis", token, 15)
+        .catch(e => { activeAnalysisLeaseLost = true; console.error("analysis lock heartbeat:", e.message); });
+    }, 60_000);
     heartbeat.unref?.();
     await flush();
+    // Recover an unfinished round before applying the two-hour cooldown. The old order
+    // could postpone a partial/running recovery for another two hours and make the queue
+    // appear stuck even though the worker had already released its lease.
     const open = (await q("select * from analysis_runs where status in ('running','partial') order by id limit 1"))[0];
-    const recoveredRuns = [];
     if (open) {
       const recovered = await processRun(open);
-      if (open.key === key || recovered.failed) return recovered;
-      // A previous incomplete run consumes this hourly automatic slot. Do not
-      // recover it and then start a second AI analysis in the same hour.
-      if (kind === "hourly") return { skipped: true, recoveredRuns: [recovered] };
-      // Manual callers may continue after recovery; scheduled hourly calls may not.
-      recoveredRuns.push(recovered);
+      return { ...recovered, recoveredOnly: true, recoveredRuns: [recovered] };
+    }
+    const recent = (await q(`select id,key,kind,status,started_at,finished_at from analysis_runs
+      where status='done' and coalesce(finished_at,started_at) > datetime('now','-120 minutes')
+      order by coalesce(finished_at,started_at) desc,id desc limit 1`))[0];
+    if (recent && recent.key !== key) {
+      updateAnalysisProgress({ stage: "cooldown", note: `รอบล่าสุด #${recent.id} เสร็จเมื่อ ${recent.finished_at || recent.started_at}; เริ่มรอบใหม่ได้เมื่อครบ 2 ชั่วโมงหลังเสร็จ` });
+      return { skipped: true, cooldown: true, recent };
     }
     let run = (await q("select * from analysis_runs where key=?", [key]))[0];
-    if (run && ["done", "rolledback"].includes(run.status)) return { skipped: true, recoveredRuns };
+    if (run && ["done", "rolledback"].includes(run.status)) {
+      updateAnalysisProgress({ stage: "completed", note: `รอบ ${key} ถูกประมวลผลไปแล้ว ไม่เรียก AI ซ้ำ` });
+      return { skipped: true };
+    }
     if (!run) {
       const to = (await q("select max(id) as m from events"))[0]?.m || 0;
       await q("insert or ignore into analysis_runs (key,kind,to_id) values (?,?,?)", [key, kind, to]);
       run = (await q("select * from analysis_runs where key=?", [key]))[0];
     }
     const current = await processRun(run);
-    return recoveredRuns.length ? { ...current, recoveredRuns } : current;
+    return current;
+  } catch (error) {
+    updateAnalysisProgress({ stage: "error", note: String(error?.message || error).slice(0, 350) });
+    throw error;
   } finally {
     if (heartbeat) clearInterval(heartbeat);
     // Ensure local state is released even if D1 is temporarily unavailable.
     await releaseSystemLock("analysis", token).catch(e => console.error("release analysis lock:", e.message));
-    if (activeAnalysisLockToken === token) activeAnalysisLockToken = null;
+    if (activeAnalysisLockToken === token) { activeAnalysisLockToken = null; activeAnalysisLeaseLost = false; }
+    if (["waiting_lock", "collecting", "analyzing", "calculating", "committing"].includes(analysisProgress.stage)
+      && analysisProgress.key === key) {
+      updateAnalysisProgress({ stage: "partial", note: "งานจบก่อนรายงานสถานะสุดท้าย โปรดตรวจบันทึกรอบวิเคราะห์" });
+    }
   }
 }
 
@@ -355,36 +573,55 @@ function runAnalysis(key, kind) {
 }
 
 async function processRun(run) {
+  updateAnalysisProgress({ key: run.key, kind: run.kind, stage: "collecting",
+    snapshotToId: Number(run.to_id) || 0, snapshotStartedAt: run.started_at || null, consumedEventIds: [],
+    note: `กำลังจับภาพข้อมูลถึงรายการ #${Number(run.to_id) || 0}; ข้อมูลใหม่กว่านี้จะอยู่ในช่องรอรอบ #2` });
   await renewSystemLock("analysis", activeAnalysisLockToken, 15);
   const all = await q("select code,name,country,rate,locked,coalesce(kind,'rp') as kind from currencies order by code");
   // Accepted owner events are separate from chat messages: the source rate is already changed,
   // but the event still needs one AI pass for its indirect effects on other countries.
   const eventRunId = run.kind === "event" && /^event:\d+$/.test(String(run.key || ""))
     ? Number(String(run.key).slice("event:".length)) : null;
-  const pendingAcceptedEvents = await q(`select e.id,e.code,e.title,e.body,e.impact,e.decided_at,c.name,c.country
-    from awb_events e left join currencies c on c.code=e.code
-    where e.status='accepted' and e.cross_effect_run_id is null
-      and (? is null or e.id=?)
-    order by e.id limit 20`, [eventRunId, eventRunId]);
+  const pendingAcceptedEvents = await q(`with ranked_events as (
+      select e.id,e.code,e.title,e.body,e.impact,e.decided_at,e.created_at,c.name,c.country,
+        row_number() over (partition by e.code order by e.id) as currency_position
+      from awb_events e left join currencies c on c.code=e.code
+      where e.status='accepted' and e.cross_effect_run_id is null
+        and (? is null or e.id=?)
+        and datetime(coalesce(e.decided_at,e.created_at)) <= datetime(?)
+    )
+    select id,code,title,body,impact,decided_at,name,country from ranked_events
+    where currency_position <= ? order by id limit ?`, [eventRunId, eventRunId, run.started_at, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN]);
+  updateAnalysisProgress({ acceptedEventIds: pendingAcceptedEvents.map(e => Number(e.id)).filter(Number.isInteger) });
   const acceptedEventContext = pendingAcceptedEvents.map(e => ({
     source_event_id: Number(e.id), source_code: e.code, country: e.country || "",
-    currency_name: e.name || "", title: String(e.title || "").slice(0, 120),
-    detail: String(e.body || "").slice(0, 260), impact_already_applied_pct: Number(e.impact) || 0,
+    currency_name: e.name || "", title: String(e.title || "").slice(0, 90),
+    detail: String(e.body || "").slice(0, 180), impact_already_applied_pct: Number(e.impact) || 0,
     accepted_at: e.decided_at || ""
   }));
   const done = new Set((await q("select code from analysis_log where run_id=?", [run.id])).map(r => r.code));
-  const todo = all.filter(c => !c.locked && c.rate > 0 && !done.has(c.code) && c.kind === "rp" && c.code !== "USD");
+  let todo = all.filter(c => !c.locked && c.rate > 0 && !done.has(c.code) && c.kind === "rp" && c.code !== "USD");
   let issues = [], world = (await getMeta("world")) || "(ยังไม่มี)", counts = {};
-  if (run.issues) { issues = JSON.parse(run.issues); world = run.world || world; counts = JSON.parse(run.sources || "{}"); }
+  if (run.issues) {
+    issues = JSON.parse(run.issues); world = run.world || world; counts = JSON.parse(run.sources || "{}");
+    updateAnalysisProgress({ consumedEventIds: Array.isArray(counts.consumedEventIds) ? counts.consumedEventIds : [] });
+  }
   else {
-    const reps = await loadReps(), inp0 = await filterInput(await collect(run, reps));   // คัดกรองคุยเล่นก่อนสกัดประเด็น
+    const reps = await loadReps();
+    const collected = await collect(run, reps);
+    const inp0 = await filterInput(collected);   // คัดกรองคุยเล่นก่อนสกัดประเด็น
+    assertAnalysisLease();
     // ประเมินการสวมบทบาทแก้สถานการณ์หลังเหตุการณ์ ข้อความที่ใช้แล้วถูกตัดออกจากข่าว (ใช้ครั้งเดียว)
-    const rem = await assessRemedies(inp0.kept), inp = rem.used.size ? { ...inp0, ...rebuild(inp0, rem.used) } : inp0;
-    counts = { ...inp0.count, remedies: rem.results };
+    const rem = await assessRemedies(inp0.kept, pendingAcceptedEvents.map(e => Number(e.id)).filter(Number.isInteger));
+    assertAnalysisLease();
+    const inp = rem.used.size ? { ...inp0, ...rebuild(inp0, rem.used) } : inp0;
+    counts = { ...inp0.count, consumedEventIds: inp0.consumedEventIds || [], runStartedAt: run.started_at, remedies: rem.results };
+    updateAnalysisProgress({ consumedEventIds: counts.consumedEventIds });
     if (inp.story || inp.react) {
       const catalog = [...all.filter(c => !c.locked && c.kind === "rp" && c.code !== "USD").map(c => `${c.country}=${c.code}`), ...(await union.unionCatalog())].join(", ");
       const prev = JSON.parse((await getMeta("issues_ongoing")) || "[]");
       const o = await askAI(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react));
+      assertAnalysisLease();
       // ประเด็นต้องมีข้อความใหม่ที่ผ่านการคัดกรองรองรับ และมีความน่าเชื่อถือ×ความเกี่ยวข้องไม่ต่ำเกินไป (กันประเด็นที่ AI ดึงจากข้อมูลเก่า)
       issues = (Array.isArray(o.issues) ? o.issues : []).filter(x => (Array.isArray(x.msgs) ? x.msgs : []).some(m => inp.valid.has(Number(m))) && (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.15).slice(0, 30)
         .map((x, n) => ({ ...x, id: n + 1, ongoing: x.ongoing === true }));
@@ -396,10 +633,41 @@ async function processRun(run) {
     await q("update analysis_runs set issues=?, world=?, sources=? where id=?", [JSON.stringify(issues), world, JSON.stringify(counts), run.id]);
   }
   const overview = all.filter(c => c.kind !== "gold").map(c => `${c.code}:${fmt(c.rate)}`).join(" ");
-  let failed = 0, ai = false;
-  for (let k = 0; k < todo.length; k += 20) {
+  const usesAIInputs = !!(issues.length || acceptedEventContext.length);
+  const hasFreshInputs = !!(usesAIInputs || (counts.remedies || []).length);
+  const shockRows = await q("select distinct code from economic_shocks where active=1 and rounds_left>0");
+  const shockCodes = new Set(shockRows.map(x => String(x.code).toUpperCase()));
+  if (!hasFreshInputs && !shockCodes.size) {
+    assertAnalysisLease();
+    if (counts.worldUpdated) {
+      await setMeta("world", world);
+      await setMeta("issues_ongoing", JSON.stringify(issues.filter(x => x.ongoing).slice(0, 8)));
+    }
+    await markConsumedInputs(counts, run);
+    assertAnalysisLease();
+    await q("update analysis_runs set status='done',finished_at=datetime('now'),n=0,failed=0 where id=?", [run.id]);
+    const [noDataRun] = await q("select * from analysis_runs where id=?", [run.id]);
+    updateAnalysisProgress({ stage: "no_data", totalCurrencies: 0, processedCurrencies: 0,
+      totalBatches: 0, completedBatches: 0, failedBatches: 0,
+      note: counts.worldUpdated
+        ? "ตรวจข้อมูลใหม่แล้ว แต่ไม่พบประเด็นที่ผ่านเกณฑ์กระทบค่าเงิน จึงไม่ส่งคำขอวิเคราะห์รายสกุลและไม่ปรับอัตรา"
+        : "ไม่มีข้อมูลใหม่หรือแรงกระทบคงค้าง จึงข้าม AI และไม่ปรับอัตราเงินโดยไม่มีเหตุผล" });
+    return { run: noDataRun || run, n: 0, events: counts.messages || 0, failed: 0,
+      changes: [], evts: [], world: "", issues: [], counts, skipped: true, noData: true };
+  }
+  if (!hasFreshInputs) todo = todo.filter(c => shockCodes.has(c.code));
+  const batches = chunkCurrencies(todo, ANALYSIS_BATCH_SIZE);
+  updateAnalysisProgress({ stage: usesAIInputs ? "analyzing" : "calculating",
+    totalCurrencies: todo.length, processedCurrencies: 0, totalBatches: batches.length,
+    completedBatches: 0, failedBatches: 0, currentBatch: 0,
+    note: hasFreshInputs ? "กำลังประมวลผลข้อมูลใหม่ แบ่งเป็นชุดละ 12 สกุลเงินเพื่อจำกัดขนาดคำขอ" : "ไม่มีข่าวใหม่ กำลังคำนวณเฉพาะสกุลเงินที่มีแรงกระทบคงค้างด้วยสูตร" });
+  let failed = 0, ai = false, processedCurrencies = 0, failedBatches = 0;
+  for (let batchNo = 0; batchNo < batches.length; batchNo++) {
+    const k = batchNo * ANALYSIS_BATCH_SIZE;
     await renewSystemLock("analysis", activeAnalysisLockToken, 15);
-    const slice = todo.slice(k, k + 20), codes = new Set(slice.map(c => c.code));
+    const slice = batches[batchNo], codes = new Set(slice.map(c => c.code));
+    updateAnalysisProgress({ stage: usesAIInputs ? "analyzing" : "calculating", currentBatch: batchNo + 1,
+      note: `${hasFreshInputs ? "กำลังวิเคราะห์" : "กำลังคำนวณ"}ชุด ${batchNo + 1}/${batches.length} · ${slice.length} สกุลเงิน` });
     const rel = issues.filter(s => {
       const targets = [...(Array.isArray(s.affected) ? s.affected : []), ...(Array.isArray(s.related) ? s.related : [])]
         .map(a => String(a).toUpperCase());
@@ -408,11 +676,12 @@ async function processRun(run) {
     try {
       let out = [];
       if (rel.length || acceptedEventContext.length) {
-        if (ai) await sleep(7000);
+        if (ai) await sleep(2500);
         ai = true;
         const o = await askAI(promptBatch(world, overview, rel, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate })), acceptedEventContext));
+        assertAnalysisLease();
         out = extractBatchResults(o, slice);
-        if (!out.length) console.warn(`ชุดที่ ${k / 20 + 1}: AI ไม่ส่งผลรายสกุลเงินที่อ่านได้ (${Object.keys(o || {}).slice(0, 5).join(",")})`);
+        if (!out.length) console.warn(`ชุดที่ ${batchNo + 1}: AI ไม่ส่งผลรายสกุลเงินที่อ่านได้ (${Object.keys(o || {}).slice(0, 5).join(",")})`);
       }
       const carried = await loadCarryovers(run.id, slice.map(c => c.code));
       const stmts = [];
@@ -473,10 +742,16 @@ async function processRun(run) {
         const ap = applyRemedies(run.id, d, remedies);
         stmts.push(...rowSQL(run.id, c, ap.d), ...ap.sql, ...carryoverSQL(run.id, shocks, remedies));
       }
-      await q(stmts.join("\n"));
-    } catch (e) { failed++; console.error("ชุดที่", k / 20 + 1, e.message); }
+      assertAnalysisLease();
+      if (stmts.length) await q(stmts.join("\n"));
+    } catch (e) { failed++; failedBatches++; console.error("ชุดที่", batchNo + 1, e.message); }
+    processedCurrencies += slice.length;
+    updateAnalysisProgress({ processedCurrencies, completedBatches: batchNo + 1,
+      failedBatches, note: `จบชุด ${batchNo + 1}/${batches.length} · เหลือ ${Math.max(0, todo.length - processedCurrencies)} สกุลเงิน` });
   }
-  { const U = await union.analyzeUnions(run, { issues, world, done, loadCarryovers, carryoverSQL, acceptedEvents: acceptedEventContext, remedies: counts.remedies || [], applyRemedies }); failed += U.failed; }   // สกุลเงินรวม: วิเคราะห์หลังสกุลเงินปกติ เพื่อใช้ผลของประเทศสมาชิกในรอบเดียวกัน
+  updateAnalysisProgress({ stage: "committing", note: "กำลังตรวจสอบผลและบันทึกประวัติ" });
+  assertAnalysisLease();
+  { const U = await union.analyzeUnions(run, { issues, world, done, loadCarryovers, carryoverSQL, acceptedEvents: acceptedEventContext, remedies: counts.remedies || [], applyRemedies }); failed += U.failed; }
   // Do not activate carryover shocks from a partial run. A same-run shock must never
   // feed back into the spot calculation that created it.
   if (!failed) {
@@ -490,14 +765,15 @@ async function processRun(run) {
     await setMeta("issues_ongoing", JSON.stringify(issues.filter(x => x.ongoing).slice(0, 8)));
   }
   if (!failed) {
+    assertAnalysisLease();
     if (pendingAcceptedEvents.length) {
       const ids = pendingAcceptedEvents.map(e => Number(e.id)).filter(Number.isInteger);
       if (ids.length) await q(`update awb_events set cross_effect_run_id=? where cross_effect_run_id is null and id in (${ids.join(",")})`, [run.id]);
     }
-    await q("update events set analyzed=1 where analyzed=0 and id<=?", [run.to_id]);
-    await q("update reactions set analyzed=1 where analyzed=0 and created_at<=?", [run.started_at]);
-    await q("delete from events where analyzed=1 and created_at < datetime('now','-7 day')");
+    await markConsumedInputs(counts, run);
+    await q("delete from events where analyzed=1 and created_at < datetime('now','-7 day') and not exists (select 1 from reactions r where r.msg_id=events.msg_id and r.analyzed=0)");
     await q("delete from reactions where analyzed=1 and created_at < datetime('now','-14 day')");
+    assertAnalysisLease();
   }
   if (!failed && !counts.remedyNotified) {
     for (const r of counts.remedies || []) if (r.owner_id) dm(r.owner_id, { embeds: [new EmbedBuilder().setColor(r.score >= 0.5 ? COL.up : COL.gold).setTitle(`ผลประเมินการแก้ไขสถานการณ์ · ${r.code}`)
@@ -510,31 +786,24 @@ async function processRun(run) {
     from awb_events e left join currencies c on c.code=e.code
     where e.status='accepted' and e.cross_effect_run_id=?
     order by e.id desc limit 10`, [run.id]);
+  assertAnalysisLease();
   await q("update analysis_runs set status=?, finished_at=datetime('now'), n=?, failed=? where id=?", [failed ? "partial" : "done", changes.length, failed, run.id]);
   const [finalRun] = await q("select * from analysis_runs where id=?", [run.id]);
   // Optional post-processing must not leave a completed FX run marked done but unpublished.
   // Record the failures separately; the core analysis/report pipeline continues.
   await gold.goldAfterRun(finalRun || run, changes).catch(e => console.error("goldAfterRun:", e.message));
   await admin.checkAlerts().catch(e => console.error("checkAlerts:", e.message));
-  // The five-minute market continuation uses bounded formulas; only the hourly round uses AI.
-  if (issues.length || pendingAcceptedEvents.length) planSituation({ runId: run.id, issues, world, changes }).catch(e => console.error("situation follow-through:", e?.message || e));
+  updateAnalysisProgress({ stage: failed ? "partial" : "completed", note: failed
+    ? `ประมวลผลเสร็จบางส่วน มี ${failedBatches} ชุดผิดพลาด ข้อมูลชุดดังกล่าวยังไม่ถูกทำเครื่องหมายว่าเสร็จ`
+    : "บันทึกผลครบแล้ว ข้อมูลที่เข้าหลังเริ่มรอบถูกเก็บไว้สำหรับรอบ 2 ชั่วโมงถัดไป" });
   return { run: finalRun || { ...run, status: failed ? "partial" : "done" }, n: changes.length, events: counts.messages || 0, failed, changes, evts, world: issues.length ? world : "", issues, counts };
 }
 
-function currentHourKey(now = new Date()) {
-  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
-    timeZone: TZN, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", hourCycle: "h23"
-  }).formatToParts(now).map(part => [part.type, part.value]));
-  return `${parts.year}-${parts.month}-${parts.day}:${parts.hour}`;
-}
-
-async function ensureHourlyAnalysis() {
-  if (!guildSetupReady || hourlyCheckRunning) return;
-  hourlyCheckRunning = true;
+async function ensureScheduledAnalysis() {
+  if (!guildSetupReady || scheduledAnalysisCheckRunning) return;
+  scheduledAnalysisCheckRunning = true;
   try {
-    // One automatic AI analysis slot per local clock hour. Delivery recovery is
-    // housekeeping only and does not invoke the analysis model.
+    // One analysis slot per two local clock hours. Delivery recovery is housekeeping only.
     // Retry pending deliveries and restore report jobs if the process stopped after
     // committing an analysis run but before every guild/route job reached the outbox.
     await dispatchPendingAnalysisDeliveries({ limit: 100 }).catch(e => console.error("analysis delivery retry:", e.message));
@@ -551,21 +820,35 @@ async function ensureHourlyAnalysis() {
     await gold.syncGold(true).catch(e => console.error("syncGold:", e.message));
     gold.pruneGold();
 
-    // A durable unique key for each local clock hour. Startup catch-up and cron
-    // share this key, so the same hour can never create a second automatic round.
-    const key = `h:${currentHourKey()}`;
-    const r = await runAnalysis(key, "hourly");
+    // A durable unique key for each two-hour slot prevents startup/manual/cron duplicates.
+    const key = analysisSlotKey(new Date(), TZN);
+    const r = await runAnalysis(key, "scheduled");
     await publishRecoveredAnalysisRuns(r);
-    if (r.skipped) return;
-    if (r.failed) {
-      console.error(`รอบวิเคราะห์ ${r.run?.id || key} ยังไม่สมบูรณ์: ${r.failed} ชุด จะกู้คืนในรอบรายชั่วโมงถัดไป`);
+    // A recovered run is the only unit of work for this scheduler invocation.
+    // Do not publish the same recovered result a second time as the new slot result.
+    if (r.recoveredOnly) {
+      if (r.failed) console.error(`รอบค้าง #${r.run?.id || key} กู้คืนได้บางส่วน: ${r.failed} ชุด จะลองอีกครั้งในรอบถัดไป`);
+      else if (r.noData) console.log(`กู้คืนรอบค้าง #${r.run?.id || key} แล้ว: ไม่มีข้อมูลใหม่ที่ต้องเรียก AI`);
+      else console.log(`กู้คืนรอบค้าง #${r.run?.id || key} สำเร็จ; ไม่สร้างรอบใหม่ซ้อนในครั้งเดียวกัน`);
       return;
     }
-    console.log("วิเคราะห์ประจำชั่วโมง:", r.n, "สกุลเงิน ล้มเหลว", r.failed);
+    if (r.skipped) {
+      if (r.cooldown) {
+        console.log(`รอบ ${key} เลื่อนออกไปจนกว่าจะครบ 2 ชั่วโมงจากรอบก่อน (${r.recent?.key || "unknown"})`);
+        scheduleScheduledRetry(r.recent);
+      }
+      if (r.noData) console.log(`รอบ ${key}: ไม่มีข้อมูลใหม่ ไม่มีการเรียก AI`);
+      return;
+    }
+    if (r.failed) {
+      console.error(`รอบวิเคราะห์ ${r.run?.id || key} ยังไม่สมบูรณ์: ${r.failed} ชุด จะกู้คืนในรอบ 2 ชั่วโมงถัดไป`);
+      return;
+    }
+    console.log("วิเคราะห์อัตโนมัติทุก 2 ชั่วโมง:", r.n, "สกุลเงิน ล้มเหลว", r.failed);
     roles.autoSyncAll().catch(e => console.error("roles.autoSyncAll:", e.message));
-    await publishAnalysisRound(r, "ประจำชั่วโมง");
-  } catch (e) { console.error("ensureHourlyAnalysis:", e.message); }
-  finally { hourlyCheckRunning = false; }
+    await publishAnalysisRound(r, "ทุก 2 ชั่วโมง");
+  } catch (e) { console.error("ensureScheduledAnalysis:", e.message); }
+  finally { scheduledAnalysisCheckRunning = false; }
 }
 
 async function syncReal() {
@@ -750,9 +1033,10 @@ async function dispatchPendingAnalysisDeliveries({ runId = null, guildIds = null
 }
 
 function analysisRoundTitle(kind) {
-  if (kind === "hourly") return "ประจำชั่วโมง";
-  if (kind === "event") return "วิเคราะห์ด่วนหลังยอมรับเหตุการณ์";
-  return "วิเคราะห์เร่งด่วนโดยผู้ดูแลระบบ";
+  if (kind === "scheduled" || kind === "manual") return "ตามรอบ 2 ชั่วโมง";
+  if (kind === "hourly") return "ประจำชั่วโมง (รอบเก่า)";
+  if (kind === "event") return "วิเคราะห์เหตุการณ์";
+  return "รอบวิเคราะห์";
 }
 
 function newsRoundEmbed(r) {
@@ -840,7 +1124,7 @@ async function restoreCompletedAnalysisResult(run) {
 }
 
 async function recoverRecentAnalysisDeliveries() {
-  // A bounded look-back covers hourly, manual and accepted-event runs without replaying old history.
+  // A bounded look-back restores recent completed reports without replaying old history.
   const recent = await q(`select * from analysis_runs where status='done'
     and finished_at >= datetime('now','-4 hour') order by id desc limit 30`);
   for (const run of recent) {
@@ -851,7 +1135,7 @@ async function recoverRecentAnalysisDeliveries() {
 
 async function publishRecoveredAnalysisRuns(result) {
   for (const recovered of result?.recoveredRuns || []) {
-    if (!recovered?.run || recovered.failed) continue;
+    if (!recovered?.run || recovered.failed || recovered.noData || recovered.skipped) continue;
     await publishAnalysisRound(recovered, analysisRoundTitle(recovered.run.kind));
   }
 }
@@ -943,6 +1227,11 @@ async function tickEvents() {
   const token = crypto.randomUUID();
   if (!(await acquireSystemLock("event-scheduler", token, 15).catch(() => false))) return;
   try {
+    const [analysisLease] = await q("select owner_token from system_locks where lock_key='analysis' and expires_at>datetime('now') limit 1");
+    if (analysisLease) {
+      console.log("ข้าม Event scheduler รอบนี้: ระบบวิเคราะห์ค่าเงินกำลังทำงานอยู่");
+      return;
+    }
     await q("update contracts set status='expired' where status='pending' and expires_at is not null and expires_at < datetime('now')");
     if ((await getMeta("events_on")) === "0") return;
     await q("update awb_events set status='expired', decided_at=datetime('now') where status='pending' and expires_at < datetime('now')");
@@ -968,7 +1257,7 @@ async function tickEvents() {
 }
 
 // Accepted events are intentionally not analyzed immediately. Their cross-currency
-// effects are collected by processRun() during the next scheduled hourly round.
+// effects are collected by processRun() during the next scheduled two-hour round.
 
 async function onEventButton(i, act, id) {
   await i.deferUpdate();
@@ -997,12 +1286,9 @@ async function onEventButton(i, act, id) {
     const detail = JSON.stringify({ sev: "event", factors: [{ src: "system", label: ev.title, effect_pct: ev.impact, weight: 1 }] });
     const ctx = `[AWB EVENT] สกุลเงิน ${c.code}: ${ev.title} - ${ev.body} (ปรับอัตราแล้ว ${sgn(ev.impact)} ใช้เป็นบริบท ไม่ต้องปรับซ้ำ)`;
     const evTotal = 1 + Number(ev.impact) / 100;
-    // เหตุการณ์ปกติ: ทยอยปรับแบบนุ่มนวลตามตาราง E<id>; ถ้าสูญเสียมูลค่าทั้งหมด (≤ -100%) มีผลทันที
-    const rateSQL = evTotal > 0 ? [
-      `insert into rate_history (code,rate,forecast,reason,detail) select code,rate,${(Number(c.rate) * evTotal).toPrecision(11)},${sq(reason)},${sq(detail)} from currencies where code=${sq(c.code)};`,
-      ...glideSQL(`E${id}`, c.code, Number(c.rate), Number(ev.impact), reason),
-    ] : [
-      `update currencies set rate=0 where code=${sq(c.code)} and rate>0;`,
+    // รุ่นนี้ปิดระบบทยอยปรับทุก 5 นาที: บันทึกอัตราเป้าหมายทันทีในธุรกรรมเดียว
+    const rateSQL = [
+      `update currencies set rate=${evTotal > 0 ? `cast(printf('%.8g',rate*${evTotal.toPrecision(11)}) as real)` : "0"} where code=${sq(c.code)} and rate>0 and locked=0;`,
       `insert into rate_history (code,rate,forecast,reason,detail) select code,rate,rate,${sq(reason)},${sq(detail)} from currencies where code=${sq(c.code)};`,
     ];
     await q([
@@ -1019,11 +1305,11 @@ async function onEventButton(i, act, id) {
   const pts = (await histPts(c.code, 30)).map(h => h.rate), up = ev.impact >= 0;
   await i.editReply({ content: "", components: [], embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)
     .setTitle(`${ev.title} · ${c.code}`)
-    .setDescription(`${ev.body}\n\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(now.rate)} USD\n${dir(ev.impact)} ${sgn(ev.impact)} ตลาดจะทยอยปรับเข้าสู่ระดับ **${fmt(target)} USD** อย่างค่อยเป็นค่อยไป\n\nผลกระทบต่อสกุลเงินอื่นจะถูกรวมในการวิเคราะห์อัตโนมัติรอบรายชั่วโมงถัดไป`)
+    .setDescription(`${ev.body}\n\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(now.rate)} USD\n${dir(ev.impact)} ${sgn(ev.impact)} ระบบบันทึกอัตราเป้าหมาย **${fmt(target)} USD** ทันที\n\nผลกระทบต่อสกุลเงินอื่นจะถูกรวมในการวิเคราะห์อัตโนมัติรอบ 2 ชั่วโมงถัดไป`)
     .setImage(lineURL(pts, up, 560, 220)).setFooter(foot())] });
   const eventNotice = { embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)
     .setTitle(`ประกาศเหตุการณ์ · ${ev.title}`)
-    .setDescription(`**${c.name} (${c.code})** · ${c.country}\n${ev.body}\n\nอัตราแลกเปลี่ยน${dir(ev.impact)} ${sgn(ev.impact)} ตลาดจะทยอยปรับเข้าสู่ระดับ **${fmt(target)} USD** อย่างค่อยเป็นค่อยไป`)
+    .setDescription(`**${c.name} (${c.code})** · ${c.country}\n${ev.body}\n\nอัตราแลกเปลี่ยน${dir(ev.impact)} ${sgn(ev.impact)} ระบบบันทึกอัตราเป้าหมาย **${fmt(target)} USD** ทันที`)
     .setImage(lineURL(pts, up, 560, 220)).setFooter(foot()).setTimestamp()] };
   await announce(eventNotice);
   if (i.guildId) {
@@ -1033,9 +1319,9 @@ async function onEventButton(i, act, id) {
     await broadcastRoute("economic_events", eventNotice);
     await broadcastRoute("history", eventNotice);
   }
-  // The accepted event has already changed its source rate; update the live board before the next hourly cross-impact analysis.
+  // The accepted event has already changed its source rate; update live boards before the next two-hour cross-impact analysis.
   await autos.publishLiveRoutes(["rates", "market", "history"]);
-  console.log(`[AWB event ${id}] accepted; cross-currency impact queued for the next hourly analysis`);
+  console.log(`[AWB event ${id}] accepted; cross-currency impact queued for the next two-hour analysis`);
 }
 
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (ส่งทาง DM ต้องกดยอมรับเอง) =================
@@ -1371,17 +1657,47 @@ async function onCommand(i) {
       return say(`ย้อนกลับอัตราแลกเปลี่ยนจำนวน ${lg.length} สกุลเงินของรอบที่ ${id} เรียบร้อยแล้ว (ข้อมูลของรอบนี้ถือว่าได้รับการวิเคราะห์แล้ว จะไม่ประมวลผลซ้ำ)`);
     }
     if (n === "analyze") {
-      if (Date.now() - lastRun < 60000) return say("กรุณารอไม่น้อยกว่า 1 นาที ก่อนสั่งวิเคราะห์ครั้งต่อไป");
+      if (Date.now() - lastRun < 10000) return say("คำขอเพิ่งถูกตรวจสอบไป ระบบไม่สร้างงานซ้ำ กรุณาตรวจสถานะจากข้อความก่อนหน้า");
+      const key = analysisSlotKey(new Date(), TZN);
+      let backlog = await getAnalysisBacklog().catch(() => ({ messages: 0, reactions: 0, events: 0, activeRun: null, leaseExpiresAt: null }));
+      const localQueue = analysisQueue.status();
+      const externalLeaseActive = !!backlog.leaseExpiresAt;
+      if (localQueue.active > 0 || localQueue.pending > 0 || externalLeaseActive) {
+        const statusKey = backlog.activeRun?.key || localQueue.activeKey || localQueue.pendingKeys?.[0] || key;
+        return say(`มีงานวิเคราะห์อยู่แล้ว ระบบจะไม่สร้างคำขอซ้ำหรือเพิ่มคิวซ้อน\n\n${analysisQueueStatusText(statusKey, backlog)}`);
+      }
       lastRun = Date.now();
-      await say("รับคำขอแล้ว ระบบจะจัดลำดับงานวิเคราะห์ให้อัตโนมัติ และเริ่มดำเนินการเมื่อถึงคิว อาจใช้เวลาหลายนาที");
-      const r = await runAnalysis("m:" + Date.now(), "manual");
-      await publishRecoveredAnalysisRuns(r);
-      if (r.skipped) return say("ไม่มีรอบการวิเคราะห์ที่ต้องดำเนินการ");
-      if (r.failed) return say(`รอบวิเคราะห์ยังไม่สมบูรณ์ (${r.failed} ชุด) ระบบจะไม่เผยแพร่ผลบางส่วน กรุณาสั่ง /analyze อีกครั้งเพื่อดำเนินการต่อ`);
-      const published = await publishAnalysisRound(r, "วิเคราะห์เร่งด่วนโดยผู้ดูแลระบบ", { guildIds: [i.guildId] });
-      // The command reply and scheduled report are generated from the same run payload.
-      for (const batch of published.batches.slice(1)) await i.followUp({ embeds: batch, ephemeral: isPrivateCommand(i), allowedMentions: { parse: [] } });
-      return say({ embeds: published.batches[0] || [] });
+      const task = runAnalysis(key, "manual");
+      backlog = await getAnalysisBacklog().catch(() => backlog);
+      await say(analysisQueueStatusText(key, backlog));
+      const refresh = setInterval(async () => {
+        try {
+          if (i.deleted) return;
+          backlog = await getAnalysisBacklog().catch(() => backlog);
+          await say(analysisQueueStatusText(key, backlog));
+        } catch (error) { console.warn("analysis status refresh:", error?.message || error); }
+      }, 30000);
+      refresh.unref?.();
+      try {
+        const r = await task;
+        await publishRecoveredAnalysisRuns(r);
+        if (r.recoveredOnly) {
+          if (r.failed) return say(`พบรอบค้างและพยายามกู้คืนแล้ว แต่ยังไม่สมบูรณ์ ${r.failed} ชุด ระบบจะไม่สร้างรอบใหม่ซ้อน ข้อมูลที่เหลือยังอยู่ใน D1\n\n${analysisQueueStatusText(key, backlog)}`);
+          if (r.noData) return say(`กู้คืนรอบค้างแล้ว: ไม่มีข้อมูลใหม่ที่ต้องเรียก AI จึงไม่มีการปรับอัตรา\n\n${analysisQueueStatusText(key, backlog)}`);
+          return say(`กู้คืนรอบค้าง #${r.run?.id ?? "-"} สำเร็จแล้ว ระบบไม่เริ่มรอบที่สองซ้ำในคำสั่งเดียวกัน\n\n${analysisQueueStatusText(key, backlog)}`);
+        }
+        if (r.cooldown) return say(`ยังไม่เริ่มรอบใหม่: รอบ #${r.recent?.id ?? "-"} เสร็จเมื่อ ${r.recent?.finished_at || r.recent?.started_at || "ไม่ทราบเวลา"} ระบบเว้นอย่างน้อย 2 ชั่วโมงหลังรอบก่อนเสร็จ\nข้อมูลใหม่ยังคงอยู่ใน D1 และรอรอบถัดไป ไม่ถูกลบ\n\n${analysisQueueStatusText(key, backlog)}`);
+        if (r.noData) return say(`ตรวจคิวเสร็จแล้ว: ไม่มีประเด็นใหม่ที่ผ่านเกณฑ์และไม่มีแรงกระทบคงค้าง จึงไม่ได้เรียก AI เพื่อปรับอัตรา และไม่มีการเปลี่ยนแปลงค่าเงิน\nข้อมูลที่เข้ามาหลังจุดตัดของรอบนี้จะคงอยู่ในคิวสำหรับรอบ 2 ชั่วโมงถัดไป\n\n${analysisQueueStatusText(key, backlog)}`);
+        if (r.skipped) return say(`ไม่มีงานใหม่ให้ดำเนินการในรอบนี้ หรือรอบนี้ถูกรันไปแล้ว ระบบไม่เรียก AI ซ้ำ\n\n${analysisQueueStatusText(key, backlog)}`);
+        if (r.failed) return say(`รอบวิเคราะห์ยังไม่สมบูรณ์: ${r.failed} ชุดผิดพลาด · ${r.n} สกุลเงินมีผลบันทึกแล้ว\nข้อมูลชุดที่ผิดพลาดยังคงรอการกู้คืนในรอบ 2 ชั่วโมงถัดไป\n${analysisQueueStatusText(key, backlog)}`);
+        const published = await publishAnalysisRound(r, "วิเคราะห์ตามรอบ 2 ชั่วโมง", { guildIds: [i.guildId] });
+        for (const batch of published.batches.slice(1)) await i.followUp({ embeds: batch, ephemeral: isPrivateCommand(i), allowedMentions: { parse: [] } });
+        return say({ embeds: published.batches[0] || [] });
+      } catch (error) {
+        const detail = String(error?.message || error).slice(0, 450);
+        updateAnalysisProgress({ stage: "error", note: detail });
+        return say(`การวิเคราะห์หยุดทำงาน: ${detail}\n\nระบบไม่ได้เริ่มงานซ้อน ข้อมูลที่ยังไม่เสร็จจะคงอยู่ใน D1 เพื่อรอกู้คืนรอบถัดไป\n${analysisQueueStatusText(key, backlog)}`);
+      } finally { clearInterval(refresh); }
     }
     if (n === "setrate") {
       const code = i.options.getString("code").toUpperCase();
@@ -1682,12 +1998,11 @@ bot.once(Events.ClientReady, async () => {
     await loadWatch();
     console.log(`พร้อมใช้งาน: ${bot.user.tag} | Server ${bot.guilds.cache.size} แห่ง | ห้องที่อ่าน ${watch.size} | ยกเว้น ${ignore.size}`);
   } catch (e) { console.error("เชื่อมฐานข้อมูลไม่สำเร็จ:", e.message); }
-  setTimeout(ensureHourlyAnalysis, 45000);
-  setTimeout(tickVolatility, 60000);
+  // Do not run analysis immediately at startup; wait for the next two-hour clock slot.
+  await q("delete from fx_forecast_ticks where applied_at is null").catch(e => console.warn("disable pending five-minute forecasts:", e.message));
   setTimeout(roles.autoSyncAll, 60000);
   // Catch up every enabled Auto board after startup, including changes made while the bot was offline.
   setTimeout(() => autos.publishAllEnabledRoutes().catch(e => console.error("Auto startup sync:", e.message)), 65000);
-  setTimeout(tickEvents, 90000);
 });
 bot.on(Events.ChannelDelete, ch => {
   Promise.all([
@@ -1755,9 +2070,8 @@ bot.on(Events.InteractionCreate, i => withGuildContext(i.guildId, async () => {
   }
 }));
 
-cron.schedule("0 * * * *", ensureHourlyAnalysis, { timezone: TZN }); // วิเคราะห์ AI อัตโนมัติหนึ่งรอบต่อชั่วโมง (24 รอบ/วัน)
-cron.schedule("*/5 * * * *", tickVolatility, { timezone: TZN }); // ใช้แผนคำนวณล่วงหน้า (ไม่เรียก AI) อัปเดตตลาดทุก 5 นาที
-setInterval(tickEvents, 3600000);
+cron.schedule("0 */2 * * *", ensureScheduledAnalysis, { timezone: TZN }); // วิเคราะห์อัตโนมัติทุก 2 ชั่วโมง (สูงสุด 12 รอบ/วัน)
+cron.schedule("10 */2 * * *", tickEvents, { timezone: TZN }); // ตรวจ Event ทุก 2 ชั่วโมง ไม่รัน AI ตอนเริ่มบอต
 setInterval(gold.tickGold, 30 * 60e3);
 setInterval(autos.tickAuto, 30 * 1000); // อัปเดตกระดานอัตโนมัติที่ถึงกำหนด ทุก 30 วินาที
 setTimeout(gold.tickGold, 120000);
@@ -1767,4 +2081,4 @@ process.on("SIGTERM", async () => { await flush().catch(() => {}); process.exit(
 bot.login(E.DISCORD_TOKEN);
 
 // สำหรับการทดสอบอัตโนมัติ
-export const _test = { processRun, runAnalysis, collect, currentHourKey, publishAnalysisRound, analysisQueue };
+export const _test = { processRun, runAnalysis, collect, analysisSlotKey, publishAnalysisRound, analysisQueue, analysisQueueStatusText };

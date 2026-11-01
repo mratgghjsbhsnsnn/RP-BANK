@@ -24,13 +24,15 @@ const second = queue.enqueue("second", async () => {
 });
 
 assert.equal(first, duplicate, "same in-flight key must share one promise");
-assert.deepEqual(queue.status(), { pending: 2, active: 0, size: 2 });
+assert.deepEqual(queue.status(), { pending: 2, active: 0, size: 2, activeKey: null, pendingKeys: ["first", "second"] });
+assert.equal(queue.positionOf("first"), 1);
+assert.equal(queue.positionOf("second"), 2);
 await Promise.resolve();
 assert.deepEqual(order, ["first:start"], "second task must wait for the first task");
 releaseFirst();
 assert.deepEqual(await Promise.all([first, duplicate, second]), [1, 1, 2]);
 assert.deepEqual(order, ["first:start", "first:end", "second:start", "second:end"]);
-assert.deepEqual(queue.status(), { pending: 0, active: 0, size: 0 });
+assert.deepEqual(queue.status(), { pending: 0, active: 0, size: 0, activeKey: null, pendingKeys: [] });
 
 await assert.rejects(queue.enqueue("fails", async () => { throw new Error("expected failure"); }), /expected failure/);
 assert.equal(await queue.enqueue("after-failure", async () => "ok"), "ok", "queue must continue after a failed job");
