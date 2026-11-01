@@ -1,11 +1,11 @@
 import http from "http";
 import crypto from "crypto";
 import { createSerialQueue } from "./analysis-queue.js";
-import { ANALYSIS_BATCH_SIZE, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN, MAX_MESSAGES_PER_SOURCE, MAX_MESSAGES_PER_RUN, analysisSlotKey, chunkCurrencies, takePerKey } from "./analysis-policy.js";
+import { ANALYSIS_BATCH_SIZE, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN, MAX_MESSAGES_PER_SOURCE, MAX_MESSAGES_PER_RUN, MAX_GLOBAL_EVENT_OFFERS_PER_TICK, analysisSlotKey, chunkCurrencies, takePerKey } from "./analysis-policy.js";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
-import { ctx, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage, broadcastRoute, withGuildContext } from "./lib.js";
+import { ctx, E, ADMIN, eph, FX, TZN, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage, broadcastRoute, withGuildContext } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild } from "./chatfilter.js";
 import * as economy from "./economy.js";
@@ -20,7 +20,8 @@ import * as autos from "./auto.js";
 import * as panels from "./panels.js";
 import * as insights from "./insights.js";
 import { autocomplete as acHandler, multiOpt } from "./targets.js";
-import { reserveGeneratedEvent, releaseGeneratedEvent } from "./event-catalog.js";
+import { reserveGeneratedEvent, releaseGeneratedEvent, ensureGlobalEventOccurrence, seedGlobalEventLibrary } from "./event-catalog.js";
+import { groupAcceptedGlobalEvents, sourceEventIdsForCurrency, selectGlobalEventRecipients } from "./global-event-library.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
 const CONTRACT_TEXT = `**สัญญารับรองอัตราแลกเปลี่ยนสำหรับการโรลเพลย์ · ธนาคารโลกอนิจิน (AWB)**
 คู่สัญญา: เจ้าของสกุลเงิน และ AWB
@@ -583,22 +584,36 @@ async function processRun(run) {
   const eventRunId = run.kind === "event" && /^event:\d+$/.test(String(run.key || ""))
     ? Number(String(run.key).slice("event:".length)) : null;
   const pendingAcceptedEvents = await q(`with ranked_events as (
-      select e.id,e.code,e.title,e.body,e.impact,e.decided_at,e.created_at,c.name,c.country,
+      select e.id,e.code,e.global_event_id,e.title,e.body,e.impact,e.decided_at,e.created_at,c.name,c.country,
         row_number() over (partition by e.code order by e.id) as currency_position
       from awb_events e left join currencies c on c.code=e.code
+        left join global_event_occurrences g on g.id=e.global_event_id
       where e.status='accepted' and e.cross_effect_run_id is null
+        and (e.global_event_id is null or g.cross_effect_run_id is null)
         and (? is null or e.id=?)
         and datetime(coalesce(e.decided_at,e.created_at)) <= datetime(?)
+    ), eligible_events as (
+      select * from ranked_events where currency_position <= ?
+    ), ranked_groups as (
+      select case when global_event_id is null then 'legacy:'||id else 'global:'||global_event_id end as group_key,
+        min(id) as first_id
+      from eligible_events
+      group by case when global_event_id is null then 'legacy:'||id else 'global:'||global_event_id end
+      order by first_id limit ?
     )
-    select id,code,title,body,impact,decided_at,name,country from ranked_events
-    where currency_position <= ? order by id limit ?`, [eventRunId, eventRunId, run.started_at, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN]);
+    select e.id,e.code,e.global_event_id,e.title,e.body,e.impact,e.decided_at,e.name,e.country
+    from eligible_events e
+    join ranked_groups g on g.group_key=case when e.global_event_id is null then 'legacy:'||e.id else 'global:'||e.global_event_id end
+    order by e.id`, [eventRunId, eventRunId, run.started_at, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN]);
   updateAnalysisProgress({ acceptedEventIds: pendingAcceptedEvents.map(e => Number(e.id)).filter(Number.isInteger) });
   const acceptedEventContext = pendingAcceptedEvents.map(e => ({
-    source_event_id: Number(e.id), source_code: e.code, country: e.country || "",
+    source_event_id: Number(e.id), global_event_id: Number(e.global_event_id) || null,
+    source_code: e.code, country: e.country || "",
     currency_name: e.name || "", title: String(e.title || "").slice(0, 90),
     detail: String(e.body || "").slice(0, 180), impact_already_applied_pct: Number(e.impact) || 0,
     accepted_at: e.decided_at || ""
   }));
+  const acceptedEventPromptContext = groupAcceptedGlobalEvents(acceptedEventContext);
   const done = new Set((await q("select code from analysis_log where run_id=?", [run.id])).map(r => r.code));
   let todo = all.filter(c => !c.locked && c.rate > 0 && !done.has(c.code) && c.kind === "rp" && c.code !== "USD");
   let issues = [], world = (await getMeta("world")) || "(ยังไม่มี)", counts = {};
@@ -620,7 +635,13 @@ async function processRun(run) {
     if (inp.story || inp.react) {
       const catalog = [...all.filter(c => !c.locked && c.kind === "rp" && c.code !== "USD").map(c => `${c.country}=${c.code}`), ...(await union.unionCatalog())].join(", ");
       const prev = JSON.parse((await getMeta("issues_ongoing")) || "[]");
-      const o = await askAI(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react));
+      const o = await askAI(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react), true,
+        value => !!value && typeof value === "object" && Array.isArray(value.issues) &&
+          typeof value.summary === "string" && value.summary.trim().length >= 8 && value.issues.every(issue => issue &&
+            typeof issue.headline === "string" && issue.headline.trim().length >= 3 && Array.isArray(issue.msgs) && issue.msgs.length > 0 &&
+            Number.isFinite(Number(issue.credibility)) && Number(issue.credibility) >= 0 && Number(issue.credibility) <= 1 &&
+            Number.isFinite(Number(issue.relevance)) && Number(issue.relevance) >= 0 && Number(issue.relevance) <= 1),
+        "สกัดประเด็นโลก");
       assertAnalysisLease();
       // ประเด็นต้องมีข้อความใหม่ที่ผ่านการคัดกรองรองรับ และมีความน่าเชื่อถือ×ความเกี่ยวข้องไม่ต่ำเกินไป (กันประเด็นที่ AI ดึงจากข้อมูลเก่า)
       issues = (Array.isArray(o.issues) ? o.issues : []).filter(x => (Array.isArray(x.msgs) ? x.msgs : []).some(m => inp.valid.has(Number(m))) && (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.15).slice(0, 30)
@@ -678,7 +699,25 @@ async function processRun(run) {
       if (rel.length || acceptedEventContext.length) {
         if (ai) await sleep(2500);
         ai = true;
-        const o = await askAI(promptBatch(world, overview, rel, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate })), acceptedEventContext));
+        const o = await askAI(promptBatch(world, overview, rel, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate })), acceptedEventPromptContext), true,
+          value => {
+            const results = extractBatchResults(value, slice);
+            const byCode = new Map(results.map(item => [String(item?.code || "").toUpperCase(), item]));
+            return slice.every(currency => {
+              const item = byCode.get(currency.code);
+              const change = Number(item?.change_pct), confidence = Number(item?.confidence);
+              const factorsValid = Array.isArray(item?.factors) && item.factors.every(factor => factor &&
+                typeof factor.label === "string" && factor.label.trim().length > 0 &&
+                Number.isFinite(Number(factor.effect_pct)) && Number.isFinite(Number(factor.weight)));
+              return !!item && Number.isFinite(change) &&
+                ["none", "minor", "moderate", "major", "severe", "collapse"].includes(String(item.severity)) &&
+                Number.isFinite(confidence) && confidence >= 0 && confidence <= 1 && factorsValid &&
+                (Math.abs(change) <= 0.005 || item.factors.length > 0) &&
+                typeof item.reason === "string" && item.reason.trim().length >= 5 &&
+                typeof item.analysis === "string" && item.analysis.trim().length >= 40 &&
+                typeof item.outlook === "string" && item.outlook.trim().length >= 2;
+            });
+          }, "วิเคราะห์ผลกระทบรายสกุลเงิน");
         assertAnalysisLease();
         out = extractBatchResults(o, slice);
         if (!out.length) console.warn(`ชุดที่ ${batchNo + 1}: AI ไม่ส่งผลรายสกุลเงินที่อ่านได้ (${Object.keys(o || {}).slice(0, 5).join(",")})`);
@@ -689,7 +728,7 @@ async function processRun(run) {
         let aiResult = out.find(x => String(x.code).toUpperCase() === c.code);
         // A direct AWB impact is already booked into its source currency at acceptance.
         // Remove any model factor that tries to apply that same event to the source code again.
-        const sourceEventIds = new Set(acceptedEventContext.filter(e => e.source_code === c.code).map(e => Number(e.source_event_id)));
+        const sourceEventIds = sourceEventIdsForCurrency(acceptedEventContext, c.code);
         if (aiResult && sourceEventIds.size && Array.isArray(aiResult.factors)) {
           const duplicate = aiResult.factors.filter(f => sourceEventIds.has(Number(f.source_event_id)));
           if (duplicate.length) {
@@ -768,7 +807,15 @@ async function processRun(run) {
     assertAnalysisLease();
     if (pendingAcceptedEvents.length) {
       const ids = pendingAcceptedEvents.map(e => Number(e.id)).filter(Number.isInteger);
-      if (ids.length) await q(`update awb_events set cross_effect_run_id=? where cross_effect_run_id is null and id in (${ids.join(",")})`, [run.id]);
+      const globalIds = [...new Set(pendingAcceptedEvents.map(e => Number(e.global_event_id)).filter(Number.isInteger))];
+      if (globalIds.length) {
+        await q(`update global_event_occurrences set cross_effect_run_id=? where cross_effect_run_id is null and id in (${globalIds.join(",")})`, [run.id]);
+        // Consume every accepted offer for this one incident, including approvals
+        // that arrived while the round was running; the same global shock is not replayed.
+        await q(`update awb_events set cross_effect_run_id=? where status='accepted' and cross_effect_run_id is null and global_event_id in (${globalIds.join(",")})`, [run.id]);
+      }
+      const legacyIds = pendingAcceptedEvents.filter(e => !Number(e.global_event_id)).map(e => Number(e.id)).filter(Number.isInteger);
+      if (legacyIds.length) await q(`update awb_events set cross_effect_run_id=? where cross_effect_run_id is null and id in (${legacyIds.join(",")})`, [run.id]);
     }
     await markConsumedInputs(counts, run);
     await q("delete from events where analyzed=1 and created_at < datetime('now','-7 day') and not exists (select 1 from reactions r where r.msg_id=events.msg_id and r.analyzed=0)");
@@ -782,7 +829,7 @@ async function processRun(run) {
   }
   const changes = await q(`select a.code,c.name,c.country,a.old_rate as o,a.new_rate as n,a.severity,a.confidence,a.reason,a.factors
     from analysis_log a left join currencies c on c.code=a.code where a.run_id=?`, [run.id]);
-  const evts = await q(`select e.id,e.code,c.country,e.title,e.body,e.impact,e.decided_at
+  const evts = await q(`select e.id,e.global_event_id,e.code,c.country,e.title,e.body,e.impact,e.decided_at
     from awb_events e left join currencies c on c.code=e.code
     where e.status='accepted' and e.cross_effect_run_id=?
     order by e.id desc limit 10`, [run.id]);
@@ -889,10 +936,15 @@ function reportEmbed(r, title) {
     .setFooter({ text: "AWB · รายงานข้อมูลตลาดและกลไกเศรษฐกิจ" }).setTimestamp();
 
   if (r.evts?.length) {
-    const eventLines = r.evts.slice(0, 4).map(x =>
-      `**${x.code}${x.country ? ` · ${x.country}` : ""} — ${x.title}**\n${String(x.body || "").slice(0, 175)}\nผลโดยตรงที่เจ้าของยอมรับ: ${dir(Number(x.impact))} ${sgn(x.impact)} · ปรับเข้าราคาสกุลเงินต้นทางแล้ว จึงไม่หักซ้ำในรอบวิเคราะห์ข้ามสกุล`
-    ).join("\n\n");
-    summary.addFields({ name: "เหตุการณ์ที่เจ้าของสกุลเงินยอมรับแล้ว", value: eventLines.slice(0, 950) });
+    const eventGroups = groupAcceptedGlobalEvents(r.evts.map(x => ({
+      source_event_id: x.id, global_event_id: x.global_event_id, source_code: x.code, country: x.country,
+      title: x.title, detail: x.body, impact_already_applied_pct: x.impact, accepted_at: x.decided_at
+    })));
+    const eventLines = eventGroups.slice(0, 4).map(group => {
+      const accepted = group.accepted_sources.map(source => `${source.source_code}${source.country ? ` (${source.country})` : ""} ${sgn(source.impact_already_applied_pct)}`).join(", ");
+      return `**${group.global_event_id ? `🌐 เหตุการณ์โลก #${group.global_event_id}` : "เหตุการณ์เดิม"} · ${group.title}**\n${accepted ? `ประเทศที่ยอมรับแล้ว: ${accepted}\n` : ""}${String(group.detail || "").slice(0, 160)}\nผลตรงถูกบันทึกที่สกุลเงินต้นทางแล้ว; ประเมินเฉพาะผลทางอ้อมต่อประเทศอื่น`;
+    }).join("\n\n");
+    summary.addFields({ name: "เหตุการณ์โลกที่เจ้าของสกุลเงินยอมรับแล้ว", value: eventLines.slice(0, 950) });
   }
   if (r.world && r.world !== "(ยังไม่มี)") summary.addFields({ name: "บริบทสถานการณ์โลก", value: String(r.world).slice(0, 700) });
   if (top.length) {
@@ -1044,9 +1096,13 @@ function newsRoundEmbed(r) {
   const lines = issues.slice(0, 12).map(x =>
     `**${String(x.headline || x.title || "ประเด็นเศรษฐกิจ").slice(0, 140)}** · ${(x.affected || []).join(", ") || "ผลกระทบทางอ้อม"}\n${String(x.detail || x.support || "").slice(0, 230)}`
   );
-  const acceptedEvents = (Array.isArray(r.evts) ? r.evts : []).map(x =>
-    `**เหตุการณ์ที่ได้รับการยอมรับ: ${x.code} · ${String(x.title || "").slice(0, 130)}**\n${String(x.body || "").slice(0, 220)}\nผลโดยตรง ${dir(Number(x.impact) || 0)} ${sgn(Number(x.impact) || 0)} (บันทึกในอัตราต้นทางแล้ว)`
-  );
+  const acceptedEvents = groupAcceptedGlobalEvents((Array.isArray(r.evts) ? r.evts : []).map(x => ({
+    source_event_id: x.id, global_event_id: x.global_event_id, source_code: x.code, country: x.country,
+    title: x.title, detail: x.body, impact_already_applied_pct: x.impact, accepted_at: x.decided_at
+  }))).map(group => {
+    const sources = group.accepted_sources.map(source => `${source.source_code} ${sgn(source.impact_already_applied_pct)}`).join(", ");
+    return `**${group.global_event_id ? `เหตุการณ์โลก #${group.global_event_id}` : "เหตุการณ์เดิม"}: ${String(group.title || "").slice(0, 130)}**\nประเทศที่ยอมรับ: ${sources}\n${String(group.detail || "").slice(0, 200)}\nผลตรงถูกบันทึกในสกุลเงินต้นทางแล้ว`;
+  });
   const sections = [];
   if (lines.length) sections.push(lines.join("\n\n"));
   if (acceptedEvents.length) sections.push(acceptedEvents.slice(0, 5).join("\n\n"));
@@ -1110,7 +1166,7 @@ async function publishAnalysisRound(r, title, { guildIds = null, notify = true, 
 async function restoreCompletedAnalysisResult(run) {
   const changes = await q(`select a.code,c.name,c.country,a.old_rate as o,a.new_rate as n,a.severity,a.confidence,a.reason,a.factors
     from analysis_log a left join currencies c on c.code=a.code where a.run_id=?`, [run.id]);
-  const evts = await q(`select e.id,e.code,c.country,e.title,e.body,e.impact,e.decided_at
+  const evts = await q(`select e.id,e.global_event_id,e.code,c.country,e.title,e.body,e.impact,e.decided_at
     from awb_events e left join currencies c on c.code=e.code
     where e.status='accepted' and e.cross_effect_run_id=?
     order by e.id desc limit 10`, [run.id]);
@@ -1164,17 +1220,17 @@ const btn = (id, label, style) => new ButtonBuilder().setCustomId(id).setLabel(l
 
 async function offerPayload(ev, c) {
   const pts = (await histPts(c.code, 30)).map(h => h.rate), nr = p8(c.rate * (1 + ev.impact / 100));
-  return { embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`ข้อเสนอเหตุการณ์ · ${c.code}`)
-    .setDescription(`## ${ev.title}\n${ev.body}`)
+  return { embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`ข้อเสนอเหตุการณ์โลก #${ev.global_event_id || ev.id} · ${c.code}`)
+    .setDescription(`## ${ev.title}\n${ev.body}\n\n🌐 เหตุการณ์นี้เป็นเหตุการณ์ร่วมระดับโลก รหัสเดียวกันอาจปรากฏในหลายประเทศ ผลกระทบข้ามประเทศจะประเมินจากความเชื่อมโยงทางเศรษฐกิจจริง`)
     .addFields(
       { name: "ผลต่ออัตราแลกเปลี่ยนหากยอมรับเหตุการณ์", value: `${dir(ev.impact)} ${sgn(ev.impact)}\n${fmt(c.rate)} USD เป็น ${fmt(nr)} USD`, inline: true },
       { name: "กำหนดตอบรับ", value: `<t:${unix(ev.expires_at)}:R>`, inline: true })
     .setImage(lineURL(pts, ev.impact >= 0, 560, 220))
-    .setFooter({ text: "การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายในกำหนด เหตุการณ์จะไม่มีผลใดๆ" })],
+    .setFooter({ text: "การยอมรับต้องทำแยกแต่ละประเทศ ผลตรงเกิดกับสกุลเงินผู้ยอมรับ ส่วนผลต่อประเทศอื่นจะเข้ารอบวิเคราะห์ถัดไป" })],
     components: [row(btn(`ev:a:${ev.id}`, "ยอมรับเหตุการณ์", ButtonStyle.Success), btn(`ev:d:${ev.id}`, "ปฏิเสธ", ButtonStyle.Danger))] };
 }
 
-async function createOffer(c, preferredGuildId = null) {
+async function createOffer(c, preferredGuildId = null, sharedOccurrence = null) {
   const code = String(c.code || "").toUpperCase();
   const lockKey = `event-offer:${code.replace(/[^A-Z0-9_-]/g, "").slice(0, 16)}`;
   const token = crypto.randomUUID();
@@ -1186,11 +1242,14 @@ async function createOffer(c, preferredGuildId = null) {
     const [pending] = await q("select id from awb_events where code=? and status='pending' and expires_at>datetime('now') limit 1", [code]);
     if (pending) return "pending";
 
-    generated = await reserveGeneratedEvent(c.country, code);
+    const occurrence = sharedOccurrence || await ensureGlobalEventOccurrence(analysisSlotKey(new Date(), TZN));
+    const [sameIncident] = await q("select id from awb_events where code=? and global_event_id=? and status<>'undelivered' limit 1", [code, occurrence.id]);
+    if (sameIncident) return "pending"; // one currency must not accept the same global incident twice
+    generated = await reserveGeneratedEvent(c.country, code, occurrence);
     await renewSystemLock(lockKey, token, 15);
     const impact = Math.round((generated.impactMin + Math.random() * (generated.impactMax - generated.impactMin)) * 10) / 10;
-    await q("insert into awb_events (code,owner_id,type,title,body,impact,expires_at) values (?,?,?,?,?,?,?)",
-      [code, c.owner_id, generated.type, generated.title, generated.body, impact, sqlTime(Date.now() + OFFER_HOURS * 3600e3)]);
+    await q("insert into awb_events (code,owner_id,type,title,body,impact,expires_at,global_event_id) values (?,?,?,?,?,?,?,?)",
+      [code, c.owner_id, generated.type, generated.title, generated.body, impact, sqlTime(Date.now() + OFFER_HOURS * 3600e3), generated.globalEventId]);
     const [ev] = await q("select * from awb_events where code=? and owner_id=? and type=? order by id desc limit 1", [code, c.owner_id, generated.type]);
     if (!ev) throw new Error("ไม่สามารถบันทึกข้อเสนอเหตุการณ์ AI ลงฐานข้อมูลได้");
     eventId = ev.id;
@@ -1244,14 +1303,22 @@ async function tickEvents() {
       and c.created_at <= datetime('now','-3 day')
       and exists (select 1 from contracts k where k.user_id=c.owner_id and k.code=c.code and k.status='accepted')
       and not exists (select 1 from awb_events e where e.code=c.code and e.status<>'undelivered' and (e.status='pending' or e.created_at > datetime('now','-5 day')))`);
-    let made = 0;
+    const notificationReady = [];
     for (const c of cand) {
-      await renewSystemLock("event-scheduler", token, 15);
-      if (made >= 3) break;
-      if (Math.random() >= 1 / (24 * EVENT_DAYS)) continue;
-      if ((await getMeta("dm:" + c.owner_id)) === "0") continue;
-      if ((await createOffer(c)) !== "none") made++;
+      if ((await getMeta("dm:" + c.owner_id)) !== "0") notificationReady.push(c);
     }
+    if (!notificationReady.length) return;
+    const occurrence = await ensureGlobalEventOccurrence(analysisSlotKey(new Date(), TZN));
+    const recipients = selectGlobalEventRecipients(notificationReady, occurrence.id, MAX_GLOBAL_EVENT_OFFERS_PER_TICK);
+    let delivered = 0, skipped = 0;
+    for (const c of recipients) {
+      await renewSystemLock("event-scheduler", token, 15);
+      const result = await createOffer(c, null, occurrence); // same Global Event ID, title, and body for every recipient
+      if (result === "dm" || result === "channel") delivered++;
+      else skipped++;
+      await sleep(650); // keep Discord delivery comfortably below burst limits
+    }
+    console.log(`[RP-BANK] Global Event #${occurrence.id}: ส่งถึง ${delivered}/${recipients.length} ประเทศ; ผู้มีสิทธิ์ ${notificationReady.length}; ข้าม ${skipped}`);
   } catch (e) { console.error("tickEvents:", e.message); }
   finally { await releaseSystemLock("event-scheduler", token); }
 }
@@ -1284,7 +1351,7 @@ async function onEventButton(i, act, id) {
   try {   // บันทึกค่าเงิน ประวัติ และบริบทของรอบวิเคราะห์ในคำสั่งเดียว คำนวณจากอัตราปัจจุบัน ณ เวลาบันทึก
     const reason = `เหตุการณ์: ${ev.title} (${sgn(ev.impact)})`.slice(0, 200);
     const detail = JSON.stringify({ sev: "event", factors: [{ src: "system", label: ev.title, effect_pct: ev.impact, weight: 1 }] });
-    const ctx = `[AWB EVENT] สกุลเงิน ${c.code}: ${ev.title} - ${ev.body} (ปรับอัตราแล้ว ${sgn(ev.impact)} ใช้เป็นบริบท ไม่ต้องปรับซ้ำ)`;
+    const ctx = `[AWB GLOBAL EVENT #${ev.global_event_id || ev.id}] สกุลเงิน ${c.code}: ${ev.title} - ${ev.body} (ปรับอัตราต้นทางแล้ว ${sgn(ev.impact)} ใช้เป็นบริบทสำหรับผลข้ามประเทศ ไม่ต้องปรับซ้ำ)`;
     const evTotal = 1 + Number(ev.impact) / 100;
     // รุ่นนี้ปิดระบบทยอยปรับทุก 5 นาที: บันทึกอัตราเป้าหมายทันทีในธุรกรรมเดียว
     const rateSQL = [
@@ -1295,22 +1362,32 @@ async function onEventButton(i, act, id) {
       ...rateSQL,
       `insert or ignore into economic_shocks (fingerprint,code,source_event_id,title,detail,kind,initial_pct,carry_pct,intensity,decay,rounds_left,active) values (${sq("awb:" + id)},${sq(c.code)},${id},${sq(ev.title)},${sq(ev.body)},${sq(ev.type || "event")},${ev.impact},${clamp(ev.impact * 0.10,-1.25,1.25)},1,${economy.SHOCK_DECAY},${economy.SHOCK_HORIZON},1);`,
       `insert into events (channel,author,content,analyzed) values ('AWB','AWB EVENT',${sq(ctx)},1);`,
+      `update awb_events set cross_effect_run_id=(select cross_effect_run_id from global_event_occurrences where id=global_event_id) where id=${Number(ev.id)} and global_event_id is not null and exists(select 1 from global_event_occurrences where id=global_event_id and cross_effect_run_id is not null);`,
     ].join("\n"));
   } catch (e) {
     await q("update awb_events set status='pending', decided_at=null where id=?", [id]).catch(() => {});
     throw e;
   }
   const [now] = await q("select rate from currencies where code=?", [c.code]);
+  const [globalImpactState] = ev.global_event_id ? await q("select cross_effect_run_id from global_event_occurrences where id=?", [ev.global_event_id]) : [];
+  const crossImpactMessage = globalImpactState?.cross_effect_run_id
+    ? `ผลกระทบข้ามประเทศของเหตุการณ์โลกนี้ประเมินไปแล้วในรอบ #${globalImpactState.cross_effect_run_id}; การยอมรับครั้งนี้จึงไม่สร้างแรงกระทบซ้ำ`
+    : `ผลกระทบต่อประเทศอื่นจากเหตุการณ์โลก #${ev.global_event_id || ev.id} จะถูกรวมในการวิเคราะห์อัตโนมัติรอบถัดไป`;
   const target = Number(c.rate) * Math.max(0, 1 + Number(ev.impact) / 100);
   const pts = (await histPts(c.code, 30)).map(h => h.rate), up = ev.impact >= 0;
   await i.editReply({ content: "", components: [], embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)
-    .setTitle(`${ev.title} · ${c.code}`)
-    .setDescription(`${ev.body}\n\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(now.rate)} USD\n${dir(ev.impact)} ${sgn(ev.impact)} ระบบบันทึกอัตราเป้าหมาย **${fmt(target)} USD** ทันที\n\nผลกระทบต่อสกุลเงินอื่นจะถูกรวมในการวิเคราะห์อัตโนมัติรอบ 2 ชั่วโมงถัดไป`)
+    .setTitle(`เหตุการณ์โลก #${ev.global_event_id || ev.id} · ${ev.title} · ${c.code}`)
+    .setDescription(`${ev.body}\n\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(now.rate)} USD\n${dir(ev.impact)} ${sgn(ev.impact)} ระบบบันทึกอัตราเป้าหมาย **${fmt(target)} USD** ทันที\n\n${crossImpactMessage}`)
     .setImage(lineURL(pts, up, 560, 220)).setFooter(foot())] });
   const eventNotice = { embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)
-    .setTitle(`ประกาศเหตุการณ์ · ${ev.title}`)
+    .setTitle(`ประกาศเหตุการณ์โลก #${ev.global_event_id || ev.id} · ${ev.title}`)
     .setDescription(`**${c.name} (${c.code})** · ${c.country}\n${ev.body}\n\nอัตราแลกเปลี่ยน${dir(ev.impact)} ${sgn(ev.impact)} ระบบบันทึกอัตราเป้าหมาย **${fmt(target)} USD** ทันที`)
     .setImage(lineURL(pts, up, 560, 220)).setFooter(foot()).setTimestamp()] };
+  if (ev.global_event_id) {
+    const related = await q("select code,status from awb_events where global_event_id=? order by id limit 20", [ev.global_event_id]);
+    const members = [...new Set(related.map(x => x.code).filter(Boolean))];
+    if (members.length) eventNotice.embeds[0].addFields({ name: "ประเทศ/สกุลเงินที่เชื่อมกับเหตุการณ์เดียวกัน", value: members.join(", ").slice(0, 1000) });
+  }
   await announce(eventNotice);
   if (i.guildId) {
     await routeMessage("economic_events", eventNotice, i.guildId);
@@ -1587,10 +1664,10 @@ async function onCommand(i) {
       return say(k?.status === "pending" ? { embeds: [e], components: [row(btn(`ct:y:${k.id}`, "ยอมรับสัญญา", ButtonStyle.Success), btn(`ct:n:${k.id}`, "ปฏิเสธ", ButtonStyle.Secondary))] } : { embeds: [e] });
     }
     if (n === "events") {
-      const rs = await q("select code,title,impact,decided_at from awb_events where status='accepted' order by id desc limit 8");
+      const rs = await q("select code,title,impact,decided_at,global_event_id from awb_events where status='accepted' order by id desc limit 8");
       if (!rs.length) return say("ยังไม่มีเหตุการณ์ที่ได้รับการยอมรับ");
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("เหตุการณ์ล่าสุดที่ได้รับการยอมรับ")
-        .setDescription(rs.map(r => `${r.code} · ${r.title} (${dir(r.impact)} ${sgn(r.impact)}) <t:${unix(r.decided_at)}:R>`).join("\n"))
+        .setDescription(rs.map(r => `${r.global_event_id ? `🌐 #${r.global_event_id} · ` : ""}${r.code} · ${r.title} (${dir(r.impact)} ${sgn(r.impact)}) <t:${unix(r.decided_at)}:R>`).join("\n"))
         .setImage(barURL(rs.map(r => r.code), rs.map(r => r.impact))).setFooter(foot()).setTimestamp()] });
     }
     if (n === "situation") {
@@ -1820,7 +1897,7 @@ async function onCommand(i) {
         const st = await q("select status,count(*) as n from awb_events group by status");
         const g = s => st.find(x => x.status === s)?.n || 0;
         return say({ embeds: [new EmbedBuilder().setColor(on ? COL.up : COL.gray).setTitle("สถานะระบบเหตุการณ์")
-          .setDescription(`สถานะระบบ: **${on ? "เปิดใช้งาน" : "ปิดใช้งาน"}** · ความถี่เฉลี่ย 1 ข้อเสนอต่อสกุลเงินในทุก ๆ ${EVENT_DAYS} วัน\nช่องประกาศ: ${ann?.channel_id ? `<#${ann.channel_id}>` : "ยังไม่ได้กำหนด (คำสั่ง /announce)"}`)
+          .setDescription(`สถานะระบบ: **${on ? "เปิดใช้งาน" : "ปิดใช้งาน"}** · สูงสุด ${MAX_GLOBAL_EVENT_OFFERS_PER_TICK} ประเทศต่อรอบ 2 ชั่วโมง · ประเทศเดิมเว้นอย่างน้อย 5 วัน\nช่องประกาศ: ${ann?.channel_id ? `<#${ann.channel_id}>` : "ยังไม่ได้กำหนด (คำสั่ง /announce)"}`)
           .addFields({ name: "สถิติข้อเสนอทั้งหมด", value: `ยอมรับ ${g("accepted")} · ปฏิเสธ ${g("declined")} · สิ้นสุดระยะเวลา ${g("expired")} · รอตอบรับ ${g("pending")}` })
           .setImage(statURL(g("accepted"), g("declined"), g("expired"))).setFooter(foot())] });
       }
@@ -1978,6 +2055,8 @@ bot.on(Events.GuildCreate, guild => {
 bot.once(Events.ClientReady, async () => {
   try {
     await ensureSchema();
+    const seededEvents = await seedGlobalEventLibrary();
+    console.log(`คลังเหตุการณ์โลกพร้อมใช้งาน ${seededEvents} รายการ`);
     await migrateLegacyGuildSettings();
   } catch (e) { console.error("เตรียมฐานข้อมูล/ย้ายค่าตั้งค่า Server ไม่สำเร็จ:", e.message); }
 

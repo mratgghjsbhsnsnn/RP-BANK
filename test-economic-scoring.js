@@ -49,6 +49,21 @@ assert.ok(acceptedEventImpact.score > 10, 'accepted AWB events must retain a val
 const unrecognizedEvent = applyEconomicMateriality(2, [{ source_event_id: 404, channel: 'policy_rate_differential', effect_pct: 2, weight: 1 }], [], [acceptedEvent]);
 assert.equal(unrecognizedEvent.score, 0, 'unknown event IDs must not authorize an AI-invented FX source');
 
+const sharedGlobalEvents = [
+  { source_event_id: 51, global_event_id: 9001, title: 'เหตุการณ์เดียวกัน', detail: 'การหยุดชะงักของเส้นทางเดินเรือส่งผลต่อค่าขนส่ง', country: 'Alpha' },
+  { source_event_id: 52, global_event_id: 9001, title: 'เหตุการณ์เดียวกัน', detail: 'การหยุดชะงักของเส้นทางเดินเรือส่งผลต่อค่าขนส่ง', country: 'Beta' },
+];
+const sharedGlobalImpact = applyEconomicMateriality(3, [
+  { source_event_id: 51, channel: 'goods_exports', effect_pct: 1.2, weight: 0.7, label: 'ช่องทางส่งออกของ Alpha' },
+  { source_event_id: 52, channel: 'goods_exports', effect_pct: 1.8, weight: 0.8, label: 'ช่องทางส่งออกของ Beta' },
+], [], sharedGlobalEvents);
+assert.equal(sharedGlobalImpact.factors.length, 1, 'multiple accepting countries must not multiply the same global incident');
+assert.equal(sharedGlobalImpact.factors[0].source_event_id, 52, 'keep the strongest factor for the shared incident');
+const singleSharedFactor = applyEconomicMateriality(1.8, [
+  { source_event_id: 52, channel: 'goods_exports', effect_pct: 1.8, weight: 0.8, label: 'ช่องทางส่งออกของ Beta' },
+], [], sharedGlobalEvents);
+assert.equal(sharedGlobalImpact.changePct, singleSharedFactor.changePct, 'global incident factor duplication must be removed from both factor list and total AI change');
+
 const policyRateShock = scoreEconomicMateriality({
   kind: 'policy', headline: 'ธนาคารกลางปรับขึ้นอัตราดอกเบี้ยนโยบาย',
   detail: 'ธนาคารกลางปรับขึ้นอัตราดอกเบี้ยนโยบาย 0.5 จุด',

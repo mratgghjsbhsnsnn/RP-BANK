@@ -32,7 +32,9 @@ export async function classifyChat(items) {
     while (k < items.length && chunk.length < 80 && size < 9000) { chunk.push(items[k]); size += items[k].text.length; k++; }
     if (!first) await sleep(7000);
     first = false;
-    const o = await askAI(promptChat(chunk.map(i => i.text).join("\n")));
+    const o = await askAI(promptChat(chunk.map(i => i.text).join("\n")), true,
+      value => !!value && typeof value === "object" && Array.isArray(value.ic) && Array.isArray(value.ctx),
+      "คัดกรองข้อความโรลเพลย์");
     const valid = new Set(chunk.map(i => i.n));
     for (const key of ["ic", "ctx"]) for (const n of Array.isArray(o[key]) ? o[key] : []) if (valid.has(Number(n))) keep.add(Number(n));
   }

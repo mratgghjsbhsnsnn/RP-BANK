@@ -1,119 +1,100 @@
-// AI-generated event catalogue. Concepts can be reused at most 10 times per country.
-import crypto from "node:crypto";
-import { q, askAI, clamp } from "./lib.js";
+// Shared global event catalogue. One global occurrence is offered to multiple countries.
+import { q } from "./lib.js";
+import { GLOBAL_EVENT_LIBRARY, GLOBAL_EVENT_LIBRARY_SIZE, GLOBAL_EVENT_SEED_BATCH_SIZE } from "./global-event-library.js";
 
 const MAX_USES_PER_COUNTRY = 10;
-const CATALOG_TTL_DAYS = 90;
-const BATCH_SIZE = 6;
 const clean = (value, max) => String(value ?? "").replace(/@everyone|@here/g, "").replace(/<@!?(\d+)>/g, "").trim().slice(0, max);
 const countryKey = (country, code) => clean(country || code, 100).normalize("NFKC").toLocaleLowerCase("en-US") || String(code).toLowerCase();
+let seedPromise = null;
+let seedReady = false;
+const occurrenceCache = new Map();
 
-function normalizeEvent(raw) {
-  if (!raw || typeof raw !== "object") return null;
-  const category = clean(raw.category || "economic", 40).toLowerCase().replace(/[^a-z0-9_-]/g, "") || "economic";
-  const title = clean(raw.title, 110);
-  const body = clean(raw.body, 420);
-  let low = Number(raw.impact_min), high = Number(raw.impact_max);
-  if (!title || title.length < 8 || !body || body.length < 45 || !Number.isFinite(low) || !Number.isFinite(high)) return null;
-  low = clamp(low, -12, 12);
-  high = clamp(high, -12, 12);
-  if (low > high) [low, high] = [high, low];
-  if (low < 0 && high > 0) return null; // one event must have one coherent direction
-  if (Math.max(Math.abs(low), Math.abs(high)) < 1) return null;
-  const canonical = `${category}|${title.toLocaleLowerCase("th-TH")}|${body.toLocaleLowerCase("th-TH")}|${low.toFixed(1)}|${high.toFixed(1)}`;
-  const eventKey = crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 24);
-  return { eventKey, category, title, body, impactMin: low, impactMax: high };
+export async function seedGlobalEventLibrary() {
+  if (seedReady) return GLOBAL_EVENT_LIBRARY_SIZE;
+  if (seedPromise) return seedPromise;
+  seedPromise = (async () => {
+    const [state] = await q("select v from meta where k='global_event_library_seed_v1'");
+    const [count] = await q("select count(*) as n from global_event_library where active=1");
+    if (state?.v === "1" && Number(count?.n) >= GLOBAL_EVENT_LIBRARY_SIZE) {
+      seedReady = true;
+      return Number(count.n);
+    }
+    // 16 rows x 6 fields = 96 bindings, below Cloudflare D1 limit 100; seeding is restart-safe.
+    for (let start = 0; start < GLOBAL_EVENT_LIBRARY.length; start += GLOBAL_EVENT_SEED_BATCH_SIZE) {
+      const batch = GLOBAL_EVENT_LIBRARY.slice(start, start + GLOBAL_EVENT_SEED_BATCH_SIZE);
+      const values = batch.map(() => "(?,?,?,?,?,?,1,datetime('now'))").join(",");
+      const params = batch.flatMap(e => [e.eventKey, e.category, e.title, e.body, e.impactMin, e.impactMax]);
+      await q(`insert into global_event_library (event_key,category,title,body,impact_min,impact_max,active,created_at) values ${values}
+        on conflict(event_key) do update set active=1`, params);
+    }
+    await q("insert into meta(k,v) values('global_event_library_seed_v1','1') on conflict(k) do update set v='1'");
+    const [finalCount] = await q("select count(*) as n from global_event_library where active=1");
+    if (Number(finalCount?.n) < GLOBAL_EVENT_LIBRARY_SIZE) throw new Error(`คลัง Global Event ไม่ครบ: ${finalCount?.n || 0}/${GLOBAL_EVENT_LIBRARY_SIZE}`);
+    seedReady = true;
+    console.info(`[RP-BANK] Global event library ready: ${finalCount.n} concepts`);
+    return Number(finalCount.n);
+  })().finally(() => { seedPromise = null; });
+  return seedPromise;
 }
 
-async function generateCatalog(country, code) {
-  const recent = await q("select title,body from event_catalog order by created_at desc limit 100");
-  const recentText = recent.map(x => `- ${x.title}: ${String(x.body || "").slice(0, 100)}`).join("\n").slice(0, 9000);
-  const prompt = `คุณเป็นบรรณาธิการเหตุการณ์เศรษฐกิจสำหรับโลก roleplay สมมติ สร้างคลังเหตุการณ์ใหม่จำนวน ${BATCH_SIZE} รายการ เพื่อนำไปเสนอให้ประเทศต่าง ๆ ยอมรับ
-
-ข้อกำหนดสำคัญ:
-- ทุกเหตุการณ์ต้องเป็นแนวคิดใหม่ ไม่คัดลอก ไม่เปลี่ยนคำเพียงเล็กน้อยจากรายการเก่าด้านล่าง
-- ห้ามอ้างว่าเป็นข่าวจริงหรืออ้างเหตุการณ์จริงในประเทศจริง เป็นสถานการณ์สมมติที่สมเหตุสมผลในโลก roleplay
-- ใช้ภาษาไทยทางการ เนื้อหาแต่ละเหตุการณ์ต้องมีต้นเหตุ กลไกเศรษฐกิจ และผลต่อประเทศที่ได้รับผล
-- ห้ามระบุชื่อประเทศหรือรหัสสกุลเงินตายตัว ให้ใช้คำกลาง เช่น "{COUNTRY}" หรือ "ประเทศเป้าหมาย" เพื่อให้ระบบนำไปปรับตามประเทศภายหลัง
-- หลากหลายหัวข้อ เช่น การค้า การผลิต การลงทุน ภาคบริการ การเงิน พลังงาน โครงสร้างพื้นฐาน นโยบายรัฐ ภัยพิบัติ และความเสี่ยงระบบ
-- ผลกระทบเป็นร้อยละ: ค่า impact_min และ impact_max ต้องเป็นเครื่องหมายเดียวกันทั้งคู่ อยู่ในช่วง -12 ถึง +12 และมีขนาดอย่างน้อย 1 จุด; บวกหมายถึงแรงหนุนค่าเงิน ลบหมายถึงแรงกดดันค่าเงิน
-- title 8-110 ตัวอักษร และ body 45-420 ตัวอักษร
-- ห้ามใส่ markdown, emoji, mentions หรือคำอธิบายอื่นนอก JSON
-
-บริบทประเทศตัวอย่างสำหรับการปรับใช้ภายหลัง: ${clean(country, 100)} (${clean(code, 3)})
-
-เหตุการณ์ที่มีอยู่แล้ว ห้ามสร้างซ้ำ:
-${recentText || "(ยังไม่มี)"}
-
-ตอบเป็น JSON object เท่านั้น รูปแบบ: {"events":[{"category":"trade|investment|industry|policy|finance|energy|services|infrastructure|disaster|other","title":"...","body":"...","impact_min":-6.0,"impact_max":-2.0}]}`;
-  const response = await askAI(prompt, true);
-  const list = Array.isArray(response?.events) ? response.events : [];
-  let inserted = 0;
-  for (const raw of list.slice(0, BATCH_SIZE * 2)) {
-    const event = normalizeEvent(raw);
-    if (!event) continue;
-    const added = await q(`insert or ignore into event_catalog
-      (event_key,category,title,body,impact_min,impact_max,active,expires_at,created_at)
-      values (?,?,?,?,?,?,1,datetime('now','+${CATALOG_TTL_DAYS} day'),datetime('now'))
-      returning event_key`,
-      [event.eventKey, event.category, event.title, event.body, event.impactMin, event.impactMax]);
-    // Count only truly new concepts. Existing hashes must never masquerade as a refreshed catalogue.
-    if (added.length) inserted++;
+/**
+ * Create exactly one shared incident per two-hour slot. The unique slot key and
+ * INSERT OR IGNORE ensure simultaneous workers cannot create different incidents
+ * for the same slot. The returned row is the canonical global identity.
+ */
+export async function ensureGlobalEventOccurrence(slotKey) {
+  if (!slotKey) throw new Error("ต้องระบุ slot key สำหรับ Global Event");
+  const cacheKey = String(slotKey);
+  if (occurrenceCache.has(cacheKey)) return occurrenceCache.get(cacheKey);
+  await seedGlobalEventLibrary();
+  const inserted = await q(`insert or ignore into global_event_occurrences
+      (slot_key,event_key,category,title,body,impact_min,impact_max,created_at)
+    select ?,l.event_key,l.category,l.title,l.body,l.impact_min,l.impact_max,datetime('now')
+    from global_event_library l
+    left join global_event_catalog_usage u on u.event_key=l.event_key
+    where l.active=1
+    order by coalesce(u.use_count,0) asc, coalesce(u.last_used_at,'1970-01-01') asc, l.event_key asc
+    limit 1 returning id,event_key`, [String(slotKey)]);
+  if (inserted.length) {
+    await q(`insert into global_event_catalog_usage(event_key,use_count,last_used_at) values(?,1,datetime('now'))
+      on conflict(event_key) do update set use_count=global_event_catalog_usage.use_count+1,last_used_at=datetime('now')`, [inserted[0].event_key]);
   }
-  if (!inserted) throw new Error("AI ไม่สามารถสร้างเหตุการณ์ใหม่ที่ผ่านการตรวจสอบความซ้ำได้");
-  console.info(`[RP-BANK] AI event catalogue refreshed: ${inserted} concepts`);
-  return inserted;
+  const [occurrence] = await q("select * from global_event_occurrences where slot_key=? limit 1", [String(slotKey)]);
+  if (!occurrence) throw new Error("ไม่สามารถสร้างหรืออ่าน Global Event ประจำรอบได้");
+  const result = {
+    id: Number(occurrence.id), slotKey: occurrence.slot_key, eventKey: occurrence.event_key,
+    category: occurrence.category, title: occurrence.title, body: occurrence.body,
+    impactMin: Number(occurrence.impact_min), impactMax: Number(occurrence.impact_max),
+    createdAt: occurrence.created_at
+  };
+  occurrenceCache.set(cacheKey, result);
+  while (occurrenceCache.size > 8) occurrenceCache.delete(occurrenceCache.keys().next().value);
+  return result;
 }
 
-async function findAvailable(country, code) {
+export async function reserveGeneratedEvent(country, code, occurrence) {
+  if (!occurrence?.eventKey || !Number(occurrence.id)) throw new Error("ไม่พบ Global Event กลางสำหรับข้อเสนอนี้");
   const key = countryKey(country, code);
-  const [event] = await q(`select e.* from event_catalog e
-    left join event_catalog_usage u on u.event_key=e.event_key and u.country_key=?
-    where e.active=1 and e.expires_at>datetime('now') and coalesce(u.use_count,0) < ?
-    order by coalesce(u.use_count,0) asc, e.created_at asc, e.event_key asc limit 1`, [key, MAX_USES_PER_COUNTRY]);
-  return event ? { ...event, countryKey: key } : null;
-}
-
-export async function reserveGeneratedEvent(country, code) {
-  await q("update event_catalog set active=0 where active=1 and expires_at<=datetime('now')");
-  let event = await findAvailable(country, code);
-  if (!event) {
-    await generateCatalog(country, code);
-    event = await findAvailable(country, code);
-  }
-  if (!event) throw new Error("ไม่มีเหตุการณ์ AI ที่ยังใช้งานได้สำหรับประเทศนี้");
-
-  // Atomic quota claim protects the 10-use cap if multiple bot workers are running.
+  const [event] = await q("select * from global_event_library where event_key=? and active=1", [occurrence.eventKey]);
+  if (!event) throw new Error("Global Event ต้นฉบับไม่อยู่ในคลังแล้ว");
   const claimed = await q(`insert into event_catalog_usage (event_key,country_key,use_count,last_used_at)
     values (?,?,1,datetime('now'))
     on conflict(event_key,country_key) do update set
       use_count=event_catalog_usage.use_count+1,last_used_at=datetime('now')
-    where event_catalog_usage.use_count < ?
-    returning use_count`, [event.event_key, event.countryKey, MAX_USES_PER_COUNTRY]);
-  if (!claimed.length) {
-    const next = await findAvailable(country, code);
-    if (!next || next.event_key === event.event_key) throw new Error("โควตาการใช้เหตุการณ์เต็มแล้ว กรุณาสร้างคลังเหตุการณ์ใหม่");
-    const retry = await q(`insert into event_catalog_usage (event_key,country_key,use_count,last_used_at)
-      values (?,?,1,datetime('now'))
-      on conflict(event_key,country_key) do update set
-        use_count=event_catalog_usage.use_count+1,last_used_at=datetime('now')
-      where event_catalog_usage.use_count < ? returning use_count`, [next.event_key, next.countryKey, MAX_USES_PER_COUNTRY]);
-    if (!retry.length) throw new Error("ไม่สามารถจองโควตาเหตุการณ์ได้");
-    event = next;
-    event.useCount = Number(retry[0].use_count);
-  } else event.useCount = Number(claimed[0].use_count);
-
+    where event_catalog_usage.use_count < ? returning use_count`, [event.event_key, key, MAX_USES_PER_COUNTRY]);
+  if (!claimed.length) throw new Error(`ประเทศนี้ใช้ข้อเสนอเหตุการณ์นี้ครบโควตา ${MAX_USES_PER_COUNTRY} ครั้งแล้ว`);
   return {
     eventKey: event.event_key,
-    type: `ai:${event.event_key}`,
+    globalEventId: Number(occurrence.id),
+    type: `global:${Number(occurrence.id)}`,
     category: event.category,
     title: event.title,
-    body: event.body.replaceAll("{COUNTRY}", clean(country || code, 100)).replaceAll("ประเทศเป้าหมาย", clean(country || code, 100)),
+    body: event.body,
     impactMin: Number(event.impact_min),
     impactMax: Number(event.impact_max),
-    countryKey: event.countryKey,
-    useCount: event.useCount,
-    maxUses: MAX_USES_PER_COUNTRY,
+    countryKey: key,
+    useCount: Number(claimed[0].use_count),
+    maxUses: MAX_USES_PER_COUNTRY
   };
 }
 
@@ -123,4 +104,4 @@ export async function releaseGeneratedEvent(eventKey, key) {
     where event_key=? and country_key=?`, [eventKey, key]);
 }
 
-export const _eventCatalogTest = { normalizeEvent, countryKey, MAX_USES_PER_COUNTRY };
+export const _eventCatalogTest = { countryKey, MAX_USES_PER_COUNTRY, GLOBAL_EVENT_LIBRARY_SIZE };

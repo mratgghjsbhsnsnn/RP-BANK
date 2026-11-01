@@ -190,15 +190,38 @@ async function deepAnalysis(u, ctxd, sig, aiState) {
   let contagion = "";
   for (let k = 0; k < ctxd.basketRows.length; k += 10) {
     await pause();
-    const o = await askAI(pMembers(u, { ...ctxd, chunk: ctxd.basketRows.slice(k, k + 10) }));
+    const memberChunk = ctxd.basketRows.slice(k, k + 10);
+    const expectedCountries = new Set(memberChunk.map(row => String(row.country || "").trim()));
+    const o = await askAI(pMembers(u, { ...ctxd, chunk: memberChunk }), true,
+      value => !!value && typeof value === "object" && Array.isArray(value.members) &&
+        value.members.length === memberChunk.length &&
+        value.members.every(member => member && expectedCountries.has(String(member.country || "").trim()) &&
+          Number.isFinite(Number(member.stress)) && Number(member.stress) >= 0 && Number(member.stress) <= 1 &&
+          Number.isFinite(Number(member.exit_risk)) && Number(member.exit_risk) >= 0 && Number(member.exit_risk) <= 1 &&
+          ["negative", "neutral", "positive"].includes(String(member.effect)) && typeof member.note === "string"),
+      "วิเคราะห์สมาชิกสหภาพ");
     members.push(...(Array.isArray(o.members) ? o.members : []));
     if (o.contagion && o.contagion !== "-") contagion = String(o.contagion).slice(0, 200);
   }
   const d = { ...ctxd, members, lines: sig.lines, rlines: sig.rlines, coh: sig.cohR == null ? null : +sig.cohR.toFixed(2), part: sig.part, quorumMet: sig.quorumMet, outside: sig.outside, nMsg: sig.nMsg };
   await pause();
-  const B = await askAI(pSynth(u, d));
+  const B = await askAI(pSynth(u, d), true,
+    value => !!value && typeof value === "object" && Number.isFinite(Number(value.change_pct)) &&
+      ["none", "minor", "moderate", "major", "severe", "collapse"].includes(String(value.severity)) &&
+      Number.isFinite(Number(value.confidence)) && Number(value.confidence) >= 0 && Number(value.confidence) <= 1 &&
+      Array.isArray(value.factors) && (Math.abs(Number(value.change_pct)) <= 0.005 || value.factors.length > 0) &&
+      typeof value.reason === "string" && value.reason.trim().length > 0 &&
+      typeof value.analysis === "string" && value.analysis.trim().length >= 40 &&
+      typeof value.outlook === "string" && value.outlook.trim().length >= 2,
+    "สังเคราะห์ผลกระทบสหภาพ");
   let C = null;
-  try { await pause(); C = await askAI(pCritic(u, d, B)); } catch (e) { console.error("critic:", e.message); }
+  try { await pause(); C = await askAI(pCritic(u, d, B), true,
+    value => !!value && typeof value === "object" &&
+      ["agree", "reduce", "increase", "reverse"].includes(String(value.verdict)) &&
+      Number.isFinite(Number(value.adjusted_change_pct)) && Number.isFinite(Number(value.confidence)) &&
+      Number(value.confidence) >= 0 && Number(value.confidence) <= 1 &&
+      Array.isArray(value.objections) && value.objections.every(item => typeof item === "string"), "ตรวจสอบผลสังเคราะห์สหภาพ");
+  } catch (e) { console.error("critic:", e.message); }
   return { B, C, members, contagion };
 }
 

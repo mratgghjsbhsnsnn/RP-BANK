@@ -1,6 +1,7 @@
 // ตัวช่วยที่ใช้ร่วมกันระหว่าง index.js และโมดูลอื่น (ฐานข้อมูล D1 กราฟ AI และการคำนวณอัตรา)
 import { AsyncLocalStorage } from "node:async_hooks";
 import { applyEconomicMateriality } from "./economic-scoring.js";
+import { createAIFallback } from "./ai-fallback.js";
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, PermissionFlagsBits } from "discord.js";
 
 const guildScope = new AsyncLocalStorage();
@@ -240,88 +241,18 @@ const histPts = async (code, n = 30) =>
   (await q("select rate,reason,detail,created_at from rate_history where code=? order by id desc limit ?", [code, n])).reverse();
 
 
-// ================= Groq AI =================
-
+// ================= AI Provider Failover =================
+// Every AI task uses the same ordered failover chain. A provider is considered
+// successful only when its response is complete, valid JSON, and matches the
+// task-specific schema supplied by the caller.
 const GROQ_MODEL = "openai/gpt-oss-120b";
-console.info(`[RP-BANK] Groq model configured: ${GROQ_MODEL}`);
-
-// ดึง JSON จากข้อความของโมเดล ทนต่อ code fence ข้อความนำ/ท้าย และการตอบเป็น array
-function parseModelJSON(raw) {
-  const t = String(raw).trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
-  try { return JSON.parse(t); } catch {}
-  const a = t.indexOf("{"), b = t.indexOf("[");
-  const start = a < 0 ? b : b < 0 ? a : Math.min(a, b);
-  if (start < 0) throw new Error("Groq: ตอบกลับไม่ใช่ JSON " + t.slice(0, 120));
-  const close = t[start] === "{" ? "}" : "]";
-  const end = t.lastIndexOf(close);
-  if (end <= start) throw new Error("Groq: JSON ไม่สมบูรณ์ " + t.slice(0, 120));
-  return JSON.parse(t.slice(start, end + 1));
-}
-
-async function askAI(prompt, json = true) {
-  let err;
-
-  for (let t = 0; t < 2; t++) {
-    try {
-      const r = await fetch(
-        "https://api.groq.com/openai/v1/chat/completions",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${E.GROQ_API_KEY}`
-          },
-          body: JSON.stringify({
-            model: GROQ_MODEL,
-            messages: [{ role: "user", content: prompt }],
-            // โมเดล reasoning ใช้โควตา token ส่วนหนึ่งกับการคิด ถ้าน้อยไป JSON จะถูกตัดกลางคัน
-            max_completion_tokens: 8192,
-            reasoning_effort: "medium",
-            ...(json ? { response_format: { type: "json_object" } } : {})
-          }),
-          // Bound provider stalls so lease renewal/recovery can progress predictably.
-          signal: AbortSignal.timeout(60_000)
-        }
-      );
-
-      const j = await r.json().catch(() => ({}));
-
-      if (!r.ok) {
-        const detail = JSON.stringify(j.error || j).slice(0, 300);
-        const accessHint = [400, 403, 404].includes(r.status)
-          ? " ตรวจสอบว่า GROQ_API_KEY ถูกต้อง และบัญชี Groq เปิดใช้โมเดล openai/gpt-oss-120b ได้."
-          : "";
-        // 400 json_validate_failed = โมเดลสร้าง JSON ผิดรูปแบบครั้งนี้ ลองใหม่ได้ ไม่ใช่ปัญหาการตั้งค่า
-        const transient = r.status === 400 && /json_validate_failed|failed_generation/i.test(detail);
-        throw new Error(`Groq HTTP ${r.status}${transient ? " (retry)" : ""} (model: ${GROQ_MODEL}): ${detail}.${accessHint}`);
-      }
-
-      const choice = j.choices?.[0];
-      const raw = choice?.message?.content;
-
-      if (!raw) {
-        throw new Error("Groq: ไม่พบข้อความตอบกลับ (finish_reason=" + (choice?.finish_reason || "?") + ") " + JSON.stringify(j).slice(0, 200));
-      }
-      if (choice?.finish_reason === "length" && json) {
-        throw new Error("Groq: คำตอบถูกตัดเพราะยาวเกินโควตา token");
-      }
-
-      return json ? parseModelJSON(raw) : raw.trim();
-
-    } catch (e) {
-      err = e;
-
-      // Model/access/config errors do not improve by retrying; fail fast with the provider response.
-      if (/Groq HTTP (400|401|403|404)(?! \(retry\))/.test(String(e?.message || e))) throw e;
-
-      if (t < 1) {
-        await sleep(8000);
-      }
-    }
-  }
-
-  throw err;
-}
+const OPENROUTER_MODEL = "thinkingmachines/inkling:free";
+const GEMINI_MODEL = "gemini-3.8-flash";
+const requestAI = createAIFallback({ env: E });
+console.info(`[RP-BANK] AI primary: Groq/${GROQ_MODEL} · backup 1: OpenRouter/${OPENROUTER_MODEL} · backup 2: Gemini/${GEMINI_MODEL}`);
+console.info(`[RP-BANK] AI keys configured: Groq=${!!E.GROQ_API_KEY}, OpenRouter=${!!E.OPENROUTER_API_KEY}, Gemini=${!!(E.GEMINI_API_KEY || E.GOOGLE_API_KEY)}`);
+const askAI = (prompt, json = true, validate = null, task = "general") =>
+  requestAI(prompt, { json, validate, task });
 
 const promptIssues = (world, prev, catalog, roster, story, react) => `คุณคือนักวิเคราะห์ข่าวเศรษฐกิจ การเมือง การค้า และความขัดแย้งของโลกโรลเพลย์สมมติ งานนี้คือ "สกัดประเด็น" จากข้อมูลที่ระบบรวบรวม (ยังไม่ต้องกำหนดอัตราแลกเปลี่ยน) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
 
@@ -376,6 +307,10 @@ const promptBatch = (world, overview, rel, batch, acceptedEvents = []) => `ค�
 - severity: none (≤0.5%) | minor (≤5%) | moderate (≤15%) | major (≤40%) | severe (≤80%) | collapse (ล่มสลาย ลดได้ถึง 100%)
 - ประกาศของเจ้าของสกุลเงินเป็นแหล่งข้อมูลที่มีความน่าเชื่อถือสูง แต่สถานะเจ้าของไม่ใช่เหตุผลให้ผลทางเศรษฐกิจใหญ่ขึ้นโดยอัตโนมัติ ต้องประเมิน stage, scale, ช่องทาง FX และหลักฐานจริงเช่นเดียวกัน
 - เหตุการณ์ AWB ที่ยอมรับแล้วได้ปรับสกุลเงินต้นทางไปแล้ว ห้ามปรับซ้ำในสกุลต้นทาง แต่ต้องประเมินผลทางอ้อมต่อสกุลเงินอื่นจากการค้า อุปสงค์-อุปทาน และเงินทุนระหว่างประเทศ
+- รายการ AWB ที่มี global_event_id เดียวกันคือเหตุการณ์ระดับโลกเรื่องเดียวกัน แม้มีหลายประเทศกดยอมรับ ให้ถือเป็นเหตุการณ์เดียวในการประเมิน ไม่ใช่ข่าวหลายเรื่องหรือแรงกระแทกหลายชุด
+- accepted_sources แสดงประเทศ/สกุลเงินที่ยอมรับแล้วและผลตรงที่ถูกบันทึกไปแล้ว: ห้ามเพิ่มผลตรงซ้ำให้ source_codes เหล่านี้ แต่ให้ประเมินผลทางอ้อมต่อประเทศอื่นตามการพึ่งพาการค้า สินค้าโภคภัณฑ์ การขนส่ง เงินทุน ห่วงโซ่อุปทาน การท่องเที่ยว หรือบริการที่ระบุได้จริง
+- เหตุการณ์เดียวกันไม่จำเป็นต้องส่งผลต่อทุกประเทศหรือไปในทิศทางเดียวกัน หากประเทศหนึ่งเป็นผู้ส่งออกและอีกประเทศเป็นผู้นำเข้า ผลอาจต่างกันได้ แต่ต้องอธิบายช่องทางที่ตรวจสอบได้ ห้ามกระจายผลเท่ากันแบบอัตโนมัติ
+- factors ที่อ้างเหตุการณ์โลกต้องใส่ source_event_id ให้ตรงกับ accepted_sources ของประเทศต้นทางที่เกี่ยวข้อง และห้ามนับเหตุการณ์ global_event_id เดียวกันซ้ำเป็นหลายเหตุการณ์อิสระ
 - ข้อมูลอื่นให้ระบุ confidence (0 ถึง 1) = ความน่าเชื่อถือ × ความเกี่ยวข้อง × ผลกระทบจริง ระบบจะลดผลตามค่านี้
 - ปฏิกิริยาสนับสนุน/คัดค้านเป็นหลักฐานประกอบ ไม่ใช่การรับรอง ห้ามให้อัตราเปลี่ยนเพราะจำนวนปฏิกิริยาเพียงอย่างเดียว
 - สกุลเงินที่ไม่ได้รับผลกระทบ ให้ระบุ none และ 0 ห้ามสร้างเหตุการณ์หรือเหตุผลขึ้นเอง

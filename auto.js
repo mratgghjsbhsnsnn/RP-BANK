@@ -6,6 +6,7 @@ import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, routeMe
 import { ROUTES } from "./community.js";
 import { autoSyncAll as syncAutoRoles } from "./roles.js";
 import { checkAlerts as checkAutoAlerts } from "./admin.js";
+import { groupAcceptedGlobalEvents } from "./global-event-library.js";
 
 const routeChoices = ROUTES.map(r => ({ name: r.name, value: r.key }));
 const routeMap = new Map(ROUTES.map(r => [r.key, r]));
@@ -301,8 +302,14 @@ async function boardPayload(routeKey, layout = "detailed") {
     const issues = completed ? safeJSON(r?.issues, []) : [];
     const list = (Array.isArray(issues) ? issues : []).slice(0, compact ? 4 : 10);
     const text = list.map(x => `**${clean(x.headline || x.title || "ประเด็นเศรษฐกิจ", 120)}**\n${clean(x.detail || x.support || "", 240)}\nกระทบ: ${(Array.isArray(x.affected) ? x.affected : []).join(", ") || "ติดตามภาพรวม"}`).join("\n\n");
-    const accepted = completed && r?.id ? await q("select code,title,body,impact from awb_events where status='accepted' and cross_effect_run_id=? order by id desc limit 5", [r.id]) : [];
-    const eventText = accepted.map(x => `**เหตุการณ์ที่ได้รับการยอมรับ · ${clean(x.code, 3)} · ${clean(x.title, 120)}**\n${clean(x.body, 220)}\nผลโดยตรง ${sgn(x.impact)} (ปรับเข้าสู่อัตราต้นทางแล้ว)`).join("\n\n");
+    const accepted = completed && r?.id ? await q("select code,title,body,impact,global_event_id from awb_events where status='accepted' and cross_effect_run_id=? order by id desc limit 5", [r.id]) : [];
+    const eventText = groupAcceptedGlobalEvents(accepted.map(x => ({
+      source_event_id: x.id, global_event_id: x.global_event_id, source_code: x.code,
+      title: x.title, detail: x.body, impact_already_applied_pct: x.impact
+    }))).map(group => {
+      const sources = group.accepted_sources.map(source => `${source.source_code} ${sgn(source.impact_already_applied_pct)}`).join(", ");
+      return `**เหตุการณ์โลก #${group.global_event_id || "เดิม"} · ${clean(group.title, 120)}**\nประเทศที่ยอมรับ: ${sources}\n${clean(group.detail, 220)}\nผลตรงถูกบันทึกในสกุลเงินต้นทางแล้ว`;
+    }).join("\n\n");
     const parts = [text, eventText].filter(Boolean);
     const body = parts.length ? parts.join("\n\n") : (r
       ? completed
@@ -324,8 +331,18 @@ async function boardPayload(routeKey, layout = "detailed") {
     return { embeds: [baseEmbed("สถานการณ์โลกและเสถียรภาพทางเศรษฐกิจ", `${clean(world || "ยังไม่มีบทสรุปสถานการณ์โลก", 1200)}\n\n**ประเด็นที่ยังส่งผลต่อเนื่อง**\n${shockText || "ไม่มีประเด็นที่ยังส่งผลต่อเนื่อง"}`, COL.gold)] };
   }
   if (routeKey === "economic_events") {
-    const rs = await q("select code,title,body,impact,status,created_at from awb_events order by id desc limit ?", [compact ? 6 : 12]);
-    return { embeds: [baseEmbed("เหตุการณ์ทางเศรษฐกิจ", rs.map(x => `**${x.code} · ${clean(x.title, 100)}**\n${clean(x.body, 180)}\nผลกระทบ ${sgn(x.impact)} · ${clean(x.status, 30)} · ${dateText(x.created_at)}`).join("\n\n") || "ยังไม่มีเหตุการณ์", COL.gold)] };
+    const rs = await q("select id,code,title,body,impact,status,created_at,global_event_id from awb_events order by id desc limit ?", [compact ? 6 : 12]);
+    const groups = new Map();
+    for (const x of rs) {
+      const key = x.global_event_id ? `global:${x.global_event_id}` : `legacy:${x.id}`;
+      if (!groups.has(key)) groups.set(key, { id: x.global_event_id || null, title: x.title, body: x.body, created_at: x.created_at, rows: [] });
+      groups.get(key).rows.push(x);
+    }
+    const lines = [...groups.values()].map(group => {
+      const sources = group.rows.map(x => `${x.code} ${sgn(x.impact)} · ${clean(x.status, 24)}`).join(", ");
+      return `**🌐 #${group.id || "เดิม"} · ${clean(group.title, 100)}**\n${clean(group.body, 180)}\n${sources} · ${dateText(group.created_at)}`;
+    }).join("\n\n");
+    return { embeds: [baseEmbed("เหตุการณ์ทางเศรษฐกิจ", lines || "ยังไม่มีเหตุการณ์", COL.gold)] };
   }
   if (routeKey === "countries") {
     const rs = await q("select country,count(*) as n,group_concat(code, ', ') as codes from currencies where country is not null and country<>'' and coalesce(kind,'rp') in ('rp','union') group by country order by country limit ?", [compact ? 15 : 30]);

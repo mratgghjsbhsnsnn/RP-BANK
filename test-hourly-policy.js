@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { ANALYSIS_INTERVAL_HOURS, ANALYSIS_BATCH_SIZE, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN, MAX_MESSAGES_PER_SOURCE, MAX_MESSAGES_PER_RUN, analysisSlotKey, chunkCurrencies, takePerKey } from "./analysis-policy.js";
+import { ANALYSIS_INTERVAL_HOURS, ANALYSIS_BATCH_SIZE, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN, MAX_MESSAGES_PER_SOURCE, MAX_MESSAGES_PER_RUN, MAX_GLOBAL_EVENT_OFFERS_PER_TICK, analysisSlotKey, chunkCurrencies, takePerKey } from "./analysis-policy.js";
 
 const index = await readFile(new URL("./index.js", import.meta.url), "utf8");
 const policy = await readFile(new URL("./analysis-policy.js", import.meta.url), "utf8");
@@ -11,6 +11,7 @@ assert.equal(MAX_ACCEPTED_EVENTS_PER_CURRENCY, 12);
 assert.equal(MAX_ACCEPTED_EVENTS_PER_RUN, 48);
 assert.equal(MAX_MESSAGES_PER_SOURCE, 12);
 assert.equal(MAX_MESSAGES_PER_RUN, 120);
+assert.equal(MAX_GLOBAL_EVENT_OFFERS_PER_TICK, 6);
 assert.equal(analysisSlotKey(new Date("2026-11-01T04:59:00Z"), "Asia/Bangkok"), "b:2026-11-01:10");
 assert.equal(analysisSlotKey(new Date("2026-11-01T05:00:00Z"), "Asia/Bangkok"), "b:2026-11-01:12");
 assert.deepEqual(chunkCurrencies(Array.from({ length: 27 }, (_, i) => i)), [
@@ -36,6 +37,9 @@ assert.match(index, /MAX_MESSAGES_PER_SOURCE/);
 assert.match(index, /MAX_ACCEPTED_EVENTS_PER_RUN/);
 assert.match(index, /if \(localQueue\.active > 0 \|\| localQueue\.pending > 0 \|\| externalLeaseActive\)/);
 assert.match(index, /cron\.schedule\("10 \*\/2 \* \* \*", tickEvents/);
+assert.match(index, /ensureGlobalEventOccurrence\(analysisSlotKey\(new Date\(\), TZN\)\)/);
+assert.match(index, /selectGlobalEventRecipients\(notificationReady, occurrence.id, MAX_GLOBAL_EVENT_OFFERS_PER_TICK\)/);
+assert.match(index, /createOffer\(c, null, occurrence\)/);
 assert.doesNotMatch(index, /setTimeout\(tickEvents,\s*90000\)/);
 assert.match(index, /oldReactionParents/);
 assert.match(index, /contextOnly: true/);

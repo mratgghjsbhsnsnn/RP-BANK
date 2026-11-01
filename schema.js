@@ -361,6 +361,36 @@ export const SCHEMA = [
      primary key(event_key,country_key)
    );`,
   `create index if not exists ix_event_catalog_usage_country on event_catalog_usage(country_key,use_count);`,
+  // Shared world incidents: one canonical occurrence per two-hour slot, reused by country offers.
+  `create table if not exists global_event_library (
+     event_key text primary key,
+     category text not null,
+     title text not null,
+     body text not null,
+     impact_min real not null,
+     impact_max real not null,
+     active integer not null default 1,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_global_event_library_active on global_event_library(active,event_key);`,
+  `create table if not exists global_event_catalog_usage (
+     event_key text primary key,
+     use_count integer not null default 0,
+     last_used_at text
+   );`,
+  `create table if not exists global_event_occurrences (
+     id integer primary key autoincrement,
+     slot_key text not null unique,
+     event_key text not null,
+     category text not null,
+     title text not null,
+     body text not null,
+     impact_min real not null,
+     impact_max real not null,
+     cross_effect_run_id integer,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_global_event_occurrences_created on global_event_occurrences(created_at);`,
 
 ];
 
@@ -396,6 +426,10 @@ export async function ensureSchema() {
   // Track which accepted owner events have already been evaluated for cross-border effects.
   const awbCols = new Set((await q("select name from pragma_table_info('awb_events')")).map(x => x.name));
   if (awbCols.size && !awbCols.has("cross_effect_run_id")) await q("alter table awb_events add column cross_effect_run_id integer");
+  if (awbCols.size && !awbCols.has("global_event_id")) await q("alter table awb_events add column global_event_id integer");
+  if (awbCols.size) await q("create index if not exists ix_awb_global_event on awb_events(global_event_id,status)");
+  const globalOccurrenceCols = new Set((await q("select name from pragma_table_info('global_event_occurrences')")).map(x => x.name));
+  if (globalOccurrenceCols.size && !globalOccurrenceCols.has("cross_effect_run_id")) await q("alter table global_event_occurrences add column cross_effect_run_id integer");
   // Additive migrations: keep every existing support/feedback row and its status.
   const supportCols = new Set((await q("select name from pragma_table_info('support_tickets')")).map(x => x.name));
   if (!supportCols.has("guild_id")) await q("alter table support_tickets add column guild_id text");

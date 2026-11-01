@@ -178,9 +178,29 @@ export function applyEconomicMateriality(changePct, factors = [], issues = [], a
   const byId = new Map((issues || []).map(x => [Number(x.id), x]));
   const byEventId = new Map((acceptedEvents || []).map(e => [Number(e.source_event_id), ({
     headline: e.title, detail: e.detail, kind: 'event', accepted_event: true,
+    global_event_id: Number(e.global_event_id) || null,
     stage: 'realized', scale: 'small', scope: 'bilateral', flow_evidence: 'observed', fx_channels: []
   })]));
-  const scored = factors.map(f => {
+  // A shared world incident may have been accepted by several source countries.
+  // Keep only the strongest factor for a given Global Event ID so one incident
+  // cannot be multiplied merely because several countries accepted it.
+  const uniqueFactors = [];
+  const globalFactorIndex = new Map();
+  for (const factor of factors) {
+    const event = byEventId.get(Number(factor.source_event_id));
+    const globalId = Number(event?.global_event_id) || 0;
+    if (!globalId) { uniqueFactors.push(factor); continue; }
+    if (!globalFactorIndex.has(globalId)) {
+      globalFactorIndex.set(globalId, uniqueFactors.length);
+      uniqueFactors.push(factor);
+      continue;
+    }
+    const at = globalFactorIndex.get(globalId);
+    const current = uniqueFactors[at];
+    const strength = x => Math.abs(Number(x.effect_pct) || 0) * Math.max(0.05, Number(x.weight) || 0.05);
+    if (strength(factor) > strength(current)) uniqueFactors[at] = factor;
+  }
+  const scored = uniqueFactors.map(f => {
     const issue = byId.get(Number(f.issue_id)) || byEventId.get(Number(f.source_event_id)) || {};
     const materiality = scoreEconomicMateriality(issue, f);
     const proposedEffect = Number(f.effect_pct) || 0;
@@ -193,7 +213,11 @@ export function applyEconomicMateriality(changePct, factors = [], issues = [], a
   const weighted = scored.map(f => ({ weight: Math.max(0.05, Math.abs(Number(f.proposed_effect_pct) || 0) * Math.max(0.05, Number(f.weight) || 0.05)), score: f._score }));
   const denominator = weighted.reduce((n, x) => n + x.weight, 0) || 1;
   const average = weighted.reduce((n, x) => n + x.weight * x.score, 0) / denominator;
-  const raw = Number(changePct) || 0;
+  const globalEffectSum = list => list.reduce((sum, f) => {
+    const event = byEventId.get(Number(f.source_event_id));
+    return sum + (Number(event?.global_event_id) ? Number(f.effect_pct) || 0 : 0);
+  }, 0);
+  const raw = (Number(changePct) || 0) + globalEffectSum(uniqueFactors) - globalEffectSum(factors);
   const adjusted = raw * average;
   return { changePct: Number(adjusted.toFixed(4)), score: Number((average * 100).toFixed(1)), factors: scored.map(({ _score, ...f }) => f) };
 }

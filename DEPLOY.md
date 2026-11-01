@@ -1,6 +1,20 @@
-# RP-BANK Discord Bot v2.8.6 — GPT-OSS 120B
+# RP-BANK Discord Bot v2.8.9 — Multi-AI Failover
 
 โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
+
+# RP-BANK Discord Bot v2.8.9 — Multi-AI Failover
+
+โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
+
+## อัปเดต v2.8.8: Shared Global Event System
+
+- เพิ่มคลังเหตุการณ์ระดับโลก 270 รายการ; ระบบจะติดตั้งคลังลง D1 อัตโนมัติเมื่อเริ่มบอต
+- ระบบอัตโนมัติส่งเหตุการณ์เดียวกัน (Global Event ID/ชื่อ/เนื้อหาเดียวกัน) ให้สูงสุด 6 ประเทศต่อรอบ 2 ชั่วโมง โดยหมุนเวียนประเทศและเว้นประเทศเดิมอย่างน้อย 5 วัน
+- ประเทศต้องกดยอมรับแยกกัน; ผลโดยตรงปรับเฉพาะสกุลเงินของผู้ยอมรับ และผลข้ามประเทศจะเข้ารอบวิเคราะห์ 2 ชั่วโมงถัดไป
+- AI รวมการยอมรับที่มี Global Event ID เดียวกันเป็นเหตุการณ์เดียว ป้องกันการนับซ้ำและไม่นำผลตรงไปปรับสกุลต้นทางซ้ำ พร้อมพิจารณาผลทางอ้อมตามความเชื่อมโยงทางเศรษฐกิจ
+- เพิ่มตาราง `global_event_library`, `global_event_catalog_usage`, `global_event_occurrences` และคอลัมน์ `awb_events.global_event_id` โดย migration แบบเพิ่มคอลัมน์/ตาราง ไม่ลบประวัติเดิม
+- Seed คลังด้วย batch 16 รายการ (96 bindings/statement) ต่ำกว่าขีดจำกัด Cloudflare D1 100 bound parameters/query
+- ไม่ต้องเพิ่ม Environment Variable หรือเปลี่ยน API Key
 
 ## อัปเดต v2.8.6: คิว 2 ชั่วโมงแบบจำกัดขนาด
 
@@ -27,11 +41,11 @@
 
 1. สำรอง Cloudflare D1 และโค้ดบอทเดิมก่อนอัปเดต
 2. อัปโหลด/แตก ZIP นี้ในโปรเจกต์หรือบริการโฮสต์บอทของคุณ โดยให้ `package.json` และ `index.js` อยู่ที่ root ของโปรเจกต์
-3. ตั้ง Environment Variables ในหน้าโฮสต์: `DISCORD_TOKEN`, `CF_ACCOUNT`, `CF_DB`, `CF_TOKEN`, `GROQ_API_KEY` (ไม่ต้องตั้ง `GUILD_ID` แล้ว)
+3. ตั้ง Environment Variables ในหน้าโฮสต์: `DISCORD_TOKEN`, `CF_ACCOUNT`, `CF_DB`, `CF_TOKEN`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY` (API สำรองสองตัวแนะนำให้ตั้งค่า; ไม่ต้องตั้ง `GUILD_ID` แล้ว)
 4. ตั้ง `CF_DB` เป็น Database ID ของ D1 ที่เว็บไซต์ใช้ด้วย (ดู `database_id` ใน ZIP เว็บไซต์ `wrangler.jsonc`)
 5. ติดตั้งและเริ่มระบบด้วย `npm install` และ `npm start`
 6. ตรวจ log การสร้าง/ย้าย schema และ `ซ่อมบัญชีเศรษฐกิจรุ่น 6` จากนั้นใช้ `/reconcile` ตรวจผล และ `/channels list` ตรวจการผูกช่อง Discord
-7. ตรวจนโยบายรอบ 2 ชั่วโมงด้วย `npm run test:policy`, คิวด้วย `npm run test:queue` และตรรกะเดิมด้วย `npm run test:scoring`; ไม่จำเป็นต้องรันคำสั่ง reset หรือแก้ D1
+7. ตรวจ AI failover ด้วย `npm run test:ai-fallback`, นโยบายรอบ 2 ชั่วโมงด้วย `npm run test:policy`, คิวด้วย `npm run test:queue`, และตรรกะเดิมด้วย `npm run test:scoring` กับ `npm run test:global-events`; ไม่จำเป็นต้องรันคำสั่ง reset หรือแก้ D1
 
 ## เชิญบอทเข้า Discord Server
 
@@ -58,28 +72,40 @@
 
 ข้อมูลเศรษฐกิจ/สกุลเงินเป็นข้อมูลกลางร่วมกันโดยตั้งใจ ส่วนช่องประกาศและกระดานเป็นข้อมูลแยกตาม Server หากเว็บไซต์และบอทใช้ D1 คนละ Database ID ข้อมูลข่าว/อัตราจะไม่ตรงกัน ต้องตรวจ `CF_DB` ให้ตรงกับ `database_id` ของเว็บไซต์
 
-## AI Configuration
+## AI Configuration (v2.8.9)
 
-- Provider: Groq API
-- Model: `openai/gpt-oss-120b`
-- API endpoint: `https://api.groq.com/openai/v1/chat/completions`
-- Required secret: `GROQ_API_KEY`
-- ชื่อโมเดลกำหนดไว้ใน `lib.js` ไม่ต้องตั้ง `GROQ_MODEL`
+เรียกตามลำดับ Groq → OpenRouter Inkling Free → Gemini 3.8 Flash:
 
+| ลำดับ | Provider / Model ID | Environment Secret |
+|---|---|---|
+| หลัก | `openai/gpt-oss-120b` ผ่าน Groq | `GROQ_API_KEY` |
+| สำรอง 1 | `thinkingmachines/inkling:free` ผ่าน OpenRouter | `OPENROUTER_API_KEY` |
+| สำรอง 2 | `gemini-3.8-flash` ผ่าน Gemini API | `GEMINI_API_KEY` หรือ `GOOGLE_API_KEY` |
 
-## ตรวจสอบโมเดลหลัง Deploy
+ระบบเปลี่ยน provider เมื่อ error, timeout, ถูก block, คำตอบว่าง/ถูกตัด, JSON เสีย หรือ schema ไม่ผ่าน โดยตรวจ schema ตามชนิดงานก่อนใช้ผลจริง หากผลถูกต้องตาม schema แล้วมีค่าเปลี่ยนแปลง 0% ถือเป็นผลวิเคราะห์ที่สำเร็จ ไม่เรียก backup ต่อ
 
-เมื่อเริ่มระบบ Log ต้องแสดงบรรทัดนี้:
+- Groq timeout: 60 วินาที; OpenRouter/Gemini: 75 วินาทีต่อราย
+- OpenRouter Inkling Free ไม่รองรับ `response_format`; ระบบบังคับ JSON ด้วย prompt และตรวจ schema ในโค้ด
+- ไม่ต้องตั้ง `GROQ_MODEL`, `OPENROUTER_MODEL` หรือ `GEMINI_MODEL` ชื่อโมเดลกำหนดไว้แล้ว
+- สำรอง API Key ต้องเก็บใน Environment/Secrets เท่านั้น ห้ามใส่ใน ZIP หรือ repository
+- หมายเหตุข้อมูล: OpenRouter แจ้งว่า Inkling Free สำหรับ agentic harnesses และบันทึก prompt/output เพื่อนำไปปรับปรุงโมเดล; ห้ามส่งข้อมูลลับหรือข้อมูลส่วนบุคคลไปยัง endpoint ฟรี
+
+## ตรวจสอบ AI หลัง Deploy
+
+เมื่อเริ่มระบบ Log ต้องแสดงลำดับ provider และสถานะว่าตั้งค่า Key สำรองหรือไม่ เช่น:
 
 ```text
-[RP-BANK] Groq model configured: openai/gpt-oss-120b
+[RP-BANK] AI primary: Groq/openai/gpt-oss-120b · backup 1: OpenRouter/thinkingmachines/inkling:free · backup 2: Gemini/gemini-3.8-flash
+[RP-BANK] AI keys configured: Groq=true, OpenRouter=true, Gemini=true
 ```
+
+เมื่อ provider ล้มเหลว Log จะแสดงสาเหตุที่ถูกตัดความยาวแล้ว และแจ้ง provider สำรองที่ตอบแทนได้ ห้ามบันทึก API Key ลง Log
 
 หากยังพบ `llama-3.3-70b-versatile` ในข้อผิดพลาด หรือไม่มีบรรทัด Log ข้างต้น แสดงว่าโฮสต์กำลังรัน Source/Commit เก่า ให้แทนที่ไฟล์โปรเจกต์ด้วยรุ่นนี้และ Deploy Commit ล่าสุดของ Branch ที่บริการใช้งานอยู่ หากยังไม่เปลี่ยน ให้สั่ง Clear build cache แล้ว Deploy ใหม่ ตรวจสอบด้วยว่า Log ระบุโมเดลตามบรรทัดข้างต้น
 
 ## Environment Variables
 
-จำเป็น: `DISCORD_TOKEN`, `CF_ACCOUNT`, `CF_DB`, `CF_TOKEN`, `GROQ_API_KEY`
+จำเป็น: `DISCORD_TOKEN`, `CF_ACCOUNT`, `CF_DB`, `CF_TOKEN`, `GROQ_API_KEY`; แนะนำให้ตั้ง `OPENROUTER_API_KEY` และ `GEMINI_API_KEY` เพื่อให้มี AI สำรองครบสองชั้น
 
 เลิกใช้ `GUILD_ID` แล้ว บอทจะลงทะเบียนคำสั่งแยกในทุก Server ที่ติดตั้งบอทโดยอัตโนมัติ หาก Render มีตัวแปร `GUILD_ID` เดิมอยู่ สามารถลบออกได้หรือปล่อยไว้ก็ได้ เพราะรุ่นนี้ไม่อ่านค่านั้น
 
@@ -103,7 +129,7 @@
 - ติดตั้งแผงเช็กค่าเงินด้วย `/market-panel setup` ในช่องอัตราแลกเปลี่ยน
 - ติดตั้งแผง Ticket/ข้อเสนอแนะด้วย `/service-panel setup type:support` และ `/service-panel setup type:feedback`
 - Ticket สร้าง Private Thread; ให้สิทธิ์บอท `Create Private Threads`, `Send Messages in Threads` และ `Manage Threads` ในช่องบริการ
-- ไม่ต้องเพิ่ม Environment Variable ใหม่ ใช้ `GROQ_API_KEY` และ Cloudflare D1 ชุดเดิม
+- ใช้ AI failover ตามหัวข้อ AI Configuration ด้านบน; `GROQ_API_KEY` เป็นตัวหลักและ API สำรองใช้ `OPENROUTER_API_KEY` / `GEMINI_API_KEY`
 
 
 ### ตรวจสอบหลัง Deploy v2.5.1
@@ -115,4 +141,4 @@
 5. เปิด Auto รวมด้วย `/auto global enabled:true` และตั้งค่า route ตามต้องการ; กระดานทุกหมวดจะซิงก์ทันทีเมื่อข้อมูลต้นทางเปลี่ยน ไม่จำกัดแค่ `rates`/`market` และมีตัวตรวจ fingerprint ทุก 30 วินาทีเป็น fallback สำหรับ D1 ที่ถูกแก้จากภายนอก ส่วน delivery แบบ `alert` จะส่งเมื่อข้อมูลต่างจากครั้งก่อน
 6. ตรวจ log ว่าไม่มี `tickVolatility` หรือ forecast tick ที่ยังรอใช้งาน และตรวจ `/analyze` ว่าแสดงจำนวนคิว/ชุดที่เหลือ
 
-ไม่มี Environment Variable ใหม่ที่ต้องเพิ่ม ใช้ `GROQ_API_KEY`, Cloudflare D1 และค่าตั้งต้นเดิม
+v2.8.9 เพิ่ม `OPENROUTER_API_KEY` และ `GEMINI_API_KEY` สำหรับ AI สำรอง; `GROQ_API_KEY` ยังเป็น AI หลักและคง Cloudflare D1 ชุดเดิม

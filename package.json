@@ -1,6 +1,6 @@
 {
   "name": "rp-bank-bot",
-  "version": "2.8.6",
+  "version": "2.8.9",
   "type": "module",
   "scripts": {
     "start": "node index.js",
@@ -8,7 +8,9 @@
     "test:charts": "node test-chart-url.js",
     "test:queue": "node test-analysis-queue.js",
     "test:hourly": "node test-hourly-policy.js",
-    "test:policy": "node test-hourly-policy.js"
+    "test:policy": "node test-hourly-policy.js",
+    "test:global-events": "node test-global-events.js",
+    "test:ai-fallback": "node test-ai-fallback.js"
   },
   "dependencies": {
     "discord.js": "^14.22.1",

@@ -1,7 +1,10 @@
 export const ANALYSIS_INTERVAL_HOURS = 2;
 export const ANALYSIS_BATCH_SIZE = 12;
 export const MAX_ACCEPTED_EVENTS_PER_CURRENCY = 12;
+// At most 48 distinct accepted event incidents per round; offers sharing a global_event_id count as one incident.
 export const MAX_ACCEPTED_EVENTS_PER_RUN = 48;
+// A single world incident is offered to at most six eligible countries per two-hour event tick.
+export const MAX_GLOBAL_EVENT_OFFERS_PER_TICK = 6;
 export const MAX_MESSAGES_PER_SOURCE = 12;
 export const MAX_MESSAGES_PER_RUN = 120;
 

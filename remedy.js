@@ -64,7 +64,15 @@ export async function assessRemedies(kept, acceptedEventIds = []) {
     const msgs = [...new Map(chunk.flatMap(e => cand.get(e.id)).map(m => [m.n, m])).values()].sort((a, b) => a.n - b.n)
       .map(m => `#${m.n} [${chunk.filter(e => cand.get(e.id).includes(m)).map(e => e.code).join("/")}] ${m.text.replace(/^#\d+ \[[^\]]*\] /, "")}`).join("\n").slice(0, 12000);
     if (k) await sleep(7000);
-    const o = await askAI(prompt(chunk.map(e => ({ event_id: e.id, code: e.code, title: e.title, detail: String(e.body || "").slice(0, 300), impact_pct: e.impact, recovered_pct: Math.round((rec.get(e.id) || 0) * 100) })), msgs));
+    const o = await askAI(prompt(chunk.map(e => ({ event_id: e.id, code: e.code, title: e.title, detail: String(e.body || "").slice(0, 300), impact_pct: e.impact, recovered_pct: Math.round((rec.get(e.id) || 0) * 100) })), msgs), true,
+      value => !!value && typeof value === "object" && Array.isArray(value.results) &&
+        value.results.length === chunk.length && value.results.every(item => item &&
+          chunk.some(event => event.id === Number(item.event_id)) && typeof item.is_remedy === "boolean" &&
+          Number.isFinite(Number(item.score)) && Number(item.score) >= 0 && Number(item.score) <= 1 &&
+          Array.isArray(item.msgs) && typeof item.reason === "string" && item.reason.trim().length > 0 &&
+          typeof item.gaps === "string") &&
+        new Set(value.results.map(item => Number(item.event_id))).size === value.results.length,
+      "ประเมินมาตรการแก้ไขเหตุการณ์");
     for (const r of Array.isArray(o.results) ? o.results : []) {
       const e = chunk.find(x => x.id === Number(r.event_id));
       if (!e || !r.is_remedy) continue;
