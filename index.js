@@ -361,17 +361,37 @@ async function processRun(run) {
         const base = decide(c, aiResult, issues, acceptedEventContext);
         const shocks = carried.get(c.code) || [];
         const remedies = (counts.remedies || []).filter(r => r.code === c.code);
-        const rawPressure = shocks.reduce((sum, x) => {
+        const carryItems = shocks.map(x => {
           const remedy = remedies.find(r => Number(r.event_id) === Number(x.source_event_id));
-          const effective = Number(x.intensity) * (remedy ? 1 - Number(remedy.share) : 1);
-          return sum + Number(x.carry_pct) * effective;
-        }, 0);
+          const mitigation = remedy ? clamp(Number(remedy.share) || 0, 0, 1) : 0;
+          const intensity = clamp(Number(x.intensity) || 0, 0, 1);
+          const contribution = Number(x.carry_pct) * intensity * (1 - mitigation);
+          return { ...x, mitigation, contribution };
+        });
+        const rawPressure = carryItems.reduce((sum, x) => sum + x.contribution, 0);
         const pressure = clamp(rawPressure, -3, 3); // จำกัดผลคงค้างรวมไม่เกิน ±3% ต่อสกุลเงินต่อรอบ
+        const pressureScale = Math.abs(rawPressure) > 1e-9 ? pressure / rawPressure : 1;
+        const carryFactors = carryItems.filter(x => Math.abs(x.contribution * pressureScale) >= 0.005).slice(0, 6).map(x => ({
+          src: "carryover", kind: "carryover", source_event_id: x.source_event_id || null, issue_id: x.issue_id || null,
+          shock_id: Number(x.id), event_title: String(x.title || "").slice(0, 120),
+          detail: String(x.detail || "").slice(0, 240),
+          label: `แรงกดดันคงค้าง: ${String(x.title || "สถานการณ์เดิม").slice(0, 76)}`.slice(0, 120),
+          effect_pct: +(x.contribution * pressureScale).toFixed(4), carry_pct: Number(x.carry_pct) || 0,
+          intensity: Number(x.intensity) || 0, rounds_left: Number(x.rounds_left) || 0,
+          decay: Number(x.decay) || economy.SHOCK_DECAY, mitigation_pct: +(x.mitigation * 100).toFixed(1),
+          weight: +Number(x.intensity).toFixed(2)
+        }));
+        const carryNarrative = carryItems.filter(x => Math.abs(x.contribution * pressureScale) >= 0.005).slice(0, 4).map(x =>
+          `สถานการณ์ “${String(x.title || "สถานการณ์เดิม").slice(0, 90)}” ยังส่งผ่านแรงกดดัน ${sgn(x.contribution * pressureScale)} ในรอบนี้ เหลือ ${Number(x.rounds_left) || 0} รอบ โดยความเข้มข้นปัจจุบัน ${(Number(x.intensity || 0) * 100).toFixed(1)}%${x.mitigation ? ` และลดแรงกดดันจากมาตรการแก้ไขแล้ว ${(x.mitigation * 100).toFixed(1)}%` : ""}${x.detail ? ` รายละเอียดต้นเหตุ: ${String(x.detail).slice(0, 180)}` : ""}`
+        ).join(" ");
         const d = !base.zero && Math.abs(pressure) >= 0.01 ? {
           ...base,
           ch: +clamp(base.ch + pressure, -80, 40).toFixed(3),
-          reason: `${base.reason ? base.reason + " · " : ""}ผลกระทบตกค้างจากเหตุการณ์ก่อนหน้า ${sgn(pressure)}`.slice(0, 200),
-          factors: [...(base.factors || []), ...shocks.slice(0, 5).map(x => ({ src: "world", label: `ผลตกค้าง: ${String(x.title).slice(0, 55)} (เหลือ ${x.rounds_left} รอบ)`, effect_pct: +(Number(x.carry_pct) * Number(x.intensity)).toFixed(3), weight: +Number(x.intensity).toFixed(2) }))]
+          reason: Math.abs(base.ch) < 0.005
+            ? `การเปลี่ยนแปลงรอบนี้มาจากแรงกดดันคงค้าง ${sgn(pressure)} ไม่ใช่เหตุการณ์ใหม่`
+            : `${base.reason ? base.reason + " · " : ""}รวมแรงกดดันคงค้าง ${sgn(pressure)}`.slice(0, 200),
+          analysis: [Math.abs(base.ch) < 0.005 ? "การประเมินปัจจัยใหม่รอบนี้ไม่พบเหตุการณ์ใหม่ที่สร้างแรงเปลี่ยนแปลงโดยตรง อย่างไรก็ตาม อัตราเป้าหมายของสกุลเงินยังเปลี่ยนจากผลตกค้างของสถานการณ์ที่เกิดขึ้นก่อนหน้า จึงไม่ควรตีความว่าเป็นข่าวใหม่หรือผลโดยตรงที่เกิดซ้ำ" : base.analysis, carryNarrative].filter(Boolean).join("\n\n").slice(0, 900),
+          factors: [...(base.factors || []), ...carryFactors]
         } : base;
         const ap = applyRemedies(run.id, d, remedies);
         stmts.push(...rowSQL(run.id, c, ap.d), ...ap.sql, ...carryoverSQL(run.id, shocks, remedies));
@@ -423,7 +443,7 @@ async function ensureDaily() {
     if (r.skipped) return;
     console.log("วิเคราะห์อัตโนมัติ:", r.n, "สกุลเงิน ล้มเหลว", r.failed);
     roles.autoSyncAll();
-    const dailyReport = { embeds: [reportEmbed(r, half === "12" ? "ประจำวัน (รอบ 12:00 น.)" : "ประจำวัน (รอบเที่ยงคืน)")] };
+    const dailyEmbeds = reportEmbed(r, half === "12" ? "ประจำวัน (รอบ 12:00 น.)" : "ประจำวัน (รอบเที่ยงคืน)");
     const worldPost = r.world ? { embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("สรุปสถานการณ์โลกล่าสุด")
       .setDescription(r.world).setFooter(foot()).setTimestamp()] } : null;
     let newsPost = null;
@@ -435,10 +455,10 @@ async function ensureDaily() {
     // กระจายรายงานไปยังช่องที่แต่ละ Server ตั้งค่าไว้ โดยไม่ส่งข้าม Server
     for (const guild of bot.guilds.cache.values()) {
       await withGuildContext(guild.id, async () => {
-        await announce(dailyReport);
-        await routeMessage("market", dailyReport);
-        await routeMessage("rates", dailyReport);
-        await routeMessage("history", dailyReport);
+        await publishReport("announcements", dailyEmbeds);
+        await publishReport("market", dailyEmbeds);
+        await publishReport("rates", dailyEmbeds);
+        await publishReport("history", dailyEmbeds);
         await routeMessage("logs", { content: `รอบวิเคราะห์ ${r.run?.id || "-"} เสร็จสิ้น · เปลี่ยนแปลง ${r.changes?.length || 0} สกุลเงิน · ข้อความที่รวบรวม ${r.events || 0} · ข้อผิดพลาด ${r.failed || 0}` });
         if (worldPost) await routeMessage("world", worldPost);
         if (newsPost) {
@@ -471,43 +491,116 @@ let bot;
 
 
 function reportEmbed(r, title) {
-  const ch = r.changes.map(x => ({ ...x, p: pct(x.n, x.o) }));
+  const ch = (r.changes || []).map(x => ({ ...x, p: pct(x.n, x.o) }));
   const up = ch.filter(x => x.p > 0.05).length, dn = ch.filter(x => x.p < -0.05 && x.n > 0).length, zero = ch.filter(x => x.n === 0).length;
-  const top = [...ch].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.005).slice(0, 12);
-  // analysis_log.factors stores a detail object ({sev, conf, ch, owner, factors}), not a bare array.
-  const parseFactors = value => {
+  const movers = [...ch].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.005);
+  const top = movers.slice(0, 5); // สรุปอันดับแรก 5 สกุล แต่รายละเอียดจะแสดงครบทุกสกุลที่เปลี่ยน
+  const parseMeta = value => {
     try {
       const x = typeof value === "string" ? JSON.parse(value || "{}") : (value || {});
-      return Array.isArray(x) ? x : (Array.isArray(x?.factors) ? x.factors : []);
-    } catch { return []; }
+      if (Array.isArray(x)) return { factors: x };
+      return x && typeof x === "object" ? x : {};
+    } catch { return {}; }
   };
-  const e = new EmbedBuilder().setColor(COL.blue).setTitle(`รายงานภาวะตลาดสกุลเงิน · ${title}`)
-    .setDescription(`สกุลเงินที่ประเมิน **${r.n}** สกุล\nแข็งค่า ${up} · อ่อนค่า ${dn} · ทรงตัว ${ch.length - up - dn - zero} · สูญเสียมูลค่าทั้งหมด ${zero}`)
+  const phaseTH = { proposal: "ข้อเสนอ", announced: "ประกาศแล้ว", approved: "อนุมัติแล้ว", implementing: "กำลังดำเนินงาน", operational: "เริ่มดำเนินงาน", realized: "เกิดผลจริง" };
+  const flowTH = { intent: "ความตั้งใจ", planned: "แผนที่ยังไม่เกิดผล", execution: "เริ่มปฏิบัติ", observed: "พบผลจริง", quantified: "มีตัวเลขยืนยัน" };
+  const effectText = f => Number.isFinite(Number(f.effect_pct)) && Number(f.effect_pct) !== 0 ? sgn(Number(f.effect_pct)) : "ผลเชิงคุณภาพ";
+  const summary = new EmbedBuilder().setColor(COL.blue).setTitle(`รายงานภาวะตลาดสกุลเงิน · ${title}`)
+    .setDescription(`สกุลเงินที่ประเมิน **${r.n ?? ch.length}** สกุล\nแข็งค่า ${up} · อ่อนค่า ${dn} · ทรงตัว ${ch.length - up - dn - zero} · สูญเสียมูลค่าทั้งหมด ${zero}\n\nรายงานแยกผลจากปัจจัยใหม่ ผลตกค้างจากสถานการณ์เดิม และมาตรการแก้ไขเหตุการณ์ เพื่อให้เห็นว่าการเปลี่ยนแปลงเกิดจากกลไกใดและไม่เกิดการนับเหตุการณ์ซ้ำ`)
     .setFooter({ text: "AWB · รายงานข้อมูลตลาดและกลไกเศรษฐกิจ" }).setTimestamp();
+
   if (r.evts?.length) {
-    const eventLines = r.evts.slice(0, 5).map(x => `**${x.code}${x.country ? ` · ${x.country}` : ""} — ${x.title}**\n${String(x.body || "").slice(0, 170)}\nผลโดยตรง ${dir(Number(x.impact))} ${sgn(x.impact)} · อัตราต้นทางได้รับการปรับแล้ว`).join("\n\n");
-    e.addFields({ name: "เหตุการณ์ที่เจ้าของสกุลเงินยอมรับและนำมาประเมินผลต่อเนื่อง", value: eventLines.slice(0, 900) });
+    const eventLines = r.evts.slice(0, 4).map(x =>
+      `**${x.code}${x.country ? ` · ${x.country}` : ""} — ${x.title}**\n${String(x.body || "").slice(0, 175)}\nผลโดยตรงที่เจ้าของยอมรับ: ${dir(Number(x.impact))} ${sgn(x.impact)} · ปรับเข้าราคาสกุลเงินต้นทางแล้ว จึงไม่หักซ้ำในรอบวิเคราะห์ข้ามสกุล`
+    ).join("\n\n");
+    summary.addFields({ name: "เหตุการณ์ที่เจ้าของสกุลเงินยอมรับแล้ว", value: eventLines.slice(0, 950) });
   }
-  if (r.world && r.world !== "(ยังไม่มี)") e.addFields({ name: "สรุปสถานการณ์โลก", value: r.world.slice(0, 800) });
+  if (r.world && r.world !== "(ยังไม่มี)") summary.addFields({ name: "บริบทสถานการณ์โลก", value: String(r.world).slice(0, 700) });
   if (top.length) {
-    e.addFields({ name: "สกุลเงินที่มีการเปลี่ยนแปลงสูงสุด", value: top.slice(0, 5).map(x => `${x.code} ${dir(x.p)} ${sgn(x.p)} เป็น ${fmt(x.n)} USD`).join("\n").slice(0, 800) });
-    for (const x of top.slice(0, 4)) {
-      const factors = parseFactors(x.factors);
-      const mechanism = factors.slice(0, 3).map(f => {
-        const label = String(f.label || "").trim();
-        const effect = Number(f.effect_pct);
-        const score = Number.isFinite(Number(f.economic_score)) ? ` · คะแนน FX ${Number(f.economic_score)}/100` : "";
-        const phase = f.economic_stage ? ` · ${({ proposal: "ข้อเสนอ", announced: "ประกาศ", approved: "อนุมัติ", implementing: "กำลังดำเนินงาน", operational: "ดำเนินงานแล้ว", realized: "เกิดผลจริง" })[f.economic_stage] || f.economic_stage}` : "";
-        const basis = f.economic_basis ? ` — ${String(f.economic_basis).slice(0, 100)}` : "";
-        return label ? `• ${label}${Number.isFinite(effect) && effect !== 0 ? ` (${sgn(effect)} ในปัจจัยนี้)` : ""}${score}${phase}${basis}` : "";
-      }).filter(Boolean).join("\n");
-      const reason = publicReason(x.reason, 220);
-      const detail = `${reason || "มีการประเมินตามปัจจัยทางเศรษฐกิจในรอบวิเคราะห์"}${mechanism ? `\n\n**กลไกอุปสงค์-อุปทานและคะแนนความมีนัยสำคัญ**\n${mechanism}` : "\n\nไม่มีปัจจัยเชิงสาเหตุที่ผ่านเกณฑ์ด้านช่องทางเงินตราต่างประเทศในรอบนี้"}`;
-      e.addFields({ name: `บทวิเคราะห์ AI · ${x.code}${x.country ? ` (${x.country})` : ""} · ${sgn(x.p)}`, value: detail.slice(0, 650) });
-    }
-    e.setImage(barURL(top.map(x => x.code), top.map(x => +x.p.toFixed(2))));
+    summary.addFields({ name: "สกุลเงินที่มีการเปลี่ยนแปลงสูงสุด", value: top.map(x =>
+      `**${x.code}** ${dir(x.p)} ${sgn(x.p)} · อัตราเป้าหมาย ${fmt(x.n)} USD`
+    ).join("\n").slice(0, 900) });
+  } else {
+    summary.addFields({ name: "ผลการประเมินรอบนี้", value: "ทุกสกุลเงินที่ประเมินไม่มีการเปลี่ยนแปลงที่ผ่านเกณฑ์การรายงานในรอบนี้ ระบบไม่สร้างเหตุการณ์หรือทิศทางตลาดขึ้นเอง และจะคงแยกติดตามแรงกดดันต่อเนื่องตามข้อมูลที่บันทึกไว้" });
   }
-  return e;
+  const remedies = Array.isArray(r.counts?.remedies) ? r.counts.remedies : [];
+  if (remedies.length) {
+    const lines = remedies.slice(0, 4).map(x =>
+      `**${x.code} · ${x.title}**\nคะแนนความสำเร็จ ${Math.round(Number(x.score || 0) * 100)}/100 · ผลต่ออัตรารอบนี้ ${sgn(Number(x.ch || 0))} · ฟื้นกลับสะสม ${Math.round(Number(x.recovered || 0) * 100)}%\n${String(x.reason || "ไม่มีคำอธิบายเพิ่มเติม").slice(0, 150)}${x.gaps ? `\nยังเหลือ: ${String(x.gaps).slice(0, 90)}` : ""}`
+    ).join("\n\n");
+    summary.addFields({ name: "ผลประเมินมาตรการแก้ไขสถานการณ์", value: lines.slice(0, 950) });
+  }
+  if (top.length) summary.setImage(barURL(top.map(x => x.code), top.map(x => +x.p.toFixed(2))));
+
+  const detailEmbeds = movers.map(x => {
+    const meta = parseMeta(x.factors), factors = Array.isArray(meta.factors) ? meta.factors : [];
+    const ordinary = factors.filter(f => f.kind !== "carryover" && f.kind !== "remedy");
+    const carry = factors.filter(f => f.kind === "carryover");
+    const remedy = factors.filter(f => f.kind === "remedy");
+    let analysis = String(meta.analysis || "").trim();
+    if (!analysis && Math.abs(x.p) > 0.005 && carry.length && !ordinary.length) {
+      analysis = "รอบนี้ไม่พบปัจจัยใหม่ที่ทำให้เกิดแรงเปลี่ยนแปลงโดยตรง แต่ค่าเงินยังเคลื่อนไหวจากแรงกดดันของสถานการณ์เดิมที่ระบบบันทึกไว้ ผลนี้จึงเป็นการส่งผ่านผลสะสม ไม่ใช่การเกิดเหตุการณ์เดิมขึ้นใหม่";
+    }
+    if (!analysis) analysis = publicReason(x.reason, 900) || "ระบบไม่พบคำอธิบายเชิงสาเหตุเพิ่มเติมที่บันทึกไว้สำหรับรายการนี้";
+    const detail = new EmbedBuilder().setColor(x.p >= 0 ? COL.up : COL.down)
+      .setTitle(`บทวิเคราะห์ AI · ${x.code}${x.country ? ` (${x.country})` : ""}`)
+      .setDescription(`**${dir(x.p)} ${sgn(x.p)}** · อัตราเป้าหมาย ${fmt(x.n)} USD\n\n**บทวิเคราะห์เชิงลึก**\n${analysis.slice(0, 2500)}`)
+      .setFooter({ text: "บทวิเคราะห์รายสกุลเงิน · แยกเหตุการณ์ใหม่และผลสะสม" });
+
+    const factorLines = [];
+    for (const f of ordinary.slice(0, 5)) {
+      const phase = f.economic_stage || f.stage, flow = f.economic_flow || f.flow_evidence;
+      const score = Number.isFinite(Number(f.economic_score)) ? ` · คะแนนนัยสำคัญ FX ${Number(f.economic_score)}/100` : "";
+      const phaseText = phase ? ` · ${phaseTH[phase] || phase}` : "";
+      const flowText = flow ? ` · หลักฐาน: ${flowTH[flow] || flow}` : "";
+      const basis = f.economic_basis ? `\n  เกณฑ์ประเมิน: ${String(f.economic_basis).slice(0, 145)}` : "";
+      factorLines.push(`• **${String(f.label || "กลไกเศรษฐกิจ").slice(0, 130)}**: ${effectText(f)}${score}${phaseText}${flowText}${basis}`);
+    }
+    for (const f of carry.slice(0, 5)) {
+      const more = f.rounds_left != null ? ` · เหลือ ${f.rounds_left} รอบ` : "";
+      const intensity = f.intensity != null ? ` · ความเข้มข้น ${(Number(f.intensity) * 100).toFixed(1)}%` : "";
+      const mitigated = Number(f.mitigation_pct) > 0 ? ` · ลดแรงกดดันแล้ว ${Number(f.mitigation_pct).toFixed(1)}%` : "";
+      factorLines.push(`• **ผลตกค้าง: ${String(f.event_title || f.label || "สถานการณ์เดิม").slice(0, 110)}**: ${effectText(f)}${more}${intensity}${mitigated}${f.detail ? `\n  ต้นเหตุ: ${String(f.detail).slice(0, 200)}` : ""}`);
+    }
+    for (const f of remedy.slice(0, 5)) {
+      factorLines.push(`• **มาตรการแก้ไข: ${String(f.event_title || f.label || "เหตุการณ์").slice(0, 100)}** · คะแนน ${Math.round(Number(f.remedy_score || f.weight || 0) * 100)}/100 · ผลต่ออัตรารอบนี้ ${effectText(f)} · ฟื้นกลับสะสม ${Math.round(Number(f.recovered_pct || 0) * 100)}%${f.remedy_reason ? `\n  ผลประเมิน: ${String(f.remedy_reason).slice(0, 180)}` : ""}${f.remaining_gaps ? `\n  ประเด็นที่ยังเหลือ: ${String(f.remaining_gaps).slice(0, 130)}` : ""}`);
+    }
+    if (factorLines.length) detail.addFields({ name: "กลไกอุปสงค์-อุปทานและคะแนนความมีนัยสำคัญ", value: factorLines.join("\n").slice(0, 1020) });
+    else detail.addFields({ name: "กลไกอุปสงค์-อุปทาน", value: "ไม่มีปัจจัยใหม่ที่ผ่านเกณฑ์ FX ในรอบนี้" });
+    if (meta.outlook) detail.addFields({ name: "แนวโน้มระยะถัดไป", value: String(meta.outlook).slice(0, 800) });
+    return detail;
+  });
+  return [summary, ...detailEmbeds];
+}
+
+// Discord จำกัดข้อความรวมของ Embed หนึ่งข้อความไว้ที่ 6,000 ตัวอักษร
+// แยกเป็นชุดขนาดต่ำกว่าเพดาน เพื่อไม่ให้รายงานบทวิเคราะห์ยาวถูกปฏิเสธทั้งชุด
+function embedTextLength(embed) {
+  const e = typeof embed?.toJSON === "function" ? embed.toJSON() : (embed?.data || embed || {});
+  return String(e.title || "").length + String(e.description || "").length
+    + (Array.isArray(e.fields) ? e.fields.reduce((n, f) => n + String(f.name || "").length + String(f.value || "").length, 0) : 0)
+    + String(e.footer?.text || "").length + String(e.author?.name || "").length;
+}
+function splitReportEmbeds(embeds, maxChars = 5400, maxEmbeds = 8) {
+  const batches = []; let current = [], used = 0;
+  for (const embed of embeds || []) {
+    const size = embedTextLength(embed);
+    if (current.length && (current.length >= maxEmbeds || used + size > maxChars)) {
+      batches.push(current); current = []; used = 0;
+    }
+    current.push(embed); used += size;
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}
+async function publishReport(routeKey, embeds) {
+  const batches = splitReportEmbeds(embeds);
+  for (const batch of batches) {
+    const payload = { embeds: batch };
+    if (routeKey === "announcements") await announce(payload);
+    else await routeMessage(routeKey, payload);
+  }
+  return batches.length;
 }
 
 async function notifyChanges(changes) {
@@ -606,8 +699,7 @@ async function analyzeAcceptedEvent(id, attempt = 0) {
       } else console.error(`[AWB event ${id}] analysis remains partial after retries`);
       return;
     }
-    const analysisPost = { embeds: [reportEmbed(eventRun, "วิเคราะห์ด่วนหลังยอมรับเหตุการณ์")] };
-    await announce(analysisPost);
+    await publishReport("announcements", reportEmbed(eventRun, "วิเคราะห์ด่วนหลังยอมรับเหตุการณ์"));
     await notifyChanges(eventRun.changes);
     await autos.publishLiveRoutes(["rates", "market", "history", "economy_news", "world", "economic_events"]);
     const [nextPending] = await q(`select id from awb_events where status='accepted' and cross_effect_run_id is null
@@ -1028,12 +1120,16 @@ async function onCommand(i) {
       await say("ระบบกำลังวิเคราะห์ อาจใช้เวลาหลายนาทีหากมีสกุลเงินจำนวนมาก กรุณารอสักครู่");
       const r = await runAnalysis("m:" + Date.now(), "manual");
       if (r.skipped) return say("ไม่มีรอบการวิเคราะห์ที่ต้องดำเนินการ");
-      const emb = reportEmbed(r, "วิเคราะห์เร่งด่วนโดยผู้ดูแลระบบ");
+      const batches = splitReportEmbeds(reportEmbed(r, "วิเคราะห์เร่งด่วนโดยผู้ดูแลระบบ"));
       const [announceRoute] = await q("select channel_id from guild_channel_routes where guild_id=? and route_key='announcements'", [i.guildId]);
-      if (i.channelId !== announceRoute?.channel_id) await announce({ embeds: [emb] });
+      if (i.channelId !== announceRoute?.channel_id) {
+        for (const batch of batches) await announce({ embeds: batch });
+      }
       notifyChanges(r.changes);
       await autos.publishLiveRoutes(["rates", "market", "history", "economy_news", "world", "economic_events"]);
-      return say({ embeds: [emb] });
+      // คำตอบแรกแสดงใน interaction; รายละเอียดชุดถัดไปส่งเป็น follow-up โดยคง visibility เดิม
+      for (const batch of batches.slice(1)) await i.followUp({ embeds: batch, ephemeral: isPrivateCommand(i), allowedMentions: { parse: [] } });
+      return say({ embeds: batches[0] || [] });
     }
     if (n === "setrate") {
       const code = i.options.getString("code").toUpperCase();

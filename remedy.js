@@ -84,7 +84,12 @@ export function applyRemedies(runId, d, list) {
   let add = 0;
   for (const r of list) {
     add += r.ch;
-    factors.push({ src: "remedy", label: `แก้ไขสถานการณ์ "${r.title}" ได้ ${Math.round(r.score * 100)}% (ฟื้นกลับสะสม ${Math.round(r.recovered * 100)}%)`.slice(0, 80), effect_pct: r.ch, weight: r.score });
+    factors.push({ src: "remedy", kind: "remedy", event_id: r.event_id, source_event_id: r.event_id,
+      event_title: String(r.title || "").slice(0, 120),
+      label: `มาตรการแก้ไขเหตุการณ์: ${String(r.title || "").slice(0, 72)}`.slice(0, 120),
+      effect_pct: r.ch, weight: r.score, remedy_score: r.score, recovered_pct: r.recovered,
+      recovered_this_round_pct: r.share, remedy_reason: String(r.reason || "").slice(0, 180),
+      remaining_gaps: String(r.gaps || "").slice(0, 120) });
     sql.push(`insert into event_remedy_log (run_id,event_id,code,score,share,ch_pct,note)
       select ${runId},${r.event_id},${sq(r.code)},${r.score},${r.share},${r.ch},${sq(r.reason)}
       where not exists (select 1 from event_remedy_log where run_id=${runId} and event_id=${r.event_id} and code=${sq(r.code)});`);
@@ -92,6 +97,15 @@ export function applyRemedies(runId, d, list) {
     // การลดความเข้มข้นของผลตกค้างจะถูกรวมในตัวคำนวณ carryover รอบเดียวกัน เพื่อไม่ให้อัปเดตซ้ำ
   }
   add = Math.min(MAX_CH, add);
-  const note = list.map(r => `แก้ไขสถานการณ์ "${r.title}" ได้คะแนน ${Math.round(r.score * 100)}/100 (${sgn(r.ch)})`).join(" · ");
-  return { d: { ...d, ch: +(d.ch + add).toFixed(3), factors, reason: `${d.reason ? d.reason + " · " : ""}${note}`.slice(0, 480) }, sql };
+  const note = list.map(r => `การแก้ไขสถานการณ์มีผลเพิ่มอัตรา ${sgn(r.ch)}`).join(" · ");
+  const remedyNarrative = list.map(r => `การแก้ไขเหตุการณ์ “${r.title}” ได้คะแนน ${Math.round(r.score * 100)}/100 ประเมินว่าฟื้นกลับในรอบนี้ ${Math.round(r.share * 100)}% และฟื้นกลับสะสม ${Math.round(r.recovered * 100)}%${r.reason ? ` โดย ${r.reason}` : ""}${r.gaps ? ` ประเด็นที่ยังเหลือคือ ${r.gaps}` : ""}`).join(" ");
+  const previousAnalysis = String(d.analysis || "").trim();
+  const hasOtherDriver = (d.factors || []).some(f => f.kind === "carryover" || f.src === "basket" || (f.kind !== "remedy" && Math.abs(Number(f.effect_pct) || 0) >= 0.01));
+  const baseAnalysis = Math.abs(Number(d.ch) || 0) < 0.005 && !hasOtherDriver
+    ? "รอบนี้ไม่มีปัจจัยข่าวใหม่ที่สร้างแรงเปลี่ยนแปลงโดยตรง แต่มีข้อความมาตรการแก้ไขหลังเหตุการณ์เดิม ระบบจึงประเมินความเป็นรูปธรรมและความสามารถในการลดความเสียหายแยกต่างหาก ผลบวกที่เกิดขึ้นในรอบนี้มาจากการฟื้นตัวของสถานการณ์ ไม่ใช่ข่าวใหม่หรือการปรับผลเหตุการณ์เดิมซ้ำ"
+    : previousAnalysis;
+  const reasonBase = Math.abs(Number(d.ch) || 0) < 0.005 && !hasOtherDriver ? "การเปลี่ยนแปลงรอบนี้มาจากมาตรการแก้ไขสถานการณ์ที่ได้รับการประเมิน" : d.reason;
+  return { d: { ...d, ch: +(d.ch + add).toFixed(3), factors,
+    reason: `${reasonBase ? reasonBase + " · " : ""}${note}`.slice(0, 480),
+    analysis: [baseAnalysis, remedyNarrative].filter(Boolean).join("\n\n").slice(0, 900) }, sql };
 }

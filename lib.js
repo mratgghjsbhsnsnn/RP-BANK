@@ -283,7 +283,10 @@ const promptBatch = (world, overview, rel, batch, acceptedEvents = []) => `ค�
 - factors ที่อ้างถึงประเด็นใหม่ใน JSON ต้องระบุ issue_id ให้ตรงกับ id ของประเด็นนั้น; หากอ้างเหตุการณ์ AWB ให้ใส่ source_event_id ตาม id ที่ให้มา
 - persistence (0 ถึง 1) คือสัดส่วนแรงกดดันที่คาดว่ายังส่งผลในรอบถัดไป ให้มากกว่า 0 เฉพาะเมื่อประเด็นยังดำเนินอยู่และผลทางเศรษฐกิจยังไม่จบ
 - effect_pct คือผลโดยตรงในรอบนี้เท่านั้น ห้ามยัดผลในอนาคตมารวมใน change_pct
-- reason ต้องสรุปเหตุและผลเป็นภาษาไทย ระบุว่าปัจจัยนั้นเพิ่ม/ลดอุปสงค์หรืออุปทาน/ความต้องการถือครองอย่างไร และเหตุใดจึงกระทบค่าเงิน (ไม่เกิน 180 ตัวอักษร)
+- reason ต้องเป็นข้อสรุปสั้นภาษาไทย ระบุเหตุและผลต่ออุปสงค์/อุปทานเงินตรา (ไม่เกิน 180 ตัวอักษร)
+- analysis ของสกุลที่ change_pct ไม่เป็นศูนย์ต้องเป็นบทวิเคราะห์เชิงลึก 280-500 ตัวอักษร เขียนเป็นย่อหน้าอ่านรู้เรื่อง โดยอธิบายตามลำดับ: (1) ข้อเท็จจริง/หลักฐานที่ใช้ (2) ช่องทางส่งผ่านสู่รายรับเงินตราต่างประเทศ อุปสงค์นำเข้า หรือเงินทุนเคลื่อนย้าย (3) ผลต่ออุปสงค์และอุปทานสกุลเงิน (4) เหตุที่ผลมีขนาดและทิศทางตาม change_pct (5) ข้อจำกัด/ความไม่แน่นอน ห้ามแต่งตัวเลขหรือเหตุการณ์ที่ไม่มีในข้อมูล; สกุลที่เปลี่ยน 0 ให้สรุป 80-160 ตัวอักษรและไม่ต้องเขียนซ้ำทุกประเด็น
+- outlook ต้องสรุปแนวโน้มระยะถัดไปไม่เกิน 180 ตัวอักษร โดยแยกสิ่งที่เกิดแล้วออกจากสิ่งที่ยังเป็นความคาดหวัง; ถ้าไม่มีหลักฐานให้บอกว่าไม่มีทิศทางใหม่ที่ยืนยันได้
+- หาก change_pct ไม่เป็นศูนย์ ต้องอธิบายกลไกที่ทำให้เกิดการเปลี่ยนแปลงนั้นอย่างตรงกัน หากผลมาจากแรงกดดันคงค้างที่ระบบส่งให้ภายหลัง ให้ไม่อ้างว่าเป็นผลของข่าวใหม่
 - factors.label ต้องอธิบายกลไกเชิงเศรษฐกิจ ไม่ใช่เพียงคัดลอกชื่อเหตุการณ์ เช่น อุปทานสินค้าออกเพิ่ม หนุนรายรับส่งออกและความต้องการถือครองสกุลเงิน; ความเชื่อมั่นลด นักลงทุนขายสินทรัพย์และเพิ่มแรงขายสกุลเงิน; ต้นทุนพลังงานนำเข้าสูงขึ้น เพิ่มความต้องการเงินตราต่างประเทศ
 - ทุก factor ต้องระบุ channel, stage, scale, scope, flow_evidence ให้ตรงกับหลักฐาน โดยเลือก channel ได้เฉพาะจาก fx_channels ของ issue ที่อ้าง; ห้ามสร้างช่องทาง FX จาก label ของ factor เอง; issue ที่อ้างต้องใช้ stage/scale/scope/flow_evidence/fx_channels ที่สอดคล้องกัน ห้ามยกระดับผลจากความตั้งใจเป็นผลที่เกิดแล้ว
 - weight คือสัดส่วนความสำคัญของกลไก ไม่ใช่คะแนนความน่าเชื่อถือ; effect_pct ต้องสะท้อนผลเฉพาะช่องทางนั้นอย่างระมัดระวัง
@@ -294,12 +297,13 @@ const promptBatch = (world, overview, rel, batch, acceptedEvents = []) => `ค�
 
 สกุลเงินที่ต้องประเมิน: ${JSON.stringify(batch)}
 ตอบเป็น JSON object เดียวที่มีคีย์ "results" เป็น array ครบทุกสกุลเงิน (ห้ามตอบเป็น array เปล่า ห้ามมีข้อความอื่นนอก JSON):
-{"results":[{"code":"XYZ","change_pct":-2.5,"severity":"minor","confidence":0.8,"reason":"คำอธิบายเหตุและผลด้านอุปสงค์-อุปทาน","factors":[{"issue_id":1,"source_event_id":null,"src":"system","label":"กลไกอุปสงค์-อุปทาน","channel":"services_exports","stage":"announced","scale":"small","scope":"domestic","flow_evidence":"planned","effect_pct":-0.2,"weight":0.4,"persistence":0.1}]}]}`;
+{"results":[{"code":"XYZ","change_pct":-2.5,"severity":"minor","confidence":0.8,"reason":"คำอธิบายเหตุและผลด้านอุปสงค์-อุปทาน","analysis":"ถ้าเปลี่ยนค่าเขียนบทวิเคราะห์ 280-500 ตัวอักษร อธิบายหลักฐาน ช่องทาง FX การเปลี่ยนแปลงอุปสงค์/อุปทาน เหตุผลของขนาดผลกระทบ และข้อจำกัด; ถ้าไม่เปลี่ยนให้สรุป 80-160 ตัวอักษร","outlook":"แนวโน้มระยะถัดไปและความไม่แน่นอน","factors":[{"issue_id":1,"source_event_id":null,"src":"system","label":"กลไกอุปสงค์-อุปทาน","channel":"services_exports","stage":"announced","scale":"small","scope":"domestic","flow_evidence":"planned","effect_pct":-0.2,"weight":0.4,"persistence":0.1}]}]}`;
 
 
 // ================= กำหนดอัตราใหม่ (กฎอยู่ในโค้ด) =================
 function decide(c, x, issues = [], acceptedEvents = []) {
-  if (!x) return { ch: 0, zero: false, sev: "none", conf: 1, reason: "ไม่มีข้อมูลใหม่ที่มีผลต่ออัตราในรอบนี้ จึงคงอัตราเดิม", factors: [] };
+  const empty = "ไม่มีข้อมูลใหม่ที่มีผลต่ออัตราในรอบนี้ จึงไม่มีแรงปรับจากข่าวใหม่";
+  if (!x) return { ch: 0, zero: false, sev: "none", conf: 1, reason: empty, analysis: "รอบนี้ไม่มีประเด็นใหม่ที่ผ่านการประเมินและเชื่อมโยงกับกระแสเงินตราต่างประเทศของสกุลเงินนี้ จึงไม่สร้างแรงเปลี่ยนแปลงจากข่าวใหม่ ความเคลื่อนไหวที่อาจเกิดขึ้นภายหลังจะต้องแยกพิจารณาจากแรงกดดันคงค้างหรือกลไกอื่นที่บันทึกไว้โดยตรง", outlook: "ยังไม่มีข้อมูลใหม่เพียงพอสำหรับระบุทิศทางระยะถัดไป", factors: [] };
   const sev = typeof x.severity === "string" && x.severity in UPCAP ? x.severity : "minor";
   let factors = (Array.isArray(x.factors) ? x.factors : []).slice(0, 8).map(f => ({
     src: String(f.src || "world").slice(0, 12), label: String(f.label || "").slice(0, 120),
@@ -314,9 +318,13 @@ function decide(c, x, issues = [], acceptedEvents = []) {
   const owner = factors.some(f => f.src === "owner" && f.weight >= 0.5);
   let conf = Number(x.confidence); conf = isFinite(conf) ? clamp(conf, 0, 1) : 0.6;
   let ch = Number(x.change_pct); if (!isFinite(ch)) ch = 0;
+  const analysis = String(x.analysis || x.analysis_text || x.market_analysis || "").trim().slice(0, 900);
+  const outlook = String(x.outlook || x.market_outlook || "").trim().slice(0, 220);
   // A traceable factor is necessary, but not sufficient: score its real FX transmission.
   if (!factors.length) return { ch: 0, zero: false, sev: "none", conf: +conf.toFixed(2), owner: false,
-    reason: String(x.reason || "ไม่มีปัจจัยทางเศรษฐกิจที่มีหลักฐานรองรับเพียงพอ จึงคงอัตราเดิม").slice(0, 200), factors: [] };
+    reason: String(x.reason || "ไม่มีปัจจัยทางเศรษฐกิจที่มีหลักฐานรองรับเพียงพอ จึงไม่มีแรงปรับจากข่าวใหม่").slice(0, 200),
+    analysis: analysis || "ข้อมูลรอบนี้ยังไม่แสดงกลไกที่เชื่อมโยงกับอุปสงค์หรืออุปทานเงินตราต่างประเทศอย่างเพียงพอ จึงไม่เพิ่มแรงปรับจากข่าวใหม่ การคงอัตราจากข่าวใหม่ไม่ได้แปลว่าแรงกดดันเดิมสิ้นสุดลง โดยแรงคงค้างและการแก้ไขเหตุการณ์จะถูกแสดงแยกตามรายการที่ระบบบันทึกไว้",
+    outlook: outlook || "ยังไม่มีหลักฐานใหม่สำหรับระบุแนวโน้มเพิ่มเติม", factors: [] };
   const collapseCandidate = sev === "collapse" && ch <= -99 && owner && conf >= 0.8;
   ch = collapseCandidate ? -100 : clamp(ch, -DOWNCAP[sev], UPCAP[sev]);
   const scored = applyEconomicMateriality(ch, factors, issues, acceptedEvents);
@@ -334,7 +342,7 @@ function decide(c, x, issues = [], acceptedEvents = []) {
   const reasonBase = String(x.reason || "").slice(0, 150);
   const scoreNote = `คะแนนผลกระทบ FX ${scored.score.toFixed(1)}/100`;
   const reason = `${reasonBase}${reasonBase ? " · " : ""}${scoreNote}`.slice(0, 200);
-  return { ch, zero, sev: actualSeverity, conf: +conf.toFixed(2), owner, economic_score: scored.score, reason, factors };
+  return { ch, zero, sev: actualSeverity, conf: +conf.toFixed(2), owner, economic_score: scored.score, reason, analysis, outlook, factors };
 }
 // คำนวณอัตราใหม่ในฐานข้อมูลจากค่าปัจจุบัน ณ ขณะบันทึก (ไม่เขียนทับเหตุการณ์ที่ยอมรับระหว่างรอบ) และเขียนซ้ำได้ผลเท่าเดิม
 // ทยอยปรับอัตราเข้าสู่เป้าหมายแบบนุ่ม (smoothstep): ช่วงแรกขยับช้า กลางทางเร็วขึ้นเล็กน้อย ปลายทางค่อยๆ เบาลง
@@ -363,7 +371,9 @@ function glideSQL(cycleKey, code, rate, chPct, reason, nowMs = Date.now()) {
 function rowSQL(runId, c, d) {
   const C = sq(c.code), R = runId;
   const nr = d.zero ? "0.0" : `cast(printf('%.8g', max(0.0, rate*(1+${d.ch}/100.0))) as real)`;
-  const detail = sq(JSON.stringify({ sev: d.sev, conf: d.conf, ch: d.ch, owner: !!d.owner, factors: d.factors }));
+  const detail = sq(JSON.stringify({ sev: d.sev, conf: d.conf, ch: d.ch, owner: !!d.owner,
+    economic_score: d.economic_score ?? null, analysis: String(d.analysis || "").slice(0, 900),
+    outlook: String(d.outlook || "").slice(0, 220), factors: d.factors }));
   const logSQL = `insert or ignore into analysis_log (run_id,code,old_rate,change_pct,new_rate,severity,confidence,reason,factors) select ${R},code,rate,${d.ch},${nr},${sq(d.sev)},${d.conf},${sq(d.reason)},${detail} from currencies where code=${C} and locked=0 and rate>0;`;
   if (d.zero || !(1 + (Number(d.ch) || 0) / 100 > 0)) {
     // สูญเสียมูลค่า (เป็นศูนย์) ต้องมีผลทันที ไม่ทยอยปรับ

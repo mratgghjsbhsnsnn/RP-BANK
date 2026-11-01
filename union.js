@@ -174,7 +174,7 @@ ${RULES}
 ข้อความที่เกี่ยวข้องกับสหภาพ:
 ${d.lines.join("\n") || "(ไม่มี)"}
 ${d.rlines.join("\n")}
-ตอบเป็น JSON object เดียว: {"change_pct":0.0,"severity":"none|minor|moderate|major|severe|collapse","confidence":0.0,"reason":"เหตุผลทางการ ไม่เกิน 160 ตัวอักษร","reply_net":0.0,"factors":[{"issue_id":1,"src":"owner|member|public|reaction|system|world","label":"สั้นๆ","channel":"services_exports|goods_exports|import_demand|foreign_direct_investment|portfolio_flows|monetary_policy|policy_rate_differential|fx_intervention|reserve_changes|risk_premium|commodity_terms_of_trade|supply_chain|remittances|none","stage":"proposal|announced|approved|implementing|operational|realized","scale":"micro|small|medium|large|systemic","scope":"domestic|bilateral|regional|global","flow_evidence":"intent|planned|execution|observed|quantified","effect_pct":0.0,"weight":0.0,"persistence":0.0}]}
+ตอบเป็น JSON object เดียว: {"change_pct":0.0,"severity":"none|minor|moderate|major|severe|collapse","confidence":0.0,"reason":"เหตุผลทางการ ไม่เกิน 160 ตัวอักษร","analysis":"เมื่อเปลี่ยนค่า เขียนบทวิเคราะห์ 280-500 ตัวอักษร อธิบายข้อมูลที่ใช้ ช่องทางการส่งผ่านต่ออุปสงค์/อุปทานเงินตรา การส่งผ่านจากสมาชิกสู่สหภาพ ความสำคัญของความสามัคคี/มติ และข้อจำกัดโดยไม่แต่งข้อมูล; เมื่อไม่เปลี่ยนให้สรุป 80-160 ตัวอักษร","outlook":"แนวโน้มระยะถัดไปไม่เกิน 180 ตัวอักษร","reply_net":0.0,"factors":[{"issue_id":1,"source_event_id":null,"src":"owner|member|public|reaction|system|world","label":"สั้นๆ","channel":"services_exports|goods_exports|import_demand|foreign_direct_investment|portfolio_flows|monetary_policy|policy_rate_differential|fx_intervention|reserve_changes|risk_premium|commodity_terms_of_trade|supply_chain|remittances|none","stage":"proposal|announced|approved|implementing|operational|realized","scale":"micro|small|medium|large|systemic","scope":"domestic|bilateral|regional|global","flow_evidence":"intent|planned|execution|observed|quantified","effect_pct":0.0,"weight":0.0,"persistence":0.0}]}
 issue_id ต้องอ้าง id ของประเด็นที่เกี่ยวข้องด้านบนเท่านั้น ห้ามสร้างเอง · stage/scale/scope/flow_evidence ต้องตรงกับประเด็นและหลักฐาน · persistence 0 ถึง 1 คือแรงกดดันที่ยังดำเนินต่อไปในรอบหน้า ให้มากกว่า 0 เฉพาะประเด็น ongoing=true และผลกระทบยังไม่จบ; ระบบจะแยกบันทึกแรงกดดันนี้เพื่อค่อย ๆ ลดลงในอนาคต ห้ามรวมผลอนาคตไว้ใน change_pct · effect_pct เป็นผลโดยตรงของรอบนี้เท่านั้น
 reply_net = ท่าทีรวมของ "การตอบโต้ของสมาชิกที่มีป้าย" ต่อเรื่องของสหภาพ ถ่วงน้ำหนักตามประเทศ (−1 คัดค้าน ถึง +1 สนับสนุน; 0 หรือ null หากไม่มีการตอบโต้) · change_pct บวก = แข็งค่า · collapse ใช้เมื่อมีสมาชิกถอนตัวจำนวนมากหรือสหภาพล่มสลายจริงเท่านั้น`;
 const pCritic = (u, d, B) => `คุณคือผู้ตรวจสอบอิสระที่ระมัดระวังและสงสัยเป็นพื้นฐาน ตรวจสอบผลประเมินสกุลเงินรวม ${u.code} (${u.name}) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
@@ -220,29 +220,37 @@ export function decideUnion(x, m, issues = [], acceptedEvents = []) {
   if (Math.abs(basket) >= 0.005) factors.push({ src: "basket", label: `สกุลเงินประเทศสมาชิกเคลื่อนไหวถ่วงน้ำหนัก ${sgn(m.basket)} (ส่งผ่าน ${PASS * 100}%)`, effect_pct: +basket.toFixed(2), weight: PASS });
   if (!x) {
     const tot = +clamp(basket, -80, 60).toFixed(3);
+    const analysis = m.members
+      ? `สกุลเงินรวมเคลื่อนไหวตามตะกร้าสกุลเงินของประเทศสมาชิก โดยระบบส่งผ่าน ${PASS * 100}% ของการเปลี่ยนแปลงถ่วงน้ำหนัก ค่านี้สะท้อนการเคลื่อนไหวของสมาชิก ไม่ใช่เหตุการณ์ใหม่ของสหภาพเอง รอบนี้ไม่มีข้อมูลใหม่ที่ผ่านเกณฑ์ให้เพิ่มหรือลดผลจากนโยบายร่วม มติ หรือความเชื่อมั่นของสหภาพ`
+      : "สหภาพยังไม่มีประเทศสมาชิกที่ลงทะเบียน จึงไม่มีตะกร้าสกุลเงินสำหรับคำนวณและไม่มีข้อมูลใหม่ที่รองรับการเปลี่ยนแปลงเพิ่มเติม";
     return { ch: tot, zero: false, sev: Math.abs(tot) <= 0.5 ? "none" : "minor", conf: 1, owner: false, factors,
-      reason: m.members ? (Math.abs(tot) > 0.005 ? "เคลื่อนไหวตามสกุลเงินของประเทศสมาชิก ไม่พบเหตุการณ์ใหม่ที่เกี่ยวข้องกับสหภาพ" : "ไม่พบเหตุการณ์ใหม่ที่เกี่ยวข้อง") : "สหภาพยังไม่มีประเทศสมาชิกที่ลงทะเบียน" };
+      reason: m.members ? (Math.abs(tot) > 0.005 ? `เคลื่อนไหวตามตะกร้าสกุลเงินสมาชิก ${sgn(tot)}` : "ไม่พบแรงเปลี่ยนแปลงจากข้อมูลสมาชิกในรอบนี้") : "สหภาพยังไม่มีประเทศสมาชิกที่ลงทะเบียน",
+      analysis, outlook: m.members ? "แนวโน้มขึ้นอยู่กับอัตราของสมาชิกและสัดส่วนการส่งผ่าน หากสมาชิกเคลื่อนไหวต่อ สกุลเงินรวมจะรับผลตามสูตรตะกร้า" : "ยังไม่สามารถระบุแนวโน้มได้จนกว่าจะมีสมาชิก" };
   }
   const sev = typeof x.severity === "string" && x.severity in UP ? x.severity : "minor";
   const aiFactors = (Array.isArray(x.factors) ? x.factors : []).slice(0, 5).map(f => ({
-    src: SRC_OK.has(f.src) ? String(f.src) : "world", label: String(f.label || "").slice(0, 120),
+    src: SRC_OK.has(f.src) ? String(f.src) : "world", kind: String(f.kind || "").slice(0, 20),
+    label: String(f.label || "").slice(0, 120),
     effect_pct: +(Number(f.effect_pct) || 0).toFixed(3), weight: +clamp(Number(f.weight) || 0, 0, 1).toFixed(2),
     issue_id: Number.isInteger(Number(f.issue_id)) && Number(f.issue_id) > 0 ? Number(f.issue_id) : null,
+    source_event_id: Number.isInteger(Number(f.source_event_id)) && Number(f.source_event_id) > 0 ? Number(f.source_event_id) : null,
     persistence: +clamp(Number(f.persistence) || 0, 0, 1).toFixed(2),
     channel: String(f.channel || "").slice(0, 32), stage: String(f.stage || "").slice(0, 20),
     scale: String(f.scale || "").slice(0, 16), scope: String(f.scope || "").slice(0, 16), flow_evidence: String(f.flow_evidence || "").slice(0, 16)
   })).filter(f => f.label);
   let conf = Number(x.confidence); conf = isFinite(conf) ? clamp(conf, 0, 1) : 0.6;
   let ch = Number(x.change_pct); if (!isFinite(ch)) ch = 0;
-  const collapseCandidate = sev === "collapse" && ch <= -99 && m.exitShare >= 0.5 && conf >= 0.7;     // ล่มสลายได้ต่อเมื่อสมาชิกเกินครึ่งตามน้ำหนักถอนตัวแล้ว
+  const analysis = String(x.analysis || x.analysis_text || "").trim().slice(0, 900);
+  const outlook = String(x.outlook || "").trim().slice(0, 220);
+  const collapseCandidate = sev === "collapse" && ch <= -99 && m.exitShare >= 0.5 && conf >= 0.7;
   ch = collapseCandidate ? -100 : clamp(ch, -DOWN[sev === "collapse" ? "severe" : sev], UP[sev === "collapse" ? "severe" : sev]);
   const scored = applyEconomicMateriality(ch, aiFactors, issues, acceptedEvents);
-  const zero = collapseCandidate; // exitShare is a direct observed membership event, not an AI-estimated policy channel
+  const zero = collapseCandidate;
   const scoredFactors = scored.factors.map(f => ({ ...f, effect_pct: +(Number(f.effect_pct) * conf).toFixed(4) }));
-  ch = zero ? -100 : scored.changePct * conf;     // สกุลเงินรวมไม่มีทางลัดของเจ้าของ ต้องผ่านคะแนน FX และความเชื่อมั่นเสมอ
+  ch = zero ? -100 : scored.changePct * conf;
   factors.push(...scoredFactors);
   if (m.quorumMet && m.coh) {
-    const f = clamp(1 + (ch >= 0 ? 1 : -1) * 0.4 * m.coh, 0.6, 1.4), adj = ch * f;     // สมาชิกสนับสนุนช่วยหนุนขาขึ้น/บรรเทาขาลง คัดค้านกลับกัน
+    const f = clamp(1 + (ch >= 0 ? 1 : -1) * 0.4 * m.coh, 0.6, 1.4), adj = ch * f;
     factors.push({ src: "cohesion", label: `ความสามัคคีของสมาชิกที่ลงทะเบียน ${m.coh > 0 ? "สนับสนุน" : "คัดค้าน"} ${Math.round(Math.abs(m.coh) * 100)}% (เข้าร่วม ${Math.round(m.part * 100)}% ของน้ำหนัก)`,
       effect_pct: +(adj - ch).toFixed(2), weight: +Math.abs(m.coh).toFixed(2) });
     ch = adj;
@@ -252,9 +260,9 @@ export function decideUnion(x, m, issues = [], acceptedEvents = []) {
   const actualSev = actual <= 0.5 ? "none" : actual <= 5 ? "minor" : actual <= 15 ? "moderate" : actual <= 40 ? "major" : actual <= 80 ? "severe" : "collapse";
   const reasonBase = String(x.reason || "").slice(0, 145);
   return { ch: tot, zero, sev: actualSev, conf: +conf.toFixed(2), owner: false, factors,
+    economic_score: scored.score, analysis, outlook,
     reason: `${reasonBase}${reasonBase ? " · " : ""}คะแนนผลกระทบ FX ${scored.score.toFixed(1)}/100`.slice(0, 200) };
 }
-
 // ---------- ขั้นวิเคราะห์สกุลเงินรวมในรอบการวิเคราะห์ (ต่อจากสกุลเงินปกติ) ----------
 export async function analyzeUnions(run, { issues, world, done, loadCarryovers = null, carryoverSQL = null, acceptedEvents = [], remedies = [], applyRemedies = null }) {
   const us = await q("select code,name,country,rate,owner_id from currencies where kind='union' and locked=0 and rate>0 order by code");
@@ -279,15 +287,30 @@ export async function analyzeUnions(run, { issues, world, done, loadCarryovers =
       const shocks = carryMap.get(c.code) || [];
       const codeRemedies = remedies.filter(r => r.code === c.code);
       const withCarryover = d => {
-        const raw = shocks.reduce((sum, x) => {
+        const items = shocks.map(x => {
           const remedy = codeRemedies.find(r => Number(r.event_id) === Number(x.source_event_id));
-          return sum + Number(x.carry_pct) * Number(x.intensity) * (remedy ? 1 - Number(remedy.share) : 1);
-        }, 0);
+          const mitigation = remedy ? clamp(Number(remedy.share) || 0, 0, 1) : 0;
+          return { ...x, mitigation, contribution: Number(x.carry_pct) * Number(x.intensity) * (1 - mitigation) };
+        });
+        const raw = items.reduce((sum, x) => sum + x.contribution, 0);
         const pressure = clamp(raw, -3, 3);
         if (d.zero || Math.abs(pressure) < 0.01) return d;
+        const pressureScale = Math.abs(raw) > 1e-9 ? pressure / raw : 1;
+        const carryFactors = items.filter(x => Math.abs(x.contribution * pressureScale) >= 0.005).slice(0, 6).map(x => ({
+          src: "carryover", kind: "carryover", source_event_id: x.source_event_id || null, issue_id: x.issue_id || null,
+          shock_id: Number(x.id), event_title: String(x.title || "").slice(0, 120), detail: String(x.detail || "").slice(0, 240),
+          label: `แรงกดดันคงค้าง: ${String(x.title || "สถานการณ์เดิม").slice(0, 76)}`.slice(0, 120),
+          effect_pct: +(x.contribution * pressureScale).toFixed(4), carry_pct: Number(x.carry_pct) || 0, intensity: Number(x.intensity) || 0,
+          rounds_left: Number(x.rounds_left) || 0, decay: Number(x.decay) || 0.84,
+          mitigation_pct: +(x.mitigation * 100).toFixed(1), weight: +Number(x.intensity).toFixed(2)
+        }));
+        const narrative = items.filter(x => Math.abs(x.contribution * pressureScale) >= 0.005).slice(0, 4).map(x =>
+          `สถานการณ์ “${String(x.title || "สถานการณ์เดิม").slice(0, 90)}” ส่งผ่านแรงกดดัน ${sgn(x.contribution * pressureScale)} ในรอบนี้ เหลือ ${Number(x.rounds_left) || 0} รอบ ความเข้มข้น ${(Number(x.intensity || 0) * 100).toFixed(1)}%${x.detail ? ` ต้นเหตุ: ${String(x.detail).slice(0, 160)}` : ""}`
+        ).join(" ");
         return { ...d, ch: +clamp(d.ch + pressure, -80, 60).toFixed(3),
-          reason: `${d.reason ? d.reason + " · " : ""}ผลกระทบตกค้างจากเหตุการณ์ก่อนหน้า ${sgn(pressure)}`.slice(0, 200),
-          factors: [...(d.factors || []), ...shocks.slice(0, 5).map(x => ({ src: "world", label: `ผลตกค้าง: ${String(x.title).slice(0, 55)} (เหลือ ${x.rounds_left} รอบ)`, effect_pct: +(Number(x.carry_pct) * Number(x.intensity)).toFixed(3), weight: +Number(x.intensity).toFixed(2) }))] };
+          reason: Math.abs(d.ch) < 0.005 ? `การเปลี่ยนแปลงรอบนี้มาจากแรงกดดันคงค้าง ${sgn(pressure)} ไม่ใช่เหตุการณ์ใหม่` : `${d.reason ? d.reason + " · " : ""}รวมแรงกดดันคงค้าง ${sgn(pressure)}`.slice(0, 200),
+          analysis: [Math.abs(d.ch) < 0.005 ? "การประเมินรอบนี้ไม่มีปัจจัยใหม่ที่ผ่านเกณฑ์ให้เปลี่ยนอัตราเพิ่มเติม แต่สกุลเงินรวมยังเคลื่อนไหวจากแรงกดดันที่ตกค้างจากสถานการณ์ก่อนหน้า จึงเป็นผลสะสมที่ยังส่งผ่าน ไม่ใช่เหตุการณ์ใหม่ของสหภาพ" : d.analysis, narrative].filter(Boolean).join("\n\n").slice(0, 900),
+          factors: [...(d.factors || []), ...carryFactors] };
       };
       let x = null;
       if (signal && members.length) {
@@ -296,7 +319,10 @@ export async function analyzeUnions(run, { issues, world, done, loadCarryovers =
         x = mergeAI(r.B, r.C);
         const rn = Number(r.B.reply_net);
         const cohAll = sig.cohR != null && isFinite(rn) && sig.memberReplies ? (sig.cohR + clamp(rn, -1, 1)) / 2 : sig.cohR != null ? sig.cohR : isFinite(rn) && sig.memberReplies ? clamp(rn, -1, 1) : 0;
-        if (r.contagion) x.reason = (x.reason + " · ความเสี่ยงลุกลาม: " + r.contagion).slice(0, 200);
+        if (r.contagion) {
+          x.reason = (x.reason + " · ความเสี่ยงลุกลาม: " + r.contagion).slice(0, 200);
+          x.analysis = [String(x.analysis || "").trim(), `ความเสี่ยงลุกลามที่ประเมินเพิ่มเติม: ${r.contagion}`].filter(Boolean).join("\n\n").slice(0, 900);
+        }
         const d = withCarryover(decideUnion(x, { basket: bk.basket, coh: sig.quorumMet ? cohAll : 0, part: sig.part, quorumMet: sig.quorumMet, exitShare, members: members.length }, rel, acceptedEvents));
         const ap = applyRemedies ? applyRemedies(run.id, d, codeRemedies) : { d, sql: [] };
         await q([...rowSQL(run.id, c, ap.d), ...ap.sql, ...(carryoverSQL ? carryoverSQL(run.id, shocks, codeRemedies) : [])].join("\n"));
