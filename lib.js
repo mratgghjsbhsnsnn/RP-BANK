@@ -337,14 +337,47 @@ function decide(c, x, issues = [], acceptedEvents = []) {
   return { ch, zero, sev: actualSeverity, conf: +conf.toFixed(2), owner, economic_score: scored.score, reason, factors };
 }
 // คำนวณอัตราใหม่ในฐานข้อมูลจากค่าปัจจุบัน ณ ขณะบันทึก (ไม่เขียนทับเหตุการณ์ที่ยอมรับระหว่างรอบ) และเขียนซ้ำได้ผลเท่าเดิม
+// ทยอยปรับอัตราเข้าสู่เป้าหมายแบบนุ่ม (smoothstep): ช่วงแรกขยับช้า กลางทางเร็วขึ้นเล็กน้อย ปลายทางค่อยๆ เบาลง
+// ใช้การคูณสะสมให้ผลรวมเท่ากับการเปลี่ยนแปลงเป้าหมายพอดี และคิดต่อจากอัตราจริง ณ เวลาปรับ ไม่ทับเหตุการณ์อื่นที่แทรกเข้ามา
+const GLIDE_STEP_MS = 5 * 60 * 1000;
+function glideSteps(chPct) {
+  const a = Math.abs(Number(chPct) || 0);
+  return Math.max(12, Math.min(144, Math.max(Math.round(a * 4), Math.ceil(a * 0.75))));   // 12 ช่วง (1 ชม.) ถึง 144 ช่วง (12 ชม.) ตามขนาดการเปลี่ยนแปลง
+}
+function glideSQL(cycleKey, code, rate, chPct, reason, nowMs = Date.now()) {
+  const ch = Number(chPct) || 0, total = 1 + ch / 100, base = Number(rate);
+  if (!(base > 0) || !(total > 0) || Math.abs(ch) < 1e-9) return [];
+  const n = glideSteps(ch), first = Math.ceil((nowMs + 20_000) / GLIDE_STEP_MS) * GLIDE_STEP_MS;
+  const ease = x => x * x * (3 - 2 * x);
+  const out = [];
+  let prev = 0;
+  for (let k = 1; k <= n; k++) {
+    const e = k === n ? 1 : ease(k / n);
+    const step = (Math.pow(total, e - prev) - 1) * 100;
+    prev = e;
+    out.push(`insert or ignore into fx_forecast_ticks (cycle_key,tick_no,apply_at,code,change_pct,base_rate,forecast_rate,reason) values (${sq(cycleKey)},${k},${sq(new Date(first + (k - 1) * GLIDE_STEP_MS).toISOString())},${sq(code)},${step.toFixed(8)},${base},${(base * Math.pow(total, e)).toPrecision(11)},${sq(String(reason || "").slice(0, 180))});`);
+  }
+  return out;
+}
+
 function rowSQL(runId, c, d) {
   const C = sq(c.code), R = runId;
   const nr = d.zero ? "0.0" : `cast(printf('%.8g', max(0.0, rate*(1+${d.ch}/100.0))) as real)`;
   const detail = sq(JSON.stringify({ sev: d.sev, conf: d.conf, ch: d.ch, owner: !!d.owner, factors: d.factors }));
+  const logSQL = `insert or ignore into analysis_log (run_id,code,old_rate,change_pct,new_rate,severity,confidence,reason,factors) select ${R},code,rate,${d.ch},${nr},${sq(d.sev)},${d.conf},${sq(d.reason)},${detail} from currencies where code=${C} and locked=0 and rate>0;`;
+  if (d.zero || !(1 + (Number(d.ch) || 0) / 100 > 0)) {
+    // สูญเสียมูลค่า (เป็นศูนย์) ต้องมีผลทันที ไม่ทยอยปรับ
+    return [
+      logSQL,
+      `update currencies set rate=(select new_rate from analysis_log where run_id=${R} and code=${C}) where code=${C} and locked=0 and exists (select 1 from analysis_log where run_id=${R} and code=${C});`,
+      `insert into rate_history (code,rate,forecast,reason,detail,run_id) select code,new_rate,new_rate,reason,factors,run_id from analysis_log where run_id=${R} and code=${C} and not exists (select 1 from rate_history h where h.run_id=${R} and h.code=${C});`,
+    ];
+  }
   return [
-    `insert or ignore into analysis_log (run_id,code,old_rate,change_pct,new_rate,severity,confidence,reason,factors) select ${R},code,rate,${d.ch},${nr},${sq(d.sev)},${d.conf},${sq(d.reason)},${detail} from currencies where code=${C} and locked=0 and rate>0;`,
-    `update currencies set rate=(select new_rate from analysis_log where run_id=${R} and code=${C}) where code=${C} and locked=0 and exists (select 1 from analysis_log where run_id=${R} and code=${C});`,
-    `insert into rate_history (code,rate,forecast,reason,detail,run_id) select code,new_rate,new_rate,reason,factors,run_id from analysis_log where run_id=${R} and code=${C} and not exists (select 1 from rate_history h where h.run_id=${R} and h.code=${C});`,
+    logSQL,
+    // จุดบันทึกของรอบ: อัตรายังเท่าเดิม ส่วน forecast คือเป้าหมาย แล้วค่อยๆ ทยอยปรับทุก 5 นาทีตามตาราง fx_forecast_ticks (รอบ G<run>)
+    `insert into rate_history (code,rate,forecast,reason,detail,run_id) select a.code,c.rate,a.new_rate,a.reason,a.factors,a.run_id from analysis_log a join currencies c on c.code=a.code where a.run_id=${R} and a.code=${C} and c.locked=0 and not exists (select 1 from rate_history h where h.run_id=${R} and h.code=${C});`,
+    ...glideSQL(`G${R}`, c.code, c.rate, d.ch, d.reason),
   ];
 }
 
@@ -382,4 +415,4 @@ async function routeMessage(routeKey, payload, guildId = currentGuildId()) {
   } catch (e) { console.error(`routeMessage(${routeKey}):`, e.message); return false; }
 }
 
-export { slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage };
+export { slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, glideSQL, glideSteps, dm, announce, routeMessage };

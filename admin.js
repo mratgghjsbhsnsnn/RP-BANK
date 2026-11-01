@@ -39,7 +39,10 @@ export async function deleteRun(runId, reprocess = false) {
   for (const l of logs) {
     const C = sq(l.code), [h] = await q("select id from rate_history where run_id=? and code=? limit 1", [runId, l.code]);
     const later = h ? await q("select id,reason from rate_history where code=? and id>? order by id", [l.code, h.id]) : [];
-    const abs = later.find(x => ABS.test(x.reason || "")), f = l.old_rate > 0 && l.new_rate > 0 ? l.new_rate / l.old_rate : 0;
+    // รอบที่ทยอยปรับ (G<run>): ใช้ผลคูณของช่วงที่ปรับไปแล้วจริงเป็นสัดส่วนย้อน และยกเลิกช่วงที่ยังค้าง
+    const gl = await q("select change_pct,applied_at from fx_forecast_ticks where cycle_key=? and code=?", ["G" + runId, l.code]);
+    const gf = gl.filter(x => x.applied_at).reduce((a, x) => a * (1 + Number(x.change_pct) / 100), 1);
+    const abs = later.find(x => ABS.test(x.reason || "")), f = gl.length ? gf : (l.old_rate > 0 && l.new_rate > 0 ? l.new_rate / l.old_rate : 0);
     if (f > 0) {
       if (Math.abs(f - 1) > 1e-12) {
         if (h) st.push(`update rate_history set rate=cast(printf('%.8g', rate/${f}) as real), forecast=cast(printf('%.8g', forecast/${f}) as real) where code=${C} and id>${h.id}${abs ? ` and id<${abs.id}` : ""};`);
@@ -47,7 +50,8 @@ export async function deleteRun(runId, reprocess = false) {
       }
     } else if (!later.length) st.push(`update currencies set rate=${l.old_rate} where code=${C};`);
     else { skipped.push(l.code); continue; }          // เคสสูญเสียมูลค่าแล้วมีการเปลี่ยนแปลงต่อ: ไม่ย้อนอัตโนมัติ
-    if (h) st.push(`delete from rate_history where id=${h.id};`);
+    if (gl.length) st.push(`delete from rate_history where run_id=${runId} and code=${C};`, `delete from fx_forecast_ticks where cycle_key=${sq("G" + runId)} and code=${C};`);
+    else if (h) st.push(`delete from rate_history where id=${h.id};`);
     st.push(`delete from analysis_log where run_id=${runId} and code=${C};`, `delete from event_remedy_log where run_id=${runId} and code=${C};`);
     reverted++;
   }

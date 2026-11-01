@@ -3,7 +3,7 @@ import crypto from "crypto";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
-import { ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage, withGuildContext } from "./lib.js";
+import { ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, glideSQL, dm, announce, routeMessage, withGuildContext } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild } from "./chatfilter.js";
 import * as economy from "./economy.js";
@@ -17,7 +17,7 @@ import * as community from "./community.js";
 import * as autos from "./auto.js";
 import * as panels from "./panels.js";
 import * as insights from "./insights.js";
-import { tickVolatility } from "./volatility.js";
+import { tickVolatility, planSituation } from "./volatility.js";
 import { autocomplete as acHandler, multiOpt } from "./targets.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
 const CONTRACT_TEXT = `**สัญญารับรองอัตราแลกเปลี่ยนสำหรับการโรลเพลย์ · ธนาคารโลกอนิจิน (AWB)**
@@ -407,6 +407,8 @@ async function processRun(run) {
   await q("update analysis_runs set status=?, finished_at=datetime('now'), n=?, failed=? where id=?", [failed ? "partial" : "done", changes.length, failed, run.id]);
   await gold.goldAfterRun(run, changes);
   await admin.checkAlerts();
+  // มีสถานการณ์/เหตุการณ์ใหม่: วิเคราะห์ต่อใน 12 ช่วงถัดไป (ช่วงละ 5 นาที) ไม่รอให้ผู้ใช้เห็นขั้นตอนนี้
+  if (issues.length || pendingAcceptedEvents.length) planSituation({ runId: run.id, issues, world, changes }).catch(e => console.error("situation follow-through:", e?.message || e));
   return { run, n: changes.length, events: counts.messages || 0, failed, changes, evts, world: issues.length ? world : "", issues, counts };
 }
 
@@ -651,9 +653,17 @@ async function onEventButton(i, act, id) {
     const reason = `เหตุการณ์: ${ev.title} (${sgn(ev.impact)})`.slice(0, 200);
     const detail = JSON.stringify({ sev: "event", factors: [{ src: "system", label: ev.title, effect_pct: ev.impact, weight: 1 }] });
     const ctx = `[AWB EVENT] สกุลเงิน ${c.code}: ${ev.title} - ${ev.body} (ปรับอัตราแล้ว ${sgn(ev.impact)} ใช้เป็นบริบท ไม่ต้องปรับซ้ำ)`;
-    await q([
-      `update currencies set rate=cast(printf('%.8g', rate*(1+${ev.impact}/100.0)) as real) where code=${sq(c.code)} and rate>0;`,
+    const evTotal = 1 + Number(ev.impact) / 100;
+    // เหตุการณ์ปกติ: ทยอยปรับแบบนุ่มนวลตามตาราง E<id>; ถ้าสูญเสียมูลค่าทั้งหมด (≤ -100%) มีผลทันที
+    const rateSQL = evTotal > 0 ? [
+      `insert into rate_history (code,rate,forecast,reason,detail) select code,rate,${(Number(c.rate) * evTotal).toPrecision(11)},${sq(reason)},${sq(detail)} from currencies where code=${sq(c.code)};`,
+      ...glideSQL(`E${id}`, c.code, Number(c.rate), Number(ev.impact), reason),
+    ] : [
+      `update currencies set rate=0 where code=${sq(c.code)} and rate>0;`,
       `insert into rate_history (code,rate,forecast,reason,detail) select code,rate,rate,${sq(reason)},${sq(detail)} from currencies where code=${sq(c.code)};`,
+    ];
+    await q([
+      ...rateSQL,
       `insert or ignore into economic_shocks (fingerprint,code,source_event_id,title,detail,kind,initial_pct,carry_pct,intensity,decay,rounds_left,active) values (${sq("awb:" + id)},${sq(c.code)},${id},${sq(ev.title)},${sq(ev.body)},${sq(ev.type || "event")},${ev.impact},${clamp(ev.impact * 0.10,-1.25,1.25)},1,${economy.SHOCK_DECAY},${economy.SHOCK_HORIZON},1);`,
       `insert into events (channel,author,content,analyzed) values ('AWB','AWB EVENT',${sq(ctx)},1);`,
     ].join("\n"));
@@ -662,14 +672,15 @@ async function onEventButton(i, act, id) {
     throw e;
   }
   const [now] = await q("select rate from currencies where code=?", [c.code]);
+  const target = Number(c.rate) * Math.max(0, 1 + Number(ev.impact) / 100);
   const pts = (await histPts(c.code, 30)).map(h => h.rate), up = ev.impact >= 0;
   await i.editReply({ content: "", components: [], embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)
     .setTitle(`${ev.title} · ${c.code}`)
-    .setDescription(`${ev.body}\n\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(now.rate)} USD\n${dir(ev.impact)} ${sgn(ev.impact)} (อัตราเดิม ${fmt(c.rate)} USD)`)
+    .setDescription(`${ev.body}\n\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(now.rate)} USD\n${dir(ev.impact)} ${sgn(ev.impact)} ตลาดจะทยอยปรับเข้าสู่ระดับ **${fmt(target)} USD** อย่างค่อยเป็นค่อยไป`)
     .setImage(lineURL(pts, up, 560, 220)).setFooter(foot())] });
   const eventNotice = { embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)
     .setTitle(`ประกาศเหตุการณ์ · ${ev.title}`)
-    .setDescription(`**${c.name} (${c.code})** · ${c.country}\n${ev.body}\n\nอัตราแลกเปลี่ยน${dir(ev.impact)} ${sgn(ev.impact)} เป็น **${fmt(now.rate)} USD**`)
+    .setDescription(`**${c.name} (${c.code})** · ${c.country}\n${ev.body}\n\nอัตราแลกเปลี่ยน${dir(ev.impact)} ${sgn(ev.impact)} ตลาดจะทยอยปรับเข้าสู่ระดับ **${fmt(target)} USD** อย่างค่อยเป็นค่อยไป`)
     .setImage(lineURL(pts, up, 560, 220)).setFooter(foot()).setTimestamp()] };
   await announce(eventNotice);
   await routeMessage("economic_events", eventNotice);
@@ -1002,8 +1013,9 @@ async function onCommand(i) {
         return say(`ลบผลของรอบที่ ${i.options.getInteger("id")} (${r.key}) แล้ว: คืนอัตราและปรับประวัติ ${r.reverted} สกุลเงิน${r.skipped.length ? `\nไม่สามารถย้อนอัตโนมัติ (สูญเสียมูลค่าแล้วมีการเปลี่ยนแปลงต่อ): ${r.skipped.join(", ")} ใช้ /setrate หรือ /resetrate แล้วลองใหม่ รอบนี้จึงถูกทำเครื่องหมายว่าย้อนกลับแทนการลบ` : "\nลบรอบและบันทึกที่เกี่ยวข้องทั้งหมดแล้ว (รวมราคาทองคำท้องถิ่นของรอบนั้น)"}${i.options.getBoolean("reprocess") ? "\nข้อความและปฏิกิริยาของรอบนั้นถูกคืนเข้าคิววิเคราะห์ใหม่" : ""}`);
       }
       const id = i.options.getInteger("id");
-      const lg = await q("select l.code,l.old_rate,l.new_rate from analysis_log l join currencies c on c.code=l.code where l.run_id=? and c.rate=l.new_rate and l.old_rate!=l.new_rate", [id]);
+      const lg = await q("select l.code,l.old_rate,l.new_rate from analysis_log l join currencies c on c.code=l.code where l.run_id=? and l.old_rate!=l.new_rate and (c.rate=l.new_rate or exists (select 1 from fx_forecast_ticks t where t.cycle_key=? and t.code=l.code))", [id, "G" + id]);
       if (!lg.length) return say("ไม่มีรายการที่สามารถย้อนกลับได้ (รอบนี้ไม่มีการเปลี่ยนแปลง หรืออัตราถูกเปลี่ยนแปลงต่อมาแล้ว)");
+      await q("delete from fx_forecast_ticks where cycle_key=? and applied_at is null", ["G" + id]);   // หยุดการทยอยปรับที่ยังค้าง
       await q(lg.flatMap(x => [`update currencies set rate=${x.old_rate} where code=${sq(x.code)};`,
         `insert into rate_history (code,rate,forecast,reason) values (${sq(x.code)},${x.old_rate},${x.old_rate},${sq(`ผู้ดูแลระบบย้อนกลับผลของรอบที่ ${id}`)});`]).join("\n"));
       await q("update analysis_runs set status='rolledback' where id=?", [id]);
