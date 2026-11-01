@@ -1,10 +1,12 @@
-# RP-BANK Discord Bot v2.9.0 — AI Failover & Self-Healing
+# RP-BANK Discord Bot v2.9.2 — Four Daily D1 Sync Windows
 
 โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
 
-# RP-BANK Discord Bot v2.9.0 — AI Failover & Self-Healing
-
-โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
+## อัปเดต v2.9.2
+- ลดการตรวจ Auto/Role/Price Alert/config จาก D1 ภายนอกเหลือ 4 รอบ/วัน: 00:30, 06:30, 12:30 และ 18:30 น. (Asia/Bangkok)
+- ไม่มี Auto bulk scan ตอน Startup/Deploy และตัด full role sync ที่ซ้ำหลังงาน AI
+- Event hook ในบอตและคำสั่งผู้ดูแลที่สั่งซิงก์ยังทำงานทันที
+- ใช้ D1 เดิม ไม่มีการลบข้อมูลหรือ reset Lock
 
 ## อัปเดต v2.8.8: Shared Global Event System
 
@@ -72,6 +74,14 @@
 
 ข้อมูลเศรษฐกิจ/สกุลเงินเป็นข้อมูลกลางร่วมกันโดยตั้งใจ ส่วนช่องประกาศและกระดานเป็นข้อมูลแยกตาม Server หากเว็บไซต์และบอทใช้ D1 คนละ Database ID ข้อมูลข่าว/อัตราจะไม่ตรงกัน ต้องตรวจ `CF_DB` ให้ตรงกับ `database_id` ของเว็บไซต์
 
+## D1 Read Optimization (v2.9.1–v2.9.2)
+
+- เวอร์ชันนี้จะสร้าง Partial Index เพิ่มแบบ additive เมื่อพบตาราง/คอลัมน์ที่ตรงกัน; ไม่ลบข้อมูลและไม่ต้องสร้าง D1 ใหม่
+- แนะนำให้สำรอง D1 ก่อน Deploy ตามปกติ; การสร้าง Index ครั้งแรกอาจใช้เวลาตามขนาดตารางเดิม
+- การตรวจ Auto/Role/Price Alert/config ข้ามโปรเซสทำวันละ 4 เวลา: 00:30, 06:30, 12:30 และ 18:30 น. (Asia/Bangkok); ไม่มี Auto bulk scan ตอน Startup/Deploy; การเขียนผ่านบอตยังรีเฟรชตาม event hook ทันที
+- Log `[RP-BANK][D1] high row reads` แสดง Query ที่อ่านตั้งแต่ 5,000 แถวขึ้นไป; ใช้ระบุจุดที่ควรเพิ่มดัชนีหรือปรับ Query ในรอบถัดไป
+- แนะนำให้ดู Cloudflare D1 Usage หลัง Deploy เพื่อเปรียบเทียบ Rows Read จริง; การทดสอบในเครื่องไม่สามารถยืนยันการใช้โควตาจริงของบัญชีได้
+
 ## AI Configuration (v2.9.0)
 
 เรียกตามลำดับ Groq → OpenRouter Free Router → Gemini:
@@ -86,7 +96,7 @@
 
 - Timeout: Groq 60 วินาที; OpenRouter 90 วินาที; Gemini 120 วินาที
 - Circuit Breaker: เมื่อเกิด 429 จะอ่าน `Retry-After`/เวลาที่ผู้ให้บริการระบุ และพัก provider นั้นก่อนลองใหม่; 401/403/404 จะพัก provider ชั่วคราวเพื่อไม่ยิงซ้ำทุก Batch
-- D1 analysis lease: อายุ 5 นาที, Heartbeat ทุก 30 วินาที และตรวจสิทธิ์เจ้าของล็อกก่อนจุดบันทึกสำคัญ; เมื่อ Worker หยุดจริงจะกู้คืนได้หลัง lease หมดอายุ โดยไม่ล้างข้อมูลคิว
+- D1 analysis lease: อายุ 5 นาที, Heartbeat ทุก 60 วินาที และตรวจสิทธิ์เจ้าของล็อกก่อนจุดบันทึกสำคัญ; เมื่อ Worker หยุดจริงจะกู้คืนได้หลัง lease หมดอายุ โดยไม่ล้างข้อมูลคิว
 - ไม่ต้องเปลี่ยน D1 schema, ล้างฐานข้อมูล หรือเพิ่มตารางใหม่สำหรับรุ่นนี้
 - OpenRouter Free Router ไม่ได้มีโควตาไม่จำกัด: Free usage โดยทั่วไป 20 requests/minute และ 50 requests/day; ขีดจำกัดขึ้นกับนโยบาย/บัญชี OpenRouter
 - ชื่อโมเดลตั้งค่าได้ผ่าน `GROQ_MODEL`, `OPENROUTER_MODEL`, `GEMINI_MODEL` หากไม่กำหนดจะใช้ค่าเริ่มต้นในตาราง
@@ -138,7 +148,14 @@
 2. ตรวจ Log ว่า Groq ใช้ `openai/gpt-oss-120b` และไม่มีการอ้าง `llama-3.3-70b-versatile`
 3. ตรวจว่ารอบที่ยอมรับเหตุการณ์แสดงทั้งเหตุการณ์ต้นทาง สรุปภาพรวม และบทวิเคราะห์ AI แยกตามสกุลเงิน
 4. ตรวจว่าข้อความจาก Webhook ในห้องที่ติดตามถูกบันทึกเป็นแหล่งข้อมูล (ให้บอทมีสิทธิ์ View Channel และ Read Message History)
-5. เปิด Auto รวมด้วย `/auto global enabled:true` และตั้งค่า route ตามต้องการ; กระดานทุกหมวดจะซิงก์ทันทีเมื่อข้อมูลต้นทางเปลี่ยน ไม่จำกัดแค่ `rates`/`market` และมีตัวตรวจ fingerprint ทุก 30 วินาทีเป็น fallback สำหรับ D1 ที่ถูกแก้จากภายนอก ส่วน delivery แบบ `alert` จะส่งเมื่อข้อมูลต่างจากครั้งก่อน
+5. เปิด Auto รวมด้วย `/auto global enabled:true` และตั้งค่า route ตามต้องการ; กระดานทุกหมวดจะซิงก์ทันทีเมื่อข้อมูลต้นทางเปลี่ยน ไม่จำกัดแค่ `rates`/`market` และมีตัวตรวจ fingerprint วันละ 4 เวลา (00:30, 06:30, 12:30, 18:30 เวลาไทย) เป็น fallback สำหรับ D1 ที่ถูกแก้จากภายนอก ส่วน delivery แบบ `alert` จะส่งเมื่อข้อมูลต่างจากครั้งก่อน
 6. ตรวจ log ว่าไม่มี `tickVolatility` หรือ forecast tick ที่ยังรอใช้งาน และตรวจ `/analyze` ว่าแสดงจำนวนคิว/ชุดที่เหลือ
 
 v2.8.9 เพิ่ม `OPENROUTER_API_KEY` และ `GEMINI_API_KEY` สำหรับ AI สำรอง; `GROQ_API_KEY` ยังเป็น AI หลักและคง Cloudflare D1 ชุดเดิม
+
+
+## v2.9.2: ตารางตรวจ D1 แบบประหยัด
+- Auto/Role/Price Alert/config fallback และการสแกนกระดานจากข้อมูลภายนอกทำงาน 4 รอบ/วัน: 00:30, 06:30, 12:30, 18:30 น. เวลา `Asia/Bangkok`
+- ไม่สแกนกระดาน Auto ทั้งหมดตอนเริ่มโปรเซสหรือหลัง Deploy
+- Event hook ภายในบอตและคำสั่ง `/auto run` ยังคงทำงานทันที; ตาราง 4 เวลาใช้สำหรับตรวจจับการเปลี่ยนแปลงที่เกิดจากโปรเซส/เครื่องมือภายนอก
+- รัน `npm run test:d1` เพื่อตรวจนโยบายเวลาและการลด polling

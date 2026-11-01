@@ -453,6 +453,44 @@ export async function ensureSchema() {
   if (!currentShockLogCols.has("rounds_left_before")) await q("alter table economic_shock_log add column rounds_left_before integer");
   if (!currentShockLogCols.has("last_run_id_before")) await q("alter table economic_shock_log add column last_run_id_before integer");
 
+  // D1 read optimization: partial indexes keep queue/status lookups on the small
+  // unprocessed subset instead of repeatedly scanning the historical tables.
+  // Check table/column existence first so older or partially migrated databases remain safe.
+  const tableNames = new Set((await q("select name from sqlite_master where type='table'")).map(x => x.name));
+  const ensureReadIndex = async (table, requiredColumns, sql) => {
+    if (!tableNames.has(table)) return;
+    const columns = new Set((await q(`pragma table_info('${table}')`)).map(x => x.name));
+    if (requiredColumns.every(column => columns.has(column))) await q(sql);
+  };
+  await ensureReadIndex("events", ["id", "analyzed"],
+    "create index if not exists ix_v291_events_pending_id on events(id) where analyzed=0");
+  await ensureReadIndex("events", ["author_id", "id", "analyzed"],
+    "create index if not exists ix_v291_events_pending_author on events(author_id,id) where analyzed=0");
+  await ensureReadIndex("events", ["msg_id", "analyzed"],
+    "create index if not exists ix_v291_events_analyzed_msg on events(msg_id) where analyzed=1 and msg_id is not null");
+  await ensureReadIndex("reactions", ["msg_id", "created_at", "analyzed"],
+    "create index if not exists ix_v291_reactions_pending_msg on reactions(msg_id,created_at) where analyzed=0");
+  await ensureReadIndex("analysis_runs", ["status", "id"],
+    "create index if not exists ix_v291_analysis_runs_status on analysis_runs(status,id)");
+  await ensureReadIndex("analysis_runs", ["key"],
+    "create index if not exists ix_v291_analysis_runs_key on analysis_runs(key)");
+  await ensureReadIndex("analysis_log", ["run_id", "code"],
+    "create index if not exists ix_v291_analysis_log_run_code on analysis_log(run_id,code)");
+  await ensureReadIndex("awb_events", ["status", "cross_effect_run_id", "code", "id"],
+    "create index if not exists ix_v291_awb_events_pending on awb_events(code,id) where status='accepted' and cross_effect_run_id is null");
+  await ensureReadIndex("rate_history", ["code", "id"],
+    "create index if not exists ix_v291_rate_history_code_id on rate_history(code,id desc)");
+  await ensureReadIndex("alerts", ["fired_at", "code"],
+    "create index if not exists ix_v291_alerts_open_code on alerts(code) where fired_at is null");
+  await ensureReadIndex("representatives", ["user_id", "code"],
+    "create index if not exists ix_v291_representatives_user_code on representatives(user_id,code)");
+  await ensureReadIndex("currencies", ["owner_id", "code"],
+    "create index if not exists ix_v291_currencies_owner on currencies(owner_id,code) where owner_id is not null");
+  await ensureReadIndex("guild_auto_posts", ["enabled", "guild_id", "route_key"],
+    "create index if not exists ix_v291_auto_enabled_order on guild_auto_posts(enabled,guild_id,route_key) where enabled=1");
+  await ensureReadIndex("analysis_run_deliveries", ["status", "next_attempt_at", "run_id", "created_at", "batch_no"],
+    "create index if not exists ix_v291_delivery_pending_order on analysis_run_deliveries(status,next_attempt_at,run_id,created_at,batch_no)");
+
   // Preserve old shock budgets without replaying their original spot-rate changes.
   const [legacyShocks] = await q("select name from sqlite_master where type='table' and name='economic_shocks_legacy_v3'");
   if (legacyShocks) {

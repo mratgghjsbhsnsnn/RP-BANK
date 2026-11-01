@@ -80,10 +80,26 @@ function notifyDatabaseChange(tables) {
 }
 // แคชคำสั่งอ่าน (select) อายุสั้น + รวมคำขอที่ซ้ำกันขณะกำลังรอ เพื่อลดการเรียก D1 ซ้ำ ๆ ในคำสั่งเดียว
 // ทุกคำสั่งเขียนจะล้างแคชทันที (generation) และผลที่เริ่มอ่านก่อนการเขียนจะไม่ถูกเก็บ จึงไม่ย้อนกลับเป็นค่าเก่าในโปรเซสนี้
-const READ_TTL_MS = 1500, READ_CACHE_MAX = 400;
+const READ_TTL_MS = 5000, READ_CACHE_MAX = 500;
 const readCache = new Map(), readInflight = new Map();
 let dbGeneration = 0;
 const isReadOnlySQL = sql => /^\s*(select|with)\b/i.test(sql) && !/\b(insert|update|delete|replace|returning)\b/i.test(sql);
+const d1ReadWarnings = new Map();
+function d1QueryShape(sql) {
+  return String(sql || "").replace(/'(?:''|[^'])*'/g, "'?' ")
+    .replace(/\b\d+(?:\.\d+)?\b/g, "?").replace(/\s+/g, " ").trim().slice(0, 150);
+}
+function reportD1Read(sql, meta = {}) {
+  const rowsRead = Number(meta.rows_read) || 0;
+  if (rowsRead < 5000) return;
+  const shape = d1QueryShape(sql), now = Date.now(), last = d1ReadWarnings.get(shape) || 0;
+  if (now - last < 5 * 60_000) return;
+  d1ReadWarnings.set(shape, now);
+  if (d1ReadWarnings.size > 200) {
+    for (const [key, at] of d1ReadWarnings) if (now - at > 30 * 60_000) d1ReadWarnings.delete(key);
+  }
+  console.warn(`[RP-BANK][D1] high row reads: ${rowsRead} · ${shape}`);
+}
 async function d1(sql, params) {
   const r = await fetch(
     `https://api.cloudflare.com/client/v4/accounts/${E.CF_ACCOUNT}/d1/database/${E.CF_DB}/query`,
@@ -94,7 +110,9 @@ async function d1(sql, params) {
       signal: AbortSignal.timeout(45_000) });
   const j = await r.json();
   if (!j.success) throw new Error("D1: " + JSON.stringify(j.errors));
-  return j.result[0]?.results || [];
+  const result = j.result?.[0] || {};
+  reportD1Read(sql, result.meta || {});
+  return result.results || [];
 }
 async function q(sql, params = []) {
   if (!isReadOnlySQL(sql)) {

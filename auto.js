@@ -13,6 +13,10 @@ const routeMap = new Map(ROUTES.map(r => [r.key, r]));
 const running = new Set();
 const runKey = (guildId, routeKey) => `${guildId}:${routeKey}`;
 const MAX_DESC = 3900;
+// Cross-process fallback scans run four times daily, after the main two-hour analysis window.
+export const AUTO_SYNC_CRON = "30 0,6,12,18 * * *";
+export const AUTO_SYNC_TIMEZONE = "Asia/Bangkok";
+export const AUTO_SYNC_SCHEDULE_TEXT = "00:30, 06:30, 12:30 และ 18:30 น. (เวลาไทย)";
 const clean = (v, n = 180) => String(v ?? "").replace(/@everyone|@here/g, "(mention ปิดไว้)").replace(/<@&?\d+>/g, "").slice(0, n);
 
 // ตารางต้นทาง -> กระดานที่อ่านข้อมูลจากตารางนั้น ทุกเส้นทาง Auto ใช้กลไกเดียวกัน
@@ -53,7 +57,13 @@ let alertFingerprintPending = false;
 let autoConfigFingerprint = null;
 let autoProbeCursor = 0;
 let autoTickRunning = false;
+let lastAutoProbeAt = 0;
+let lastAutoServicesCheckAt = 0;
 const AUTO_PROBE_BATCH = 80;
+// Local D1 writes still trigger immediate refresh via setDatabaseChangeHook.
+// Cross-process fallback checks run only four times per day to conserve D1 row reads.
+const AUTO_PROBE_INTERVAL_MS = 6 * 60 * 60_000;
+const AUTO_SERVICES_CHECK_INTERVAL_MS = 6 * 60 * 60_000;
 
 function queueLiveRefresh(routeKeys, delay = 350) {
   for (const key of routeKeys || []) if (routeMap.has(key)) pendingLiveRoutes.add(key);
@@ -102,10 +112,10 @@ async function refreshRolesIfChanged() {
     do {
       roleFingerprintPending = false;
       const fingerprint = await getRoleSourceFingerprint();
-      const changed = roleSourceFingerprint !== null && roleSourceFingerprint !== fingerprint;
+      const changed = roleSourceFingerprint === null || roleSourceFingerprint !== fingerprint;
       roleSourceFingerprint = fingerprint;
-      // Startup reconciliation is already scheduled by index.js. After that, reconcile only
-      // when membership/ownership/name/kind data actually changes, not on rate-only updates.
+      // Reconcile once on the first check, then only when membership/ownership/name/kind data changes.
+      // Rate-only updates do not change this fingerprint and never trigger a full role sync.
       if (changed && (await getMeta("roles_auto")) !== "0") await syncAutoRoles();
     } while (roleFingerprintPending);
   } catch (error) { console.error("automatic role refresh:", error?.message || error); }
@@ -152,8 +162,11 @@ async function refreshAutoConfigIfChanged() {
 
 async function tickAutoServices() {
   // These services have their own switches and must keep running even when /auto global is off.
-  // Role reconciliation can involve many Discord API calls, so do not block board publication on it.
-  refreshRolesIfChanged();
+  // Local writes are event-driven; external changes are checked only at the four daily slots.
+  const now = Date.now();
+  if (now - lastAutoServicesCheckAt < AUTO_SERVICES_CHECK_INTERVAL_MS) return;
+  lastAutoServicesCheckAt = now;
+  await refreshRolesIfChanged();
   await Promise.all([refreshPriceAlertsIfChanged(), refreshAutoConfigIfChanged()]);
 }
 
@@ -206,12 +219,12 @@ export const commands = [
     .addSubcommand(s => s.setName("configure").setDescription("ตั้งค่าการอัปเดตอัตโนมัติของช่องที่เลือก")
       .addStringOption(o => o.setName("route").setDescription("เลือกช่องตามหมวดธนาคาร").setRequired(true).addChoices(...routeChoices))
       .addBooleanOption(o => o.setName("enabled").setDescription("เปิดหรือปิดการอัปเดตอัตโนมัติ").setRequired(true))
-      .addIntegerOption(o => o.setName("interval").setDescription("ความถี่เป็นนาที (5–10080)").setMinValue(5).setMaxValue(10080))
+      .addIntegerOption(o => o.setName("interval").setDescription("ช่วงตรวจยืนยันข้อความกระดานเดิมเป็นนาที (ข้อมูลซิงก์วันละ 4 เวลา)").setMinValue(5).setMaxValue(10080))
       .addChannelOption(o => o.setName("channel").setDescription("ช่องปลายทาง (ไม่ระบุ = ใช้ช่องที่ผูกกับหมวดนี้)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
       .addStringOption(o => o.setName("layout").setDescription("รูปแบบกระดาน").addChoices({ name: "สรุปย่อ", value: "compact" }, { name: "รายละเอียด", value: "detailed" }))
       .addStringOption(o => o.setName("delivery").setDescription("รูปแบบการส่ง").addChoices({ name: "กระดานเดิม (แก้ไขข้อความเดิม)", value: "board" }, { name: "แจ้งเตือน (ส่งเมื่อข้อมูลเปลี่ยน)", value: "alert" })))
     .addSubcommand(s => s.setName("preset").setDescription("ติดตั้งค่าความถี่แนะนำให้ทุกช่องที่ผูกไว้ในครั้งเดียว")
-      .addStringOption(o => o.setName("profile").setDescription("รูปแบบความถี่").setRequired(true).addChoices({ name: "สมดุล", value: "balanced" }, { name: "อัปเดตถี่", value: "live" }, { name: "ประหยัดข้อความ", value: "quiet" }))
+      .addStringOption(o => o.setName("profile").setDescription("รูปแบบการตรวจยืนยันข้อความเดิม (รอบซิงก์ข้อมูลคงที่วันละ 4 เวลา)").setRequired(true).addChoices({ name: "สมดุล", value: "balanced" }, { name: "ตรวจยืนยันถี่", value: "live" }, { name: "ประหยัด API Discord", value: "quiet" }))
       .addBooleanOption(o => o.setName("enabled").setDescription("เปิดหรือปิดกระดานทั้งหมดที่ติดตั้งด้วย preset").setRequired(true)))
     .addSubcommand(s => s.setName("status").setDescription("ดูสถานะระบบอัตโนมัติทั้งหมดหรือเฉพาะช่อง")
       .addStringOption(o => o.setName("route").setDescription("หมวดที่ต้องการตรวจสอบ").addChoices(...routeChoices)))
@@ -485,10 +498,14 @@ export async function tickAuto() {
   try {
     if (!ctx.bot?.isReady?.()) return;
     await tickAutoServices();
+    // Scheduled cross-process safety probe. Writes made through this bot
+    // still publish immediately through setDatabaseChangeHook.
+    const now = Date.now();
+    if (now - lastAutoProbeAt < AUTO_PROBE_INTERVAL_MS) return;
+    lastAutoProbeAt = now;
     if ((await getMeta("auto_global")) === "0") return;
 
-    // Probe every enabled board on a rotating batch, not only rows whose interval elapsed.
-    // This catches direct/external D1 writes that bypass this process's q() write hook.
+    // Probe enabled boards in a rotating batch for changes made by another process.
     const [countRow] = await q("select count(*) as n from guild_auto_posts where enabled=1");
     const total = Number(countRow?.n) || 0;
     if (!total) { autoProbeCursor = 0; return; }
@@ -518,7 +535,7 @@ async function listStatus(routeKey = null, guildId = currentGuildId()) {
   const rs = routeKey ? await q("select * from guild_auto_posts where guild_id=? and route_key=?", [guildId, routeKey]) : await q("select * from guild_auto_posts where guild_id=? order by route_key", [guildId]);
   const globalOn = (await getMeta("auto_global")) !== "0";
   if (routeKey && !rs.length) return `หมวดนี้ยังไม่ได้ตั้งค่าอัตโนมัติ · ระบบรวม ${globalOn ? "เปิด" : "ปิด"}`;
-  const lines = rs.map(x => `${routeMap.get(x.route_key)?.name || x.route_key}\nสถานะ: ${x.enabled ? "เปิด" : "หยุด"} · ซิงก์ทันทีเมื่อข้อมูลต้นทางเปลี่ยน + สแกนฐานข้อมูลทุก 30 วินาที · รอบสำรอง ${num(x.interval_minutes)} นาที · ${x.delivery === "alert" ? "แจ้งเตือนเมื่อข้อมูลเปลี่ยน" : "แก้ไขกระดานเดิม"} · ${x.layout === "compact" ? "สรุปย่อ" : "รายละเอียด"}\nช่อง: ${x.channel_id ? `<#${x.channel_id}>` : "ใช้ช่องที่ผูกไว้"}\nอัปเดตล่าสุด: ${dateText(x.last_sent_at)} · ผล: ${clean(x.last_status || "ยังไม่ทำงาน", 40)}${x.last_error ? `\nข้อผิดพลาด: ${clean(x.last_error, 160)}` : ""}`);
+  const lines = rs.map(x => `${routeMap.get(x.route_key)?.name || x.route_key}\nสถานะ: ${x.enabled ? "เปิด" : "หยุด"} · ซิงก์ทันทีเมื่อข้อมูลเปลี่ยนผ่านบอต + ตรวจ D1 ภายนอกวันละ 4 เวลา (${AUTO_SYNC_SCHEDULE_TEXT}) · ตรวจยืนยันข้อความเดิมทุก ${num(x.interval_minutes)} นาที · ${x.delivery === "alert" ? "แจ้งเตือนเมื่อข้อมูลเปลี่ยน" : "แก้ไขกระดานเดิม"} · ${x.layout === "compact" ? "สรุปย่อ" : "รายละเอียด"}\nช่อง: ${x.channel_id ? `<#${x.channel_id}>` : "ใช้ช่องที่ผูกไว้"}\nอัปเดตล่าสุด: ${dateText(x.last_sent_at)} · ผล: ${clean(x.last_status || "ยังไม่ทำงาน", 40)}${x.last_error ? `\nข้อผิดพลาด: ${clean(x.last_error, 160)}` : ""}`);
   return `ระบบรวม: **${globalOn ? "เปิด" : "ปิด"}**\n\n${lines.join("\n\n") || "ยังไม่มีการตั้งค่ากระดานอัตโนมัติ"}`;
 }
 
@@ -607,7 +624,7 @@ export async function handle(i, say) {
     queueLiveRefresh(["admin"]);
     if (!enabled) return say(`บันทึกการตั้งค่าแล้ว · ปิดการอัปเดตอัตโนมัติของ **${routeMap.get(route)?.name || route}** · ช่อง <#${mapped}>`);
     const result = await publish(i.guildId, route, { force: true });
-    return say(result.ok ? `เปิดกระดานอัตโนมัติแล้ว · **${routeMap.get(route)?.name || route}** · <#${mapped}> · ซิงก์ทันทีเมื่อข้อมูลต้นทางเปลี่ยน + สแกน D1 ทุก 30 วินาที (รอบสำรอง ${interval} นาที) · ${delivery === "board" ? "แก้ไขกระดานเดิม" : "ส่งแจ้งเตือนเมื่อข้อมูลเปลี่ยน"}` : `บันทึกการตั้งค่าแล้ว แต่ส่งกระดานไม่สำเร็จ: ${result.reason}`);
+    return say(result.ok ? `เปิดกระดานอัตโนมัติแล้ว · **${routeMap.get(route)?.name || route}** · <#${mapped}> · ซิงก์ทันทีเมื่อข้อมูลเปลี่ยนผ่านบอต + ตรวจ D1 ภายนอกวันละ 4 เวลา (${AUTO_SYNC_SCHEDULE_TEXT}) · ตรวจยืนยันข้อความเดิมทุก ${interval} นาที · ${delivery === "board" ? "แก้ไขกระดานเดิม" : "ส่งแจ้งเตือนเมื่อข้อมูลเปลี่ยน"}` : `บันทึกการตั้งค่าแล้ว แต่ส่งกระดานไม่สำเร็จ: ${result.reason}`);
   }
   if (sub === "run") {
     const result = await publish(i.guildId, route, { force: true });

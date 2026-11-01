@@ -131,12 +131,24 @@ async function flush() {
 }
 setInterval(flush, 10000);
 
+let repsCache = null, repsCacheExpiresAt = 0, repsLoadInFlight = null;
 async function loadReps() {
-  const map = new Map();
-  const add = (u, code, role, w) => { if (!map.has(u)) map.set(u, []); map.get(u).push({ code, role, w }); };
-  (await q("select owner_id,code from currencies where owner_id is not null")).forEach(r => add(r.owner_id, r.code, "owner", ROLE_W.owner));
-  (await q("select user_id,code,role,weight from representatives")).forEach(r => add(r.user_id, r.code, r.role, Number(r.weight) || ROLE_W[r.role] || 1));
-  return map;
+  if (repsCache && repsCacheExpiresAt > Date.now()) return repsCache;
+  if (repsLoadInFlight) return repsLoadInFlight;
+  repsLoadInFlight = (async () => {
+    const map = new Map();
+    const add = (u, code, role, w) => { if (!map.has(u)) map.set(u, []); map.get(u).push({ code, role, w }); };
+    const [owners, representatives] = await Promise.all([
+      q("select owner_id,code from currencies where owner_id is not null"),
+      q("select user_id,code,role,weight from representatives")
+    ]);
+    owners.forEach(r => add(r.owner_id, r.code, "owner", ROLE_W.owner));
+    representatives.forEach(r => add(r.user_id, r.code, r.role, Number(r.weight) || ROLE_W[r.role] || 1));
+    repsCache = map;
+    repsCacheExpiresAt = Date.now() + 5000;
+    return map;
+  })().finally(() => { repsLoadInFlight = null; });
+  return repsLoadInFlight;
 }
 const tagOf = (uid, reps) => {
   const L = reps.get(uid);
@@ -266,7 +278,7 @@ let scheduledAnalysisCheckRunning = false;
 let activeAnalysisLockToken = null;
 let activeAnalysisLeaseLost = false;
 const ANALYSIS_LEASE_MINUTES = 5;
-const ANALYSIS_HEARTBEAT_MS = 30_000;
+const ANALYSIS_HEARTBEAT_MS = 60_000;
 const analysisQueue = createSerialQueue({
   onError: (error, key) => console.error(`[analysis queue ${key}]`, error?.message || error)
 });
@@ -380,16 +392,23 @@ function analysisQueueStatusText(key, backlog = {}) {
 async function getAnalysisBacklog() {
   const consumedIds = (analysisProgress.consumedEventIds || []).map(Number).filter(Number.isInteger);
   const consumedSql = consumedIds.length ? ` and id not in (${consumedIds.join(",")})` : "";
-  const messageRows = await q(`select count(*) as n from events where analyzed=0${consumedSql}`);
-  // Reactions are counted independently. A reaction may arrive after its parent message
-  // was analyzed and will be carried into the next round as context-only input.
-  const reactionRows = await q("select count(*) as n from reactions where analyzed=0");
   const acceptedIds = (analysisProgress.acceptedEventIds || []).map(Number).filter(Number.isInteger);
   const acceptedSql = acceptedIds.length ? ` and id not in (${acceptedIds.join(",")})` : "";
-  const [eventCount] = await q(`select count(*) as n from awb_events where status='accepted' and cross_effect_run_id is null${acceptedSql}`);
-  const eventsByCurrency = await q(`select code,count(*) as n from awb_events where status='accepted' and cross_effect_run_id is null${acceptedSql} group by code order by n desc,code limit 5`);
-  const allCodes = await q(`select count(distinct code) as n from awb_events where status='accepted' and cross_effect_run_id is null${acceptedSql}`);
-  const authors = await q(`select coalesce(author_id,'') as author_id,count(*) as n from events where analyzed=0${consumedSql} group by coalesce(author_id,'')`);
+  // One grouped scan supplies both the top currencies and the totals; the old version
+  // scanned awb_events three separate times for count, group-by and distinct-code count.
+  const [authors, reactionRows, acceptedByCurrency, recentRows, activeRows, leaseRows] = await Promise.all([
+    q(`select coalesce(author_id,'') as author_id,count(*) as n from events where analyzed=0${consumedSql} group by coalesce(author_id,'')`),
+    q("select count(*) as n from reactions where analyzed=0"),
+    q(`select code,count(*) as n,sum(count(*)) over() as total_n,count(*) over() as code_n
+      from awb_events where status='accepted' and cross_effect_run_id is null${acceptedSql}
+      group by code order by n desc,code limit 5`),
+    q("select finished_at,started_at from analysis_runs where status='done' order by id desc limit 1"),
+    q("select id,key,kind,status,started_at from analysis_runs where status in ('running','partial') order by id desc limit 1"),
+    q("select expires_at,updated_at from system_locks where lock_key='analysis' and expires_at>datetime('now') limit 1")
+  ]);
+  const messages = authors.reduce((sum, row) => sum + (Number(row.n) || 0), 0);
+  const acceptedTotal = Number(acceptedByCurrency[0]?.total_n) || 0;
+  const acceptedCodeCount = Number(acceptedByCurrency[0]?.code_n) || 0;
   const reps = await loadReps().catch(() => new Map());
   const perCurrency = new Map();
   let genericMessages = 0;
@@ -402,25 +421,23 @@ async function getAnalysisBacklog() {
   }
   const messagesByCurrency = [...perCurrency.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .slice(0, 5).map(([code, n]) => ({ code, n }));
-  const [recent] = await q("select finished_at,started_at from analysis_runs where status='done' order by id desc limit 1");
+  const recent = recentRows[0];
   const lastEnd = Date.parse(String(recent?.finished_at || recent?.started_at || "").replace(" ", "T") + "Z");
   const allowed = Number.isFinite(lastEnd) ? lastEnd + 2 * 60 * 60_000 : 0;
   const nextAllowedAt = allowed > Date.now()
     ? new Intl.DateTimeFormat("th-TH", { timeZone: TZN, dateStyle: "medium", timeStyle: "short" }).format(new Date(allowed))
     : nextAnalysisTime();
-  const [activeRun] = await q("select id,key,kind,status,started_at from analysis_runs where status in ('running','partial') order by id desc limit 1");
-  const [lease] = await q("select expires_at,updated_at from system_locks where lock_key='analysis' and expires_at>datetime('now') limit 1");
   return {
-    messages: Number(messageRows?.[0]?.n) || 0,
+    messages,
     reactions: Number(reactionRows?.[0]?.n) || 0,
-    events: Number(eventCount?.n) || 0,
-    eventsByCurrency: eventsByCurrency.map(x => ({ code: x.code, n: Number(x.n) || 0 })),
-    moreEventCurrencies: Math.max(0, (Number(allCodes?.[0]?.n) || 0) - eventsByCurrency.length),
+    events: acceptedTotal,
+    eventsByCurrency: acceptedByCurrency.map(x => ({ code: x.code, n: Number(x.n) || 0 })),
+    moreEventCurrencies: Math.max(0, acceptedCodeCount - acceptedByCurrency.length),
     messagesByCurrency,
     genericMessages,
-    activeRun: activeRun || null,
-    leaseExpiresAt: lease?.expires_at || null,
-    leaseHeartbeatAt: lease?.updated_at || null,
+    activeRun: activeRows[0] || null,
+    leaseExpiresAt: leaseRows[0]?.expires_at || null,
+    leaseHeartbeatAt: leaseRows[0]?.updated_at || null,
     nextAllowedAt
   };
 }
@@ -448,22 +465,21 @@ async function markConsumedInputs(counts, run) {
 // A worker may renew only the lease it owns; expired leases can be reclaimed safely.
 async function acquireSystemLock(lockKey, token, minutes = 15) {
   const duration = Math.max(1, Math.min(180, Math.trunc(Number(minutes) || 90)));
-  await q(`insert into system_locks (lock_key,owner_token,expires_at,updated_at)
+  const lease = await q(`insert into system_locks (lock_key,owner_token,expires_at,updated_at)
     values (?,?,datetime('now','+${duration} minutes'),datetime('now'))
     on conflict(lock_key) do update set owner_token=excluded.owner_token,
       expires_at=excluded.expires_at,updated_at=datetime('now')
-    where datetime(system_locks.expires_at)<=datetime('now')`, [lockKey, token]);
-  const [lease] = await q("select owner_token from system_locks where lock_key=?", [lockKey]);
-  return lease?.owner_token === token;
+    where datetime(system_locks.expires_at)<=datetime('now')
+    returning owner_token`, [lockKey, token]);
+  return lease[0]?.owner_token === token;
 }
 
 async function renewSystemLock(lockKey, token, minutes = 15) {
   if (!token) throw new Error(`ไม่พบ token ของ lease: ${lockKey}`);
   const duration = Math.max(1, Math.min(180, Math.trunc(Number(minutes) || 90)));
-  await q(`update system_locks set expires_at=datetime('now','+${duration} minutes'),updated_at=datetime('now')
-    where lock_key=? and owner_token=?`, [lockKey, token]);
-  const [lease] = await q("select owner_token from system_locks where lock_key=?", [lockKey]);
-  if (lease?.owner_token !== token) throw new Error(`สูญเสียสิทธิ์ประมวลผลระหว่างทำงาน: ${lockKey}`);
+  const lease = await q(`update system_locks set expires_at=datetime('now','+${duration} minutes'),updated_at=datetime('now')
+    where lock_key=? and owner_token=? returning owner_token`, [lockKey, token]);
+  if (lease[0]?.owner_token !== token) throw new Error(`สูญเสียสิทธิ์ประมวลผลระหว่างทำงาน: ${lockKey}`);
   return true;
 }
 
@@ -900,7 +916,6 @@ async function ensureScheduledAnalysis() {
       return;
     }
     console.log("วิเคราะห์อัตโนมัติทุก 2 ชั่วโมง:", r.n, "สกุลเงิน ล้มเหลว", r.failed);
-    roles.autoSyncAll().catch(e => console.error("roles.autoSyncAll:", e.message));
     await publishAnalysisRound(r, "ทุก 2 ชั่วโมง");
   } catch (e) { console.error("ensureScheduledAnalysis:", e.message); }
   finally { scheduledAnalysisCheckRunning = false; }
@@ -1761,7 +1776,7 @@ async function onCommand(i) {
           backlog = await getAnalysisBacklog().catch(() => backlog);
           await say(analysisQueueStatusText(key, backlog));
         } catch (error) { console.warn("analysis status refresh:", error?.message || error); }
-      }, 30000);
+      }, 60000);
       refresh.unref?.();
       try {
         const r = await task;
@@ -2087,9 +2102,6 @@ bot.once(Events.ClientReady, async () => {
   } catch (e) { console.error("เชื่อมฐานข้อมูลไม่สำเร็จ:", e.message); }
   // Do not run analysis immediately at startup; wait for the next two-hour clock slot.
   await q("delete from fx_forecast_ticks where applied_at is null").catch(e => console.warn("disable pending five-minute forecasts:", e.message));
-  setTimeout(roles.autoSyncAll, 60000);
-  // Catch up every enabled Auto board after startup, including changes made while the bot was offline.
-  setTimeout(() => autos.publishAllEnabledRoutes().catch(e => console.error("Auto startup sync:", e.message)), 65000);
 });
 bot.on(Events.ChannelDelete, ch => {
   Promise.all([
@@ -2160,7 +2172,7 @@ bot.on(Events.InteractionCreate, i => withGuildContext(i.guildId, async () => {
 cron.schedule("0 */2 * * *", ensureScheduledAnalysis, { timezone: TZN }); // วิเคราะห์อัตโนมัติทุก 2 ชั่วโมง (สูงสุด 12 รอบ/วัน)
 cron.schedule("10 */2 * * *", tickEvents, { timezone: TZN }); // ตรวจ Event ทุก 2 ชั่วโมง ไม่รัน AI ตอนเริ่มบอต
 setInterval(gold.tickGold, 30 * 60e3);
-setInterval(autos.tickAuto, 30 * 1000); // อัปเดตกระดานอัตโนมัติที่ถึงกำหนด ทุก 30 วินาที
+cron.schedule(autos.AUTO_SYNC_CRON, autos.tickAuto, { timezone: autos.AUTO_SYNC_TIMEZONE }); // ตรวจ D1/กระดาน Auto ข้ามโปรเซสวันละ 4 เวลา
 setTimeout(gold.tickGold, 120000);
 http.createServer((_, res) => res.end("ok")).listen(E.PORT || 3000);
 process.on("unhandledRejection", e => console.error(e));

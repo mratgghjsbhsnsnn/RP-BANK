@@ -7,7 +7,7 @@ const policy = await readFile(new URL("./analysis-policy.js", import.meta.url), 
 
 assert.equal(ANALYSIS_INTERVAL_HOURS, 2);
 assert.match(index, /const ANALYSIS_LEASE_MINUTES = 5/);
-assert.match(index, /const ANALYSIS_HEARTBEAT_MS = 30_000/);
+assert.match(index, /const ANALYSIS_HEARTBEAT_MS = 60_000/);
 assert.match(index, /select expires_at,updated_at from system_locks where lock_key=\'analysis\'/);
 assert.match(index, /await assertAnalysisLease\(\)/);
 assert.equal(ANALYSIS_BATCH_SIZE, 12);
@@ -54,7 +54,8 @@ assert.match(index, /recovered\.noData \|\| recovered\.skipped/);
 assert.match(index, /สถานะล่าสุดเกิน 2 นาที แต่ Worker ยังทำงานอยู่/);
 assert.match(index, /พบรอบค้าง · รอกู้คืน ไม่ได้กำลังวิเคราะห์อยู่/);
 
-assert.ok(index.indexOf("const open =") < index.indexOf("const recent ="), "recovery must run before cooldown");
+const executeAnalysisSource = index.slice(index.indexOf("async function executeAnalysis"));
+assert.ok(executeAnalysisSource.indexOf("const open =") < executeAnalysisSource.indexOf("const recent ="), "recovery must run before cooldown");
 assert.doesNotMatch(index, /from "\.\/volatility\.js"/);
 assert.match(index, /coalesce\(e\.decided_at,e\.created_at\)/);
 assert.match(index, /update events set analyzed=1 where analyzed=0 and id in/);
