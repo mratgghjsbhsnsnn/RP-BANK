@@ -265,6 +265,8 @@ function carryoverSQL(runId, list, remedies = []) {
 let scheduledAnalysisCheckRunning = false;
 let activeAnalysisLockToken = null;
 let activeAnalysisLeaseLost = false;
+const ANALYSIS_LEASE_MINUTES = 5;
+const ANALYSIS_HEARTBEAT_MS = 30_000;
 const analysisQueue = createSerialQueue({
   onError: (error, key) => console.error(`[analysis queue ${key}]`, error?.message || error)
 });
@@ -351,8 +353,8 @@ function analysisQueueStatusText(key, backlog = {}) {
   const activeLine = qState.activeKey
     ? `งานที่กำลังทำอยู่ในโปรเซสนี้: ${qState.activeKey}`
     : remoteBusy ? (backlog.activeRun
-      ? `งานที่กำลังทำใน D1: รอบ #${backlog.activeRun.id} (${backlog.activeRun.key}) · เริ่ม ${backlog.activeRun.started_at || "ไม่ทราบเวลา"}`
-      : `D1 มีล็อกวิเคราะห์ใช้งานอยู่ถึง ${backlog.leaseExpiresAt}`)
+      ? `งานที่กำลังทำใน D1: รอบ #${backlog.activeRun.id} (${backlog.activeRun.key}) · เริ่ม ${backlog.activeRun.started_at || "ไม่ทราบเวลา"}${backlog.leaseHeartbeatAt ? ` · Heartbeat ${backlog.leaseHeartbeatAt}` : ""} · Lock ถึง ${backlog.leaseExpiresAt}`
+      : `D1 มีล็อกวิเคราะห์ใช้งานอยู่ถึง ${backlog.leaseExpiresAt}${backlog.leaseHeartbeatAt ? ` · Heartbeat ${backlog.leaseHeartbeatAt}` : ""}`)
       : recoverableRun ? `รอบ #${backlog.activeRun.id} (${backlog.activeRun.key}) สถานะ ${backlog.activeRun.status} · ไม่มีล็อกที่ยังใช้งาน จึงรอกู้คืนรอบนี้ก่อนเริ่มรอบใหม่`
         : "ไม่มีงานวิเคราะห์อื่นกำลังทำอยู่";
   const eventByCurrency = (backlog.eventsByCurrency || []).map(x => `${x.code} ${x.n}`).join(" · ");
@@ -407,7 +409,7 @@ async function getAnalysisBacklog() {
     ? new Intl.DateTimeFormat("th-TH", { timeZone: TZN, dateStyle: "medium", timeStyle: "short" }).format(new Date(allowed))
     : nextAnalysisTime();
   const [activeRun] = await q("select id,key,kind,status,started_at from analysis_runs where status in ('running','partial') order by id desc limit 1");
-  const [lease] = await q("select expires_at from system_locks where lock_key='analysis' and expires_at>datetime('now') limit 1");
+  const [lease] = await q("select expires_at,updated_at from system_locks where lock_key='analysis' and expires_at>datetime('now') limit 1");
   return {
     messages: Number(messageRows?.[0]?.n) || 0,
     reactions: Number(reactionRows?.[0]?.n) || 0,
@@ -418,11 +420,13 @@ async function getAnalysisBacklog() {
     genericMessages,
     activeRun: activeRun || null,
     leaseExpiresAt: lease?.expires_at || null,
+    leaseHeartbeatAt: lease?.updated_at || null,
     nextAllowedAt
   };
 }
-function assertAnalysisLease() {
+async function assertAnalysisLease() {
   if (activeAnalysisLeaseLost) throw new Error("ระบบสูญเสียสิทธิ์ล็อกกลางระหว่างประมวลผล จึงหยุดเขียนข้อมูลเพื่อป้องกันผลซ้ำ; งานจะถูกกู้คืนจาก D1 ในรอบถัดไป");
+  await renewSystemLock("analysis", activeAnalysisLockToken, ANALYSIS_LEASE_MINUTES);
 }
 async function markConsumedInputs(counts, run) {
   const hasExplicitQueue = Array.isArray(counts?.consumedEventIds);
@@ -513,16 +517,20 @@ async function executeAnalysis(key, kind) {
     failedBatches: 0, currentBatch: 0, snapshotToId: null, snapshotStartedAt: null,
     acceptedEventIds: [], consumedEventIds: [], note: "รอสิทธิ์ล็อกกลางเพื่อไม่ให้หลายโปรเซสเขียนผลพร้อมกัน" });
   try {
-    await acquireSystemLockWithWait("analysis", token, 15);
+    await acquireSystemLockWithWait("analysis", token, ANALYSIS_LEASE_MINUTES);
     activeAnalysisLockToken = token;
     activeAnalysisLeaseLost = false;
     // Heartbeat keeps a live long analysis leased; a crashed worker releases naturally
-    // after 15 minutes so the next two-hour check can recover it.
+    // after the 5-minute lease expires so the next worker can recover the run safely.
+    let heartbeatInFlight = false;
     heartbeat = setInterval(() => {
       updateAnalysisProgress({ heartbeatAt: Date.now() });
-      renewSystemLock("analysis", token, 15)
-        .catch(e => { activeAnalysisLeaseLost = true; console.error("analysis lock heartbeat:", e.message); });
-    }, 60_000);
+      if (heartbeatInFlight) return;
+      heartbeatInFlight = true;
+      renewSystemLock("analysis", token, ANALYSIS_LEASE_MINUTES)
+        .catch(e => { activeAnalysisLeaseLost = true; console.error("analysis lock heartbeat:", e.message); })
+        .finally(() => { heartbeatInFlight = false; });
+    }, ANALYSIS_HEARTBEAT_MS);
     heartbeat.unref?.();
     await flush();
     // Recover an unfinished round before applying the two-hour cooldown. The old order
@@ -577,7 +585,7 @@ async function processRun(run) {
   updateAnalysisProgress({ key: run.key, kind: run.kind, stage: "collecting",
     snapshotToId: Number(run.to_id) || 0, snapshotStartedAt: run.started_at || null, consumedEventIds: [],
     note: `กำลังจับภาพข้อมูลถึงรายการ #${Number(run.to_id) || 0}; ข้อมูลใหม่กว่านี้จะอยู่ในช่องรอรอบ #2` });
-  await renewSystemLock("analysis", activeAnalysisLockToken, 15);
+  await assertAnalysisLease();
   const all = await q("select code,name,country,rate,locked,coalesce(kind,'rp') as kind from currencies order by code");
   // Accepted owner events are separate from chat messages: the source rate is already changed,
   // but the event still needs one AI pass for its indirect effects on other countries.
@@ -625,10 +633,10 @@ async function processRun(run) {
     const reps = await loadReps();
     const collected = await collect(run, reps);
     const inp0 = await filterInput(collected);   // คัดกรองคุยเล่นก่อนสกัดประเด็น
-    assertAnalysisLease();
+    await assertAnalysisLease();
     // ประเมินการสวมบทบาทแก้สถานการณ์หลังเหตุการณ์ ข้อความที่ใช้แล้วถูกตัดออกจากข่าว (ใช้ครั้งเดียว)
     const rem = await assessRemedies(inp0.kept, pendingAcceptedEvents.map(e => Number(e.id)).filter(Number.isInteger));
-    assertAnalysisLease();
+    await assertAnalysisLease();
     const inp = rem.used.size ? { ...inp0, ...rebuild(inp0, rem.used) } : inp0;
     counts = { ...inp0.count, consumedEventIds: inp0.consumedEventIds || [], runStartedAt: run.started_at, remedies: rem.results };
     updateAnalysisProgress({ consumedEventIds: counts.consumedEventIds });
@@ -642,7 +650,7 @@ async function processRun(run) {
             Number.isFinite(Number(issue.credibility)) && Number(issue.credibility) >= 0 && Number(issue.credibility) <= 1 &&
             Number.isFinite(Number(issue.relevance)) && Number(issue.relevance) >= 0 && Number(issue.relevance) <= 1),
         "สกัดประเด็นโลก");
-      assertAnalysisLease();
+      await assertAnalysisLease();
       // ประเด็นต้องมีข้อความใหม่ที่ผ่านการคัดกรองรองรับ และมีความน่าเชื่อถือ×ความเกี่ยวข้องไม่ต่ำเกินไป (กันประเด็นที่ AI ดึงจากข้อมูลเก่า)
       issues = (Array.isArray(o.issues) ? o.issues : []).filter(x => (Array.isArray(x.msgs) ? x.msgs : []).some(m => inp.valid.has(Number(m))) && (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.15).slice(0, 30)
         .map((x, n) => ({ ...x, id: n + 1, ongoing: x.ongoing === true }));
@@ -659,13 +667,13 @@ async function processRun(run) {
   const shockRows = await q("select distinct code from economic_shocks where active=1 and rounds_left>0");
   const shockCodes = new Set(shockRows.map(x => String(x.code).toUpperCase()));
   if (!hasFreshInputs && !shockCodes.size) {
-    assertAnalysisLease();
+    await assertAnalysisLease();
     if (counts.worldUpdated) {
       await setMeta("world", world);
       await setMeta("issues_ongoing", JSON.stringify(issues.filter(x => x.ongoing).slice(0, 8)));
     }
     await markConsumedInputs(counts, run);
-    assertAnalysisLease();
+    await assertAnalysisLease();
     await q("update analysis_runs set status='done',finished_at=datetime('now'),n=0,failed=0 where id=?", [run.id]);
     const [noDataRun] = await q("select * from analysis_runs where id=?", [run.id]);
     updateAnalysisProgress({ stage: "no_data", totalCurrencies: 0, processedCurrencies: 0,
@@ -685,7 +693,7 @@ async function processRun(run) {
   let failed = 0, ai = false, processedCurrencies = 0, failedBatches = 0;
   for (let batchNo = 0; batchNo < batches.length; batchNo++) {
     const k = batchNo * ANALYSIS_BATCH_SIZE;
-    await renewSystemLock("analysis", activeAnalysisLockToken, 15);
+    await assertAnalysisLease();
     const slice = batches[batchNo], codes = new Set(slice.map(c => c.code));
     updateAnalysisProgress({ stage: usesAIInputs ? "analyzing" : "calculating", currentBatch: batchNo + 1,
       note: `${hasFreshInputs ? "กำลังวิเคราะห์" : "กำลังคำนวณ"}ชุด ${batchNo + 1}/${batches.length} · ${slice.length} สกุลเงิน` });
@@ -718,7 +726,7 @@ async function processRun(run) {
                 typeof item.outlook === "string" && item.outlook.trim().length >= 2;
             });
           }, "วิเคราะห์ผลกระทบรายสกุลเงิน");
-        assertAnalysisLease();
+        await assertAnalysisLease();
         out = extractBatchResults(o, slice);
         if (!out.length) console.warn(`ชุดที่ ${batchNo + 1}: AI ไม่ส่งผลรายสกุลเงินที่อ่านได้ (${Object.keys(o || {}).slice(0, 5).join(",")})`);
       }
@@ -781,7 +789,7 @@ async function processRun(run) {
         const ap = applyRemedies(run.id, d, remedies);
         stmts.push(...rowSQL(run.id, c, ap.d), ...ap.sql, ...carryoverSQL(run.id, shocks, remedies));
       }
-      assertAnalysisLease();
+      await assertAnalysisLease();
       if (stmts.length) await q(stmts.join("\n"));
     } catch (e) { failed++; failedBatches++; console.error("ชุดที่", batchNo + 1, e.message); }
     processedCurrencies += slice.length;
@@ -789,7 +797,7 @@ async function processRun(run) {
       failedBatches, note: `จบชุด ${batchNo + 1}/${batches.length} · เหลือ ${Math.max(0, todo.length - processedCurrencies)} สกุลเงิน` });
   }
   updateAnalysisProgress({ stage: "committing", note: "กำลังตรวจสอบผลและบันทึกประวัติ" });
-  assertAnalysisLease();
+  await assertAnalysisLease();
   { const U = await union.analyzeUnions(run, { issues, world, done, loadCarryovers, carryoverSQL, acceptedEvents: acceptedEventContext, remedies: counts.remedies || [], applyRemedies }); failed += U.failed; }
   // Do not activate carryover shocks from a partial run. A same-run shock must never
   // feed back into the spot calculation that created it.
@@ -804,7 +812,7 @@ async function processRun(run) {
     await setMeta("issues_ongoing", JSON.stringify(issues.filter(x => x.ongoing).slice(0, 8)));
   }
   if (!failed) {
-    assertAnalysisLease();
+    await assertAnalysisLease();
     if (pendingAcceptedEvents.length) {
       const ids = pendingAcceptedEvents.map(e => Number(e.id)).filter(Number.isInteger);
       const globalIds = [...new Set(pendingAcceptedEvents.map(e => Number(e.global_event_id)).filter(Number.isInteger))];
@@ -820,7 +828,7 @@ async function processRun(run) {
     await markConsumedInputs(counts, run);
     await q("delete from events where analyzed=1 and created_at < datetime('now','-7 day') and not exists (select 1 from reactions r where r.msg_id=events.msg_id and r.analyzed=0)");
     await q("delete from reactions where analyzed=1 and created_at < datetime('now','-14 day')");
-    assertAnalysisLease();
+    await assertAnalysisLease();
   }
   if (!failed && !counts.remedyNotified) {
     for (const r of counts.remedies || []) if (r.owner_id) dm(r.owner_id, { embeds: [new EmbedBuilder().setColor(r.score >= 0.5 ? COL.up : COL.gold).setTitle(`ผลประเมินการแก้ไขสถานการณ์ · ${r.code}`)
@@ -833,7 +841,7 @@ async function processRun(run) {
     from awb_events e left join currencies c on c.code=e.code
     where e.status='accepted' and e.cross_effect_run_id=?
     order by e.id desc limit 10`, [run.id]);
-  assertAnalysisLease();
+  await assertAnalysisLease();
   await q("update analysis_runs set status=?, finished_at=datetime('now'), n=?, failed=? where id=?", [failed ? "partial" : "done", changes.length, failed, run.id]);
   const [finalRun] = await q("select * from analysis_runs where id=?", [run.id]);
   // Optional post-processing must not leave a completed FX run marked done but unpublished.

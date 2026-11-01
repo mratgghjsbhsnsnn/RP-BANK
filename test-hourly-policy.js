@@ -6,6 +6,10 @@ const index = await readFile(new URL("./index.js", import.meta.url), "utf8");
 const policy = await readFile(new URL("./analysis-policy.js", import.meta.url), "utf8");
 
 assert.equal(ANALYSIS_INTERVAL_HOURS, 2);
+assert.match(index, /const ANALYSIS_LEASE_MINUTES = 5/);
+assert.match(index, /const ANALYSIS_HEARTBEAT_MS = 30_000/);
+assert.match(index, /select expires_at,updated_at from system_locks where lock_key=\'analysis\'/);
+assert.match(index, /await assertAnalysisLease\(\)/);
 assert.equal(ANALYSIS_BATCH_SIZE, 12);
 assert.equal(MAX_ACCEPTED_EVENTS_PER_CURRENCY, 12);
 assert.equal(MAX_ACCEPTED_EVENTS_PER_RUN, 48);

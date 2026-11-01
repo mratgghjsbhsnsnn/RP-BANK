@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { createAIFallback, AI_PROVIDER_ORDER } from "./ai-fallback.js";
+import { createAIFallback, AI_PROVIDER_ORDER, getAIProviderOrder } from "./ai-fallback.js";
 
 const ok = body => new Response(JSON.stringify(body), {
-  status: 200,
-  headers: { "Content-Type": "application/json" },
+  status: 200, headers: { "Content-Type": "application/json" },
 });
-const fail = (status, message) => new Response(JSON.stringify({ error: { message } }), {
-  status,
-  headers: { "Content-Type": "application/json" },
+const fail = (status, message, headers = {}) => new Response(JSON.stringify({ error: { message } }), {
+  status, headers: { "Content-Type": "application/json", ...headers },
 });
 const openAI = content => ok({ choices: [{ finish_reason: "stop", message: { content } }] });
 const gemini = text => ok({ candidates: [{ finishReason: "STOP", content: { parts: [{ text }] } }] });
@@ -15,11 +13,15 @@ const quietLogger = { warn() {}, error() {} };
 
 assert.deepEqual(AI_PROVIDER_ORDER.map(x => x.model), [
   "openai/gpt-oss-120b",
-  "thinkingmachines/inkling:free",
+  "openrouter/free",
   "gemini-3.8-flash",
 ]);
+assert.deepEqual(getAIProviderOrder({ GROQ_MODEL: "openai/gpt-oss-20b", OPENROUTER_MODEL: "nvidia/nemotron-3-ultra:free" }).map(x => x.model), [
+  "openai/gpt-oss-20b", "nvidia/nemotron-3-ultra:free", "gemini-3.8-flash",
+]);
+assert.equal(getAIProviderOrder({ OPENROUTER_MODEL: "thinkingmachines/inkling:free" })[1].model, "openrouter/free", "legacy unsupported model must not override the working free router");
 
-// Groq HTTP failure -> OpenRouter succeeds; Gemini must not be called.
+// Groq HTTP failure -> OpenRouter Free Router succeeds; Gemini must not be called.
 {
   const calls = [];
   const request = createAIFallback({
@@ -80,31 +82,29 @@ assert.deepEqual(AI_PROVIDER_ORDER.map(x => x.model), [
 {
   const calls = [];
   const request = createAIFallback({
-    env: { GEMINI_API_KEY: "m" },
-    logger: quietLogger,
+    env: { GEMINI_API_KEY: "m" }, logger: quietLogger,
     fetchImpl: async url => { calls.push(url); return gemini('{"ok":true}'); },
   });
   const result = await request("test", { validate: value => value.ok === true });
   assert.equal(result.ok, true);
   assert.equal(calls.length, 1);
-  assert.match(calls[0], /generativelanguage/);
+  assert.match(calls[0], /models\/gemini-3\.8-flash:generateContent/);
 }
 
-// A legitimate zero-change style result is not rejected by the provider layer unless
-// the caller's task validator says it is malformed.
+// A legitimate zero-change style result is a success, not a reason to fall through.
 {
+  let calls = 0;
   const request = createAIFallback({
-    env: { GROQ_API_KEY: "g", OPENROUTER_API_KEY: "o" },
-    logger: quietLogger,
-    fetchImpl: async () => openAI('{"change_pct":0,"severity":"none"}'),
+    env: { GROQ_API_KEY: "g", OPENROUTER_API_KEY: "o" }, logger: quietLogger,
+    fetchImpl: async () => { calls++; return openAI('{"change_pct":0,"severity":"none"}'); },
   });
   const result = await request("test", { validate: value => value.change_pct === 0 && value.severity === "none" });
   assert.equal(result.change_pct, 0);
+  assert.equal(calls, 1);
 }
 
-
-// Verify provider-specific model IDs and request formats. Inkling Free must not
-// receive response_format because the model page states it is unsupported.
+// Request bodies use supported endpoint/model combinations; OpenRouter router does not
+// assume the selected underlying free model supports response_format.
 {
   const captured = [];
   const request = createAIFallback({
@@ -112,7 +112,7 @@ assert.deepEqual(AI_PROVIDER_ORDER.map(x => x.model), [
     logger: quietLogger,
     fetchImpl: async (url, options) => {
       const body = JSON.parse(options.body);
-      captured.push({ url, headers: options.headers, body });
+      captured.push({ url, headers: options.headers, body, signal: options.signal });
       if (url.includes("groq")) return fail(503, "simulate primary outage");
       if (url.includes("openrouter")) return fail(503, "simulate backup one outage");
       return gemini('{"ok":true}');
@@ -123,11 +123,76 @@ assert.deepEqual(AI_PROVIDER_ORDER.map(x => x.model), [
   assert.equal(captured[0].body.model, "openai/gpt-oss-120b");
   assert.deepEqual(captured[0].body.response_format, { type: "json_object" });
   assert.match(captured[1].url, /openrouter\.ai\/api\/v1\/chat\/completions/);
-  assert.equal(captured[1].body.model, "thinkingmachines/inkling:free");
+  assert.equal(captured[1].body.model, "openrouter/free");
   assert.equal("response_format" in captured[1].body, false);
-  assert.match(captured[2].url, /models\/gemini-3\.8-flash:generateContent/);
+  assert.equal(captured[1].headers["X-Title"], "RP-BANK");
+  assert.equal(captured[2].url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent");
   assert.equal(captured[2].headers["x-goog-api-key"], "m");
   assert.equal(captured[2].body.generationConfig.responseMimeType, "application/json");
+  assert.ok(captured[2].signal instanceof AbortSignal);
+}
+
+// Rate limits use Retry-After and trip a per-provider circuit breaker between batches.
+{
+  let clock = 1_000;
+  let groqCalls = 0;
+  const routerCalls = [];
+  const request = createAIFallback({
+    env: { GROQ_API_KEY: "g", OPENROUTER_API_KEY: "o" }, logger: quietLogger,
+    now: () => clock,
+    fetchImpl: async url => {
+      if (url.includes("groq")) {
+        groqCalls++;
+        return groqCalls === 1 ? fail(429, "rate limit", { "retry-after": "120" }) : openAI('{"ok":true}');
+      }
+      routerCalls.push(url);
+      return openAI('{"ok":true}');
+    },
+  });
+  assert.equal((await request("batch 1")).ok, true);
+  assert.equal((await request("batch 2")).ok, true);
+  assert.equal(groqCalls, 1, "Groq must be skipped during its cooldown");
+  assert.equal(routerCalls.length, 2);
+  clock += 121_000;
+  assert.equal((await request("batch 3")).ok, true);
+  assert.equal(groqCalls, 2, "Groq must be retried after Retry-After expires");
+}
+
+
+// Groq's TPD error commonly embeds a precise wait in the response body.
+{
+  let clock = 10_000;
+  let groqCalls = 0;
+  const request = createAIFallback({
+    env: { GROQ_API_KEY: "g", OPENROUTER_API_KEY: "o" }, logger: quietLogger, now: () => clock,
+    fetchImpl: async url => {
+      if (url.includes("groq")) {
+        groqCalls++;
+        return groqCalls === 1
+          ? fail(429, "Rate limit reached on tokens per day. Please try again in 3m12.672s.")
+          : openAI('{"ok":true}');
+      }
+      return openAI('{"ok":true}');
+    },
+  });
+  await request("batch 1");
+  clock += 190_000;
+  await request("batch 2");
+  assert.equal(groqCalls, 1, "embedded TPD retry window must be respected");
+  clock += 3_000;
+  await request("batch 3");
+  assert.equal(groqCalls, 2, "Groq should be retried after its embedded retry window");
+}
+
+// Provider model names may be overridden in Environment without changing source code.
+{
+  const captured = [];
+  const request = createAIFallback({
+    env: { GROQ_API_KEY: "g", GROQ_MODEL: "openai/gpt-oss-20b" }, logger: quietLogger,
+    fetchImpl: async (_url, options) => { captured.push(JSON.parse(options.body)); return openAI('{"ok":true}'); },
+  });
+  await request("test");
+  assert.equal(captured[0].model, "openai/gpt-oss-20b");
 }
 
 // When every configured provider fails, the caller receives one consolidated error.
@@ -140,4 +205,4 @@ assert.deepEqual(AI_PROVIDER_ORDER.map(x => x.model), [
   await assert.rejects(() => request("test", { task: "all-failure" }), /AI ทุกระบบไม่สามารถประมวลผลงานall-failureได้/);
 }
 
-console.log("AI fallback tests passed: provider order, HTTP failover, invalid JSON, schema failover, missing keys, valid zero result, and all-provider failure.");
+console.log("AI failover tests passed: supported models, free router, JSON/schema validation, Retry-After cooldown, configurable models, and all-provider failure.");

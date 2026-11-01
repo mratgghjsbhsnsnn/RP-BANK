@@ -1,8 +1,8 @@
-# RP-BANK Discord Bot v2.8.9 — Multi-AI Failover
+# RP-BANK Discord Bot v2.9.0 — AI Failover & Self-Healing
 
 โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
 
-# RP-BANK Discord Bot v2.8.9 — Multi-AI Failover
+# RP-BANK Discord Bot v2.9.0 — AI Failover & Self-Healing
 
 โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
 
@@ -72,36 +72,36 @@
 
 ข้อมูลเศรษฐกิจ/สกุลเงินเป็นข้อมูลกลางร่วมกันโดยตั้งใจ ส่วนช่องประกาศและกระดานเป็นข้อมูลแยกตาม Server หากเว็บไซต์และบอทใช้ D1 คนละ Database ID ข้อมูลข่าว/อัตราจะไม่ตรงกัน ต้องตรวจ `CF_DB` ให้ตรงกับ `database_id` ของเว็บไซต์
 
-## AI Configuration (v2.8.9)
+## AI Configuration (v2.9.0)
 
-เรียกตามลำดับ Groq → OpenRouter Inkling Free → Gemini 3.8 Flash:
+เรียกตามลำดับ Groq → OpenRouter Free Router → Gemini:
 
-| ลำดับ | Provider / Model ID | Environment Secret |
+| ลำดับ | Provider / Model ID เริ่มต้น | Environment Secret |
 |---|---|---|
 | หลัก | `openai/gpt-oss-120b` ผ่าน Groq | `GROQ_API_KEY` |
-| สำรอง 1 | `thinkingmachines/inkling:free` ผ่าน OpenRouter | `OPENROUTER_API_KEY` |
+| สำรอง 1 | `openrouter/free` ผ่าน OpenRouter (เลือกโมเดลฟรีที่เข้ากันได้อัตโนมัติ) | `OPENROUTER_API_KEY` |
 | สำรอง 2 | `gemini-3.8-flash` ผ่าน Gemini API | `GEMINI_API_KEY` หรือ `GOOGLE_API_KEY` |
 
-ระบบเปลี่ยน provider เมื่อ error, timeout, ถูก block, คำตอบว่าง/ถูกตัด, JSON เสีย หรือ schema ไม่ผ่าน โดยตรวจ schema ตามชนิดงานก่อนใช้ผลจริง หากผลถูกต้องตาม schema แล้วมีค่าเปลี่ยนแปลง 0% ถือเป็นผลวิเคราะห์ที่สำเร็จ ไม่เรียก backup ต่อ
+ระบบเปลี่ยน provider เมื่อ HTTP/API error, 429, timeout, คำตอบว่าง/ถูกตัด, JSON เสีย หรือ schema ไม่ผ่าน ทุกผลต้องผ่านตัวตรวจ schema เฉพาะงานก่อนใช้จริง
 
-- Groq timeout: 60 วินาที; OpenRouter/Gemini: 75 วินาทีต่อราย
-- OpenRouter Inkling Free ไม่รองรับ `response_format`; ระบบบังคับ JSON ด้วย prompt และตรวจ schema ในโค้ด
-- ไม่ต้องตั้ง `GROQ_MODEL`, `OPENROUTER_MODEL` หรือ `GEMINI_MODEL` ชื่อโมเดลกำหนดไว้แล้ว
-- สำรอง API Key ต้องเก็บใน Environment/Secrets เท่านั้น ห้ามใส่ใน ZIP หรือ repository
-- หมายเหตุข้อมูล: OpenRouter แจ้งว่า Inkling Free สำหรับ agentic harnesses และบันทึก prompt/output เพื่อนำไปปรับปรุงโมเดล; ห้ามส่งข้อมูลลับหรือข้อมูลส่วนบุคคลไปยัง endpoint ฟรี
+- Timeout: Groq 60 วินาที; OpenRouter 90 วินาที; Gemini 120 วินาที
+- Circuit Breaker: เมื่อเกิด 429 จะอ่าน `Retry-After`/เวลาที่ผู้ให้บริการระบุ และพัก provider นั้นก่อนลองใหม่; 401/403/404 จะพัก provider ชั่วคราวเพื่อไม่ยิงซ้ำทุก Batch
+- D1 analysis lease: อายุ 5 นาที, Heartbeat ทุก 30 วินาที และตรวจสิทธิ์เจ้าของล็อกก่อนจุดบันทึกสำคัญ; เมื่อ Worker หยุดจริงจะกู้คืนได้หลัง lease หมดอายุ โดยไม่ล้างข้อมูลคิว
+- ไม่ต้องเปลี่ยน D1 schema, ล้างฐานข้อมูล หรือเพิ่มตารางใหม่สำหรับรุ่นนี้
+- OpenRouter Free Router ไม่ได้มีโควตาไม่จำกัด: Free usage โดยทั่วไป 20 requests/minute และ 50 requests/day; ขีดจำกัดขึ้นกับนโยบาย/บัญชี OpenRouter
+- ชื่อโมเดลตั้งค่าได้ผ่าน `GROQ_MODEL`, `OPENROUTER_MODEL`, `GEMINI_MODEL` หากไม่กำหนดจะใช้ค่าเริ่มต้นในตาราง
+- API Key ต้องอยู่ใน Environment/Secrets เท่านั้น ห้ามใส่ใน ZIP หรือ repository
 
 ## ตรวจสอบ AI หลัง Deploy
 
-เมื่อเริ่มระบบ Log ต้องแสดงลำดับ provider และสถานะว่าตั้งค่า Key สำรองหรือไม่ เช่น:
+เมื่อเริ่มระบบ Log ควรแสดงลำดับโมเดลและสถานะ API Key เช่น:
 
 ```text
-[RP-BANK] AI primary: Groq/openai/gpt-oss-120b · backup 1: OpenRouter/thinkingmachines/inkling:free · backup 2: Gemini/gemini-3.8-flash
+[RP-BANK] AI order: Groq primary/openai/gpt-oss-120b · OpenRouter backup 1/openrouter/free · Gemini backup 2/gemini-3.8-flash
 [RP-BANK] AI keys configured: Groq=true, OpenRouter=true, Gemini=true
 ```
 
-เมื่อ provider ล้มเหลว Log จะแสดงสาเหตุที่ถูกตัดความยาวแล้ว และแจ้ง provider สำรองที่ตอบแทนได้ ห้ามบันทึก API Key ลง Log
-
-หากยังพบ `llama-3.3-70b-versatile` ในข้อผิดพลาด หรือไม่มีบรรทัด Log ข้างต้น แสดงว่าโฮสต์กำลังรัน Source/Commit เก่า ให้แทนที่ไฟล์โปรเจกต์ด้วยรุ่นนี้และ Deploy Commit ล่าสุดของ Branch ที่บริการใช้งานอยู่ หากยังไม่เปลี่ยน ให้สั่ง Clear build cache แล้ว Deploy ใหม่ ตรวจสอบด้วยว่า Log ระบุโมเดลตามบรรทัดข้างต้น
+เมื่อเกิด 429/Timeout จะเห็นเวลาพักของ provider และระบบจะข้าม provider นั้นในคำขอถัดไปจนกว่าจะครบเวลา หาก Gemini timeout ที่ 120 วินาที ระบบจะพัก Gemini 90 วินาที ก่อนลองใหม่ในงานถัดไป
 
 ## Environment Variables
 
@@ -109,7 +109,7 @@
 
 เลิกใช้ `GUILD_ID` แล้ว บอทจะลงทะเบียนคำสั่งแยกในทุก Server ที่ติดตั้งบอทโดยอัตโนมัติ หาก Render มีตัวแปร `GUILD_ID` เดิมอยู่ สามารถลบออกได้หรือปล่อยไว้ก็ได้ เพราะรุ่นนี้ไม่อ่านค่านั้น
 
-ไม่บังคับ/มีค่าเริ่มต้น: `TZ_NAME` (Asia/Bangkok), `EVENT_DAYS`, `ALERT_PCT`, `SITE_URL`, `PORT`, `READ_BOTS`, `GOLD_API_URL`, `GOLD_API_KEY`, `UNION_MAX`, `UNION_MEMBER_MAX`, `UNION_OUTSIDER_W`, `UNION_OUTSIDER_CAP`, `REMEDY_DAYS`, `REMEDY_MAX_SHARE`, `REMEDY_MAX_CH`
+ไม่บังคับ/มีค่าเริ่มต้น: `GROQ_MODEL`, `OPENROUTER_MODEL`, `GEMINI_MODEL`, `TZ_NAME` (Asia/Bangkok), `EVENT_DAYS`, `ALERT_PCT`, `SITE_URL`, `PORT`, `READ_BOTS`, `GOLD_API_URL`, `GOLD_API_KEY`, `UNION_MAX`, `UNION_MEMBER_MAX`, `UNION_OUTSIDER_W`, `UNION_OUTSIDER_CAP`, `REMEDY_DAYS`, `REMEDY_MAX_SHARE`, `REMEDY_MAX_CH`
 
 ## การเชื่อมต่อเว็บไซต์
 

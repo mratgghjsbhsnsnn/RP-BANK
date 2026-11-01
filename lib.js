@@ -1,7 +1,7 @@
 // ตัวช่วยที่ใช้ร่วมกันระหว่าง index.js และโมดูลอื่น (ฐานข้อมูล D1 กราฟ AI และการคำนวณอัตรา)
 import { AsyncLocalStorage } from "node:async_hooks";
 import { applyEconomicMateriality } from "./economic-scoring.js";
-import { createAIFallback } from "./ai-fallback.js";
+import { createAIFallback, getAIProviderOrder } from "./ai-fallback.js";
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, PermissionFlagsBits } from "discord.js";
 
 const guildScope = new AsyncLocalStorage();
@@ -245,11 +245,9 @@ const histPts = async (code, n = 30) =>
 // Every AI task uses the same ordered failover chain. A provider is considered
 // successful only when its response is complete, valid JSON, and matches the
 // task-specific schema supplied by the caller.
-const GROQ_MODEL = "openai/gpt-oss-120b";
-const OPENROUTER_MODEL = "thinkingmachines/inkling:free";
-const GEMINI_MODEL = "gemini-3.8-flash";
+const AI_ORDER = getAIProviderOrder(E);
 const requestAI = createAIFallback({ env: E });
-console.info(`[RP-BANK] AI primary: Groq/${GROQ_MODEL} · backup 1: OpenRouter/${OPENROUTER_MODEL} · backup 2: Gemini/${GEMINI_MODEL}`);
+console.info(`[RP-BANK] AI order: ${AI_ORDER.map((p, i) => `${p.id === "groq" ? "Groq" : p.id === "openrouter" ? "OpenRouter" : "Gemini"}${i ? ` backup ${i}` : " primary"}/${p.model}`).join(" · ")}`);
 console.info(`[RP-BANK] AI keys configured: Groq=${!!E.GROQ_API_KEY}, OpenRouter=${!!E.OPENROUTER_API_KEY}, Gemini=${!!(E.GEMINI_API_KEY || E.GOOGLE_API_KEY)}`);
 const askAI = (prompt, json = true, validate = null, task = "general") =>
   requestAI(prompt, { json, validate, task });
