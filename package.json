@@ -1,10 +1,12 @@
 {
   "name": "rp-bank-bot",
-  "version": "2.8.0",
+  "version": "2.8.2",
   "type": "module",
   "scripts": {
     "start": "node index.js",
-    "test:scoring": "node test-economic-scoring.js"
+    "test:scoring": "node test-economic-scoring.js",
+    "test:charts": "node test-chart-url.js",
+    "test:queue": "node test-analysis-queue.js"
   },
   "dependencies": {
     "discord.js": "^14.22.1",

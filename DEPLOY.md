@@ -1,6 +1,14 @@
-# RP-BANK Discord Bot v2.8.0 — GPT-OSS 120B
+# RP-BANK Discord Bot v2.8.2 — GPT-OSS 120B
 
 โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
+
+## อัปเดต v2.8.2: คิววิเคราะห์และการกู้คืนการรอ
+
+ไม่ต้องเพิ่มคอลัมน์หรือล้างข้อมูล D1: ใช้ตาราง `system_locks` เดิม เพิ่มคิว FIFO ภายในโปรเซส และรอรับ distributed lock จาก worker อื่นโดยอัตโนมัติ
+
+## แก้ไข v2.8.1: Discord Embed Image URL
+
+รุ่นนี้แก้ข้อผิดพลาด `Invalid Form Body` ที่เกิดจาก URL รูปกราฟใน Embed ยาวเกิน 2,048 ตัวอักษร โดยรวมการย่อข้อมูลกราฟไว้ที่ตัวสร้าง QuickChart กลาง ครอบคลุมกราฟเส้น กราฟแท่ง กราฟโดนัท และภาพสถิติ ไม่ต้องเพิ่ม Environment Variable หรือแก้ฐานข้อมูล หลัง Deploy สามารถตรวจด้วย `npm run test:charts` ได้
 
 ## ติดตั้ง
 
@@ -10,6 +18,7 @@
 4. ตั้ง `CF_DB` เป็น Database ID ของ D1 ที่เว็บไซต์ใช้ด้วย (ดู `database_id` ใน ZIP เว็บไซต์ `wrangler.jsonc`)
 5. ติดตั้งและเริ่มระบบด้วย `npm install` และ `npm start`
 6. ตรวจ log การสร้าง/ย้าย schema และ `ซ่อมบัญชีเศรษฐกิจรุ่น 6` จากนั้นใช้ `/reconcile` ตรวจผล และ `/channels list` ตรวจการผูกช่อง Discord
+7. ตรวจคิวด้วย `npm run test:queue` และตรรกะเดิมด้วย `npm run test:scoring`; ไม่จำเป็นต้องรันคำสั่ง reset หรือแก้ D1
 
 ## เชิญบอทเข้า Discord Server
 

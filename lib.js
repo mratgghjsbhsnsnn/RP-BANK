@@ -88,7 +88,9 @@ async function d1(sql, params) {
     `https://api.cloudflare.com/client/v4/accounts/${E.CF_ACCOUNT}/d1/database/${E.CF_DB}/query`,
     { method: "POST",
       headers: { Authorization: `Bearer ${E.CF_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ sql, params }) });
+      body: JSON.stringify({ sql, params }),
+      // A stalled D1 request must not hold the analysis queue forever.
+      signal: AbortSignal.timeout(45_000) });
   const j = await r.json();
   if (!j.success) throw new Error("D1: " + JSON.stringify(j.errors));
   return j.result[0]?.results || [];
@@ -120,8 +122,104 @@ const getMeta = async k => (await q("select v from meta where k=?", [k]))[0]?.v;
 const setMeta = (k, v) => q("insert or replace into meta (k,v) values (?,?)", [k, v]);
 
 // ================= กราฟ (QuickChart) =================
-const chartURL = (cfg, w = 640, h = 300) =>
-  `https://quickchart.io/chart?v=4&bkg=white&w=${w}&h=${h}&c=${encodeURIComponent(JSON.stringify(cfg))}`;
+// Discord จำกัด embeds[].image.url ไว้ที่ 2,048 ตัวอักษร
+// URL ของกราฟที่มีประวัติ/รายการจำนวนมากอาจยาวเกินกำหนดและทำให้ทั้งคำสั่งล้มเหลว
+// จึงบีบอัดข้อมูลด้วยการสุ่มตัวอย่างอย่างสม่ำเสมอ พร้อมคงจุดต้น-ปลายและจุดสูงสุด/ต่ำสุดไว้
+const MAX_DISCORD_IMAGE_URL = 2048;
+const SAFE_CHART_URL_LENGTH = 1900; // เผื่อส่วนต่างของการ serialize/ตรวจสอบ URL ใน Discord
+function sampleChartIndexes(length, limit, datasets = []) {
+  if (length <= limit) return Array.from({ length }, (_, i) => i);
+  const keep = new Set([0, length - 1]);
+  for (const ds of datasets) {
+    const values = Array.isArray(ds?.data) ? ds.data : [];
+    if (values.length !== length) continue;
+    let minAt = -1, maxAt = -1, min = Infinity, max = -Infinity;
+    values.forEach((v, i) => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return;
+      if (n < min) { min = n; minAt = i; }
+      if (n > max) { max = n; maxAt = i; }
+    });
+    if (minAt >= 0) keep.add(minAt);
+    if (maxAt >= 0) keep.add(maxAt);
+  }
+  // เติมจุดจากต้นไปท้ายให้ช่วงเวลาที่แสดงกระจายสม่ำเสมอ
+  for (let i = 1; keep.size < limit && i < limit - 1; i++) {
+    keep.add(Math.round(i * (length - 1) / Math.max(1, limit - 1)));
+  }
+  if (keep.size < limit) {
+    for (let i = 1; keep.size < limit && i < length - 1; i++) keep.add(i);
+  }
+  return [...keep].sort((a, b) => a - b).slice(0, limit);
+}
+function chartURL(cfg, w = 640, h = 300) {
+  const width = Math.round(clamp(Number(w) || 640, 240, 1200));
+  const height = Math.round(clamp(Number(h) || 300, 160, 1800));
+  const makeURL = value => `https://quickchart.io/chart?v=4&bkg=white&w=${width}&h=${height}&c=${encodeURIComponent(JSON.stringify(value))}`;
+  const original = makeURL(cfg);
+  if (original.length <= SAFE_CHART_URL_LENGTH) return original;
+
+  const labels = Array.isArray(cfg?.data?.labels) ? cfg.data.labels : [];
+  const datasets = Array.isArray(cfg?.data?.datasets) ? cfg.data.datasets : [];
+  const dataLength = Math.max(labels.length, ...datasets.map(ds => Array.isArray(ds?.data) ? ds.data.length : 0), 0);
+
+  // ลดจำนวนจุดตามลำดับ แต่คงต้น/ปลายและ extrema เพื่อไม่ให้แนวโน้มสำคัญหาย
+  for (const limit of [80, 60, 48, 40, 32, 24, 20, 16, 12, 10, 8, 6, 4, 2]) {
+    const indexes = sampleChartIndexes(dataLength, Math.min(limit, dataLength), datasets);
+    const next = structuredClone(cfg);
+    if (Array.isArray(next?.data?.labels)) {
+      next.data.labels = indexes.length
+        ? indexes.map(i => String(labels[i] ?? "").slice(0, 18))
+        : labels.slice(0, limit).map(x => String(x).slice(0, 18));
+    }
+    if (Array.isArray(next?.data?.datasets)) {
+      next.data.datasets = next.data.datasets.map((ds, di) => {
+        if (!Array.isArray(ds?.data)) return ds;
+        const source = Array.isArray(datasets[di]?.data) ? datasets[di].data : [];
+        const localIndexes = source.length === dataLength && indexes.length
+          ? indexes
+          : sampleChartIndexes(source.length, Math.min(limit, source.length));
+        const compact = { ...ds, data: localIndexes.map(i => source[i]) };
+        // สี/เส้นขอบที่เป็น array ต้องลดตาม index เดียวกับ data ด้วย ไม่เช่นนั้น
+        // bar chart จะยังมี URL ยาวจาก backgroundColor แม้ลดจำนวนแท่งแล้ว
+        for (const [key, value] of Object.entries(ds)) {
+          if (key !== "data" && Array.isArray(value) && value.length === source.length) {
+            compact[key] = localIndexes.map(i => value[i]);
+          }
+        }
+        return compact;
+      });
+    }
+    const candidate = makeURL(next);
+    if (candidate.length <= SAFE_CHART_URL_LENGTH) return candidate;
+  }
+
+  // กรณีข้อมูลผิดปกติ/label ยาวมาก ให้ลดเหลือจุดต้น-ปลายของชุดข้อมูลจริง
+  // เพื่อให้ส่ง Embed ได้แน่นอนโดยไม่ทำให้คำสั่งทั้งชุดล้มเหลว
+  const minimal = {
+    type: cfg?.type || "line",
+    data: {
+      labels: ["เริ่มต้น", "ล่าสุด"],
+      datasets: datasets.slice(0, 1).map(ds => {
+        const values = Array.isArray(ds?.data) ? ds.data : [];
+        const indexes = values.length > 1 ? [0, values.length - 1] : [0, 0];
+        const data = indexes.map(i => values[i] ?? 0);
+        const compact = { ...ds, data, fill: false };
+        for (const [key, value] of Object.entries(ds || {})) {
+          if (key !== "data" && Array.isArray(value) && value.length === values.length) {
+            compact[key] = indexes.map(i => value[i]);
+          }
+        }
+        return compact;
+      })
+    },
+    options: { plugins: { legend: { display: false } } }
+  };
+  const fallback = makeURL(minimal);
+  if (fallback.length <= MAX_DISCORD_IMAGE_URL) return fallback;
+  // ค่าคงที่นี้สั้นกว่าเพดานมาก ใช้เป็นทางป้องกันชั้นสุดท้าย
+  return "https://quickchart.io/chart?c=%7B%22type%22%3A%22line%22%2C%22data%22%3A%7B%22labels%22%3A%5B%221%22%2C%222%22%5D%2C%22datasets%22%3A%5B%7B%22data%22%3A%5B0%2C0%5D%7D%5D%7D%7D";
+}
 function lineURL(pts, up, w, h) {
   if (pts.length < 2) pts = [pts[0] ?? 1, pts[0] ?? 1];
   const col = up ? "#137333" : "#c5221f";

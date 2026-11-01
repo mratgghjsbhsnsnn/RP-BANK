@@ -1,5 +1,6 @@
 import http from "http";
 import crypto from "crypto";
+import { createSerialQueue } from "./analysis-queue.js";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
@@ -236,9 +237,11 @@ function carryoverSQL(runId, list, remedies = []) {
 }
 
 // ================= รอบการวิเคราะห์ =================
-let running = false;
 let hourlyCheckRunning = false;
 let activeAnalysisLockToken = null;
+const analysisQueue = createSerialQueue({
+  onError: (error, key) => console.error(`[analysis queue ${key}]`, error?.message || error)
+});
 
 // D1-backed leases coordinate schedules across multiple bot workers/instances.
 // A worker may renew only the lease it owns; expired leases can be reclaimed safely.
@@ -280,14 +283,36 @@ function extractBatchResults(o, slice) {
     .map(([k, v]) => ({ code: String(k).toUpperCase(), ...v }));
 }
 
-async function runAnalysis(key, kind) {
-  if (running) throw new Error("ระบบกำลังวิเคราะห์อยู่ กรุณารอสักครู่");
-  running = true;
+// When another bot process owns the D1 lease, wait for it to finish instead of
+// rejecting the request. Expired leases are reclaimed by acquireSystemLock().
+async function acquireSystemLockWithWait(lockKey, token, minutes = 15, maxWaitMs = 30 * 60_000) {
+  const startedAt = Date.now();
+  let attempts = 0;
+  let lastNoticeAt = startedAt;
+  while (true) {
+    if (await acquireSystemLock(lockKey, token, minutes)) {
+      const waitedMs = Date.now() - startedAt;
+      if (waitedMs >= 5000) console.log(`[${lockKey}] ได้รับสิทธิ์หลังรอคิว ${Math.round(waitedMs / 1000)} วินาที`);
+      return true;
+    }
+    const elapsed = Date.now() - startedAt;
+    if (elapsed >= maxWaitMs) {
+      throw new Error(`คิววิเคราะห์รอสิทธิ์จาก worker อื่นเกิน ${Math.round(maxWaitMs / 60_000)} นาที ระบบยกเลิกคำขอนี้โดยไม่แทรกงานที่กำลังทำอยู่`);
+    }
+    if (Date.now() - lastNoticeAt >= 60_000) {
+      console.log(`[${lockKey}] ยังมี worker อื่นกำลังวิเคราะห์อยู่ รอคิวต่อ (${Math.round(elapsed / 60_000)} นาที)`);
+      lastNoticeAt = Date.now();
+    }
+    attempts++;
+    await sleep(Math.min(10_000, 1500 + attempts * 350));
+  }
+}
+
+async function executeAnalysis(key, kind) {
   const token = crypto.randomUUID();
   let heartbeat = null;
   try {
-    const acquired = await acquireSystemLock("analysis", token, 15);
-    if (!acquired) throw new Error("มีระบบประมวลผลรอบวิเคราะห์จากอีก worker อยู่ กรุณาลองอีกครั้ง");
+    await acquireSystemLockWithWait("analysis", token, 15);
     activeAnalysisLockToken = token;
     // Heartbeat keeps a live long analysis leased; a crashed worker releases naturally
     // after 15 minutes instead of blocking every hourly retry for 90 minutes.
@@ -318,8 +343,13 @@ async function runAnalysis(key, kind) {
     // Ensure local state is released even if D1 is temporarily unavailable.
     await releaseSystemLock("analysis", token).catch(e => console.error("release analysis lock:", e.message));
     if (activeAnalysisLockToken === token) activeAnalysisLockToken = null;
-    running = false;
   }
+}
+
+// FIFO queue prevents overlapping work in this process. The key-based map also
+// collapses duplicate triggers (e.g. cron catch-up + hourly cron) into one run.
+function runAnalysis(key, kind) {
+  return analysisQueue.enqueue(key, () => executeAnalysis(key, kind));
 }
 
 async function processRun(run) {
@@ -1390,7 +1420,7 @@ async function onCommand(i) {
     if (n === "analyze") {
       if (Date.now() - lastRun < 60000) return say("กรุณารอไม่น้อยกว่า 1 นาที ก่อนสั่งวิเคราะห์ครั้งต่อไป");
       lastRun = Date.now();
-      await say("ระบบกำลังวิเคราะห์ อาจใช้เวลาหลายนาทีหากมีสกุลเงินจำนวนมาก กรุณารอสักครู่");
+      await say("รับคำขอแล้ว ระบบจะจัดลำดับงานวิเคราะห์ให้อัตโนมัติ และเริ่มดำเนินการเมื่อถึงคิว อาจใช้เวลาหลายนาที");
       const r = await runAnalysis("m:" + Date.now(), "manual");
       await publishRecoveredAnalysisRuns(r);
       if (r.skipped) return say("ไม่มีรอบการวิเคราะห์ที่ต้องดำเนินการ");
@@ -1792,4 +1822,4 @@ process.on("SIGTERM", async () => { await flush().catch(() => {}); process.exit(
 bot.login(E.DISCORD_TOKEN);
 
 // สำหรับการทดสอบอัตโนมัติ
-export const _test = { processRun, runAnalysis, collect, currentHourKey, publishAnalysisRound };
+export const _test = { processRun, runAnalysis, collect, currentHourKey, publishAnalysisRound, analysisQueue };
