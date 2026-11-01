@@ -1,12 +1,11 @@
-// Hourly AI market outlook with twelve persisted five-minute movements.
-// This runs alongside the existing event-based analysis engine; it does not replace it.
+// Rule-based five-minute market movement engine.
+// AI market analysis is scheduled separately, once per local clock hour in index.js.
 import crypto from "node:crypto";
-import { q, getMeta, askAI, sleep, TZN, clamp, sq, pct } from "./lib.js";
+import { q, TZN, clamp, sq, pct } from "./lib.js";
 import { publishLiveRoutes } from "./auto.js";
 
-const MODEL = "openai/gpt-oss-120b";
+const MODEL = "formula-market-v1";
 const TICK_MS = 5 * 60 * 1000;
-const MAX_BATCH = 24;
 const STEP_CAP = 3;          // เพดานการเปลี่ยนแปลงต่อหนึ่งช่วง 5 นาที (%) เมื่อมีสถานการณ์จริงหนุนหลัง
 let situationRunning = false;
 let workerRunning = false;
@@ -43,69 +42,12 @@ function dateTicks(now = new Date()) {
 }
 function safeText(v, n = 180) { return String(v || "").replace(/@everyone|@here/g, "").replace(/<@&?\d+>/g, "").slice(0, n); }
 
-function buildPrompt(world, issues, batch, situationMode = false) {
-  return `คุณคือนักวิเคราะห์ภาวะตลาดของระบบเศรษฐกิจโลกโรลเพลย์สมมติ ใช้ข้อมูลที่ให้เท่านั้น และใช้ภาษาไทยทางการ\n\n` +
-    `บริบทโลกจากรอบวิเคราะห์ล่าสุด: ${String(world || "ไม่มี").slice(0, 700)}\n` +
-    `สถานการณ์ที่ยังส่งผล: ${JSON.stringify((Array.isArray(issues) ? issues : []).slice(0, 12).map(x => ({ headline: x.headline, detail: x.detail, affected: x.affected, related: x.related, stage: x.stage, scale: x.scale })))}\n\n` +
-    `ข้อมูลสกุลเงิน: ${JSON.stringify(batch)}\n\n` +
-    (situationMode
-      ? `งาน: สถานการณ์ข้างต้นเพิ่งถูกวิเคราะห์ และผลหลัก (latest_analysis_change_pct) กำลังถูกทยอยปรับเข้าอัตราอย่างนุ่มนวลอยู่แล้ว ห้ามนับซ้ำ ให้ประเมินเฉพาะความผันผวนหรือแรงตอบสนองเพิ่มเติมเล็กน้อยใน 12 ช่วงถัดไป ช่วงละ 5 นาที (รวม 60 นาที) ว่าแต่ละช่วงควรขึ้นหรือลงกี่เปอร์เซ็นต์ เช่น แรงตอบสนองต่อเนื่อง การปรับฐาน การเก็งกำไร หรือความผันผวนที่ค่อยๆ คลายตัว\n`
-      : `งาน: ประเมินว่าใน 12 ช่วงถัดไป ช่วงละ 5 นาที (รวม 60 นาที) แต่ละสกุลเงินควรขยับอย่างไร โดยอาศัยแนวโน้มก่อนหน้า สถานการณ์ที่ยังส่งผล และข้อมูลล่าสุด\n`) +
-    `กติกา:\n` +
-    `- steps = อาร์เรย์ 12 ค่า เป็นเปอร์เซ็นต์การเปลี่ยนแปลงของแต่ละช่วง (บวก=แข็งค่า ลบ=อ่อนค่า) ใส่เฉพาะสกุลเงินที่สถานการณ์ข้างต้นส่งผลจริง นอกนั้นให้ steps เป็น null\n` +
-    `- แต่ละช่วงไม่เกิน ±${STEP_CAP}; ผลรวมของ steps ต้องเล็กและไม่เกินหนึ่งในห้าของผลหลัก ห้ามให้ตลาดขึ้นหรือลงแรงทีเดียว\n` +
-    `- ถ้า steps เป็น null ให้ใช้ drift_pct (-0.45 ถึง 0.45) และ volatility_pct (0.08 ถึง 0.40) เพื่อให้ตลาดขึ้นลงเล็กน้อยตามธรรมชาติ\n` +
-    `- ห้ามสร้างเหตุการณ์หรือข่าวใหม่; ทุกสกุลต้องมีผลลัพธ์ครบ; reason ไม่เกิน 150 ตัวอักษร\n` +
-    `ตอบ JSON object เท่านั้นในรูปแบบ {"forecasts":[{"code":"XYZ","steps":[0.4,0.3,0.2,0.1,0,-0.05,0.05,0,0,0,0,0],"drift_pct":0.05,"volatility_pct":0.18,"reason":"สรุปสั้นๆ"}]}`;
-}
-
-async function makeAiForecast(rows, world, issues, situationMode = false) {
-  const map = new Map();
-  const allowedCodes = new Set(rows.map(row => String(row.code).toUpperCase()));
-  const lastPct = new Map(rows.map(r => [String(r.code).toUpperCase(), Number(r.last_analysis_pct) || 0]));
-  for (let i = 0; i < rows.length; i += MAX_BATCH) {
-    if (i > 0) await sleep(5000);
-    const batch = rows.slice(i, i + MAX_BATCH).map(c => ({
-      code: c.code, name: c.name, country: c.country,
-      current_rate: Number(c.rate),
-      approximately_one_hour_ago: Number(c.hour_rate) > 0 ? Number(c.hour_rate) : Number(c.rate),
-      one_hour_change_pct: Number(c.hour_rate) > 0 ? +pct(Number(c.rate), Number(c.hour_rate)).toFixed(4) : 0,
-      latest_analysis_change_pct: Number(c.last_analysis_pct) || 0,
-      latest_market_context: safeText(c.last_reason, 120)
-    }));
-    const response = await askAI(buildPrompt(world, issues, batch, situationMode));
-    const forecasts = Array.isArray(response) ? response : (response?.forecasts || response?.results || []);
-    for (const item of forecasts) {
-      const code = String(item?.code || "").trim().toUpperCase();
-      if (!code || !allowedCodes.has(code)) continue;
-      map.set(code, {
-        drift: clamp(Number(item.drift_pct) || 0, -0.45, 0.45),
-        volatility: clamp(Number(item.volatility_pct) || 0.18, 0.08, 0.40),
-        steps: sanitizeSteps(item.steps, lastPct.get(code) || 0),
-        reason: safeText(item.reason || "แนวโน้มจากข้อมูลตลาดล่าสุด", 180)
-      });
-    }
-  }
-  return map;
-}
-
-// ตรวจ steps จาก AI: ต้องมี 12 ตัวเลข จำกัดต่อช่วงและผลรวมรวม เพื่อกันค่ากระโดดเกินเหตุ
-function sanitizeSteps(raw, lastAnalysisPct = 0) {
-  if (!Array.isArray(raw) || raw.length < 12) return null;
-  const steps = raw.slice(0, 12).map(v => clamp(Number(v) || 0, -STEP_CAP, STEP_CAP));
-  if (steps.every(v => Math.abs(v) < 1e-9)) return null;
-  const totalCap = clamp(Math.max(0.4, Math.abs(lastAnalysisPct) * 0.2), 0.4, 8);
-  const total = steps.reduce((a, b) => a + Math.abs(b), 0);
-  if (total > totalCap * 2) { const k = (totalCap * 2) / total; return steps.map(v => v * k); }
-  return steps;
-}
-
 function fallbackForecast(c, situationMode = false) {
   const hourMove = Number(c.hour_rate) > 0 ? pct(Number(c.rate), Number(c.hour_rate)) : 0;
   const last = Number(c.last_analysis_pct) || 0;
   const drift = clamp(hourMove * 0.10 + last * 0.015 + gaussian() * 0.035, -0.25, 0.25);
   const volatility = clamp(0.12 + Math.abs(hourMove) * 0.10 + Math.abs(last) * 0.015, 0.08, 0.30);
-  // เมื่อมีสถานการณ์ใหม่แต่ AI ใช้ไม่ได้ ให้ตลาดตามแรงเดิมต่อเนื่องและค่อยๆ คลายตัว (ราว 15% ของผลที่ปรับไปแล้ว)
+  // เมื่อมีสถานการณ์ใหม่ ให้ตลาดตามแรงเดิมต่อเนื่องและค่อย ๆ คลายตัว (ราว 15% ของผลที่ปรับไปแล้ว)
   let steps = null;
   if (situationMode && Math.abs(last) >= 0.5) {
     const w = Array.from({ length: 12 }, (_, i) => Math.pow(0.8, i)), ws = w.reduce((a, b) => a + b, 0);
@@ -134,13 +76,13 @@ async function currencyRows(codes = null) {
       order by c.code`);
 }
 
-// สร้างคำสั่ง insert ของ 12 ช่วง: ถ้ามี steps จากการวิเคราะห์สถานการณ์ใช้ค่านั้น ไม่มีก็ขึ้นลงเล็กน้อยตามธรรมชาติ
-function buildTickInserts(key, times, currencies, aiForecasts, situationMode = false) {
+// สร้างคำสั่ง insert ของ 12 ช่วงจากสูตรตลาดที่มีขอบเขต ไม่เรียกโมเดล AI
+function buildTickInserts(key, times, currencies, forecasts, situationMode = false) {
   const inserts = [];
   let fallbackCount = 0;
   for (const c of currencies) {
-    const forecast = aiForecasts.get(c.code) || fallbackForecast(c, situationMode);
-    if (!aiForecasts.has(c.code)) fallbackCount++;
+    const forecast = forecasts.get(c.code) || fallbackForecast(c, situationMode);
+    if (!forecasts.has(c.code)) fallbackCount++;
     let projected = Number(c.rate);
     for (let ix = 0; ix < times.length; ix++) {
       const noise = gaussian() * (forecast.volatility / Math.sqrt(12));
@@ -164,8 +106,7 @@ function nextTwelveTicks(now = new Date()) {
   return Array.from({ length: 12 }, (_, i) => new Date(first + i * TICK_MS).toISOString());
 }
 
-// เรียกหลังรอบวิเคราะห์ที่มีสถานการณ์/เหตุการณ์ใหม่: วิเคราะห์ต่อว่าใน 12 ช่วงถัดไปแต่ละช่วงควรขึ้นหรือลงเท่าไร
-// แล้วแทนที่แผนปกติของสกุลเงินที่เกี่ยวข้องในช่วงเวลานั้น (ผู้ใช้เห็นเพียงอัตราที่ขยับตามเวลา)
+// เรียกหลังรอบวิเคราะห์รายชั่วโมงที่มีสถานการณ์ใหม่ เพื่อสร้างการเคลื่อนไหวต่อเนื่องด้วยสูตร ไม่เรียก AI ซ้ำ
 export async function planSituation({ runId, issues = [], world = "", changes = [] } = {}) {
   if (!runId || situationRunning) return false;
   situationRunning = true;
@@ -182,18 +123,18 @@ export async function planSituation({ runId, issues = [], world = "", changes = 
     if (!currencies.length) return false;
     await q(`insert into fx_hourly_cycles (cycle_key,status,model,created_at) values (?, 'generating', ?, datetime('now'))
       on conflict(cycle_key) do update set status='generating',model=excluded.model,error=null,created_at=datetime('now')`, [key, MODEL]);
-    let aiForecasts = new Map(), aiError = null;
-    try { aiForecasts = await makeAiForecast(currencies, world, issues, true); }
-    catch (error) { aiError = String(error?.message || error).slice(0, 600); console.error("[FX situation] AI failed; using continuation fallback:", aiError); }
+    // Continuation is a formula-based market simulation, not another AI analysis.
+    const forecasts = new Map();
     const times = nextTwelveTicks(new Date());
-    const { inserts, fallbackCount } = buildTickInserts(key, times, currencies, aiForecasts, true);
+    const { inserts } = buildTickInserts(key, times, currencies, forecasts, true);
+    const fallbackCount = currencies.length;
     // แทนที่ช่วงที่ยังไม่ถูกใช้ของสกุลเงินเหล่านี้ในหน้าต่าง 60 นาทีนี้ (แผนปกติเดิมของชั่วโมงถัดไปที่เลยหน้าต่างไปยังอยู่)
     const inList = currencies.map(c => sq(c.code)).join(",");
     await q(`delete from fx_forecast_ticks where applied_at is null and cycle_key<>? and cycle_key not like 'G%' and cycle_key not like 'E%' and apply_at>=? and apply_at<=? and code in (${inList})`, [key, times[0], times[times.length - 1]]);
     for (let i = 0; i < inserts.length; i += 120) await q(inserts.slice(i, i + 120).join("\\n"));
     await q("update fx_hourly_cycles set status=?,source_run_id=?,currency_count=?,ai_count=?,fallback_count=?,error=?,updated_at=datetime('now') where cycle_key=?",
-      [fallbackCount ? "ready_fallback" : "ready", runId, currencies.length, aiForecasts.size, fallbackCount, aiError, key]);
-    console.log(`[FX situation] run ${runId}: ${currencies.length} currencies, 12 follow-through steps, AI ${aiForecasts.size}, fallback ${fallbackCount}`);
+      ["ready_fallback", runId, currencies.length, 0, fallbackCount, null, key]);
+    console.log(`[FX situation] run ${runId}: ${currencies.length} currencies, 12 formula-based follow-through steps (no AI)`);
     return true;
   } catch (error) {
     await q("update fx_hourly_cycles set status='error',error=?,updated_at=datetime('now') where cycle_key=?", [String(error?.message || error).slice(0, 600), key]).catch(() => {});
@@ -219,23 +160,20 @@ async function createHourlyPlan(catchup = false) {
       on conflict(cycle_key) do update set status='generating',model=excluded.model,error=null,created_at=datetime('now')`, [key, MODEL]);
 
     const currencies = await currencyRows();
-    const world = await getMeta("world");
-    let issues = [];
-    try { issues = JSON.parse((await getMeta("issues_ongoing")) || "[]"); } catch { issues = []; }
     const lastRun = (await q("select id from analysis_runs order by id desc limit 1"))[0]?.id || null;
-    let aiForecasts = new Map(), aiError = null;
-    try { aiForecasts = await makeAiForecast(currencies, world, issues); }
-    catch (error) { aiError = String(error?.message || error).slice(0, 600); console.error("[FX volatility] AI forecast failed; using previous market data:", aiError); }
-
+    // Hourly AI analysis is handled only by ensureHourlyAnalysis() in index.js.
+    // This separate worker merely prepares bounded five-minute market movements.
+    const forecasts = new Map();
     const times = catchTimes || dateTicks(new Date());
-    const { inserts, fallbackCount } = buildTickInserts(key, times, currencies, aiForecasts);
+    const { inserts } = buildTickInserts(key, times, currencies, forecasts);
+    const fallbackCount = currencies.length;
+    const aiError = null;
     for (let i = 0; i < inserts.length; i += 120) await q(inserts.slice(i, i + 120).join("\n"));
-    // ถ้าสกุลเงินใดมีช่วงที่ถูกวางโดยการวิเคราะห์สถานการณ์ในเวลาเดียวกันแล้ว ให้ใช้ของสถานการณ์ ไม่ซ้อนกัน
+    // หากมีช่วงที่ถูกวางโดยแผนสถานการณ์แล้ว ให้ใช้แผนนั้นโดยไม่ซ้อนกัน
     await q("delete from fx_forecast_ticks where cycle_key=? and applied_at is null and exists (select 1 from fx_forecast_ticks s where s.code=fx_forecast_ticks.code and s.apply_at=fx_forecast_ticks.apply_at and s.cycle_key<>fx_forecast_ticks.cycle_key and s.cycle_key like 'S%')", [key]);
     await q(`update fx_hourly_cycles set status=?,source_run_id=?,currency_count=?,ai_count=?,fallback_count=?,error=?,updated_at=datetime('now') where cycle_key=?`,
-      [fallbackCount ? (aiError || fallbackCount === currencies.length ? "ready_fallback" : "ready") : "ready", lastRun,
-       currencies.length, aiForecasts.size, fallbackCount, aiError, key]);
-    console.log(`[FX volatility] cycle ${key}: ${currencies.length} currencies, ${times.length} prepared ticks, AI ${aiForecasts.size}, fallback ${fallbackCount}`);
+      ["ready_fallback", lastRun, currencies.length, 0, fallbackCount, aiError, key]);
+    console.log(`[FX volatility] cycle ${key}: ${currencies.length} currencies, ${times.length} formula-based market ticks (no AI)`);
     return true;
   } catch (error) {
     await q("update fx_hourly_cycles set status='error',error=?,updated_at=datetime('now') where cycle_key=?", [String(error?.message || error).slice(0, 600), key]).catch(() => {});
@@ -296,7 +234,7 @@ export async function tickVolatility() {
       const live = await publishLiveRoutes(["rates", "market"]);
       if (live.updated) console.log(`[FX volatility] refreshed ${live.updated} automatic market boards immediately`);
     }
-    // ไม่มีแผนที่รอใช้งานในอนาคตเลย (เพิ่งเปิดบอท/บอทหลุด/สร้างแผนไม่สำเร็จ) → สร้างแผนเร่งด่วนของชั่วโมงนี้ก่อน
+    // ไม่มีแผนตลาดรอใช้งาน (เพิ่งเปิดบอท/บอทหลุด) → สร้างตารางการเคลื่อนไหวเชิงสูตรของช่วงเวลาที่เหลือ
     const [future] = await q("select count(*) as n from fx_forecast_ticks where applied_at is null and apply_at>?", [new Date().toISOString()]);
     if (!Number(future?.n)) await createHourlyPlan(true);
     await createHourlyPlan();
@@ -308,4 +246,4 @@ export async function tickVolatility() {
   } finally { workerRunning = false; }
 }
 
-export const _test = { hourKey, dateTicks, fallbackForecast, catchupTicks, sanitizeSteps, nextTwelveTicks, buildTickInserts };
+export const _test = { hourKey, dateTicks, fallbackForecast, catchupTicks, nextTwelveTicks, buildTickInserts };

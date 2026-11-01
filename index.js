@@ -325,8 +325,10 @@ async function executeAnalysis(key, kind) {
     if (open) {
       const recovered = await processRun(open);
       if (open.key === key || recovered.failed) return recovered;
-      // Do not silently complete an older partial run and then publish only the new run.
-      // Keep it attached to the result so every caller can queue its report as well.
+      // A previous incomplete run consumes this hourly automatic slot. Do not
+      // recover it and then start a second AI analysis in the same hour.
+      if (kind === "hourly") return { skipped: true, recoveredRuns: [recovered] };
+      // Manual callers may continue after recovery; scheduled hourly calls may not.
       recoveredRuns.push(recovered);
     }
     let run = (await q("select * from analysis_runs where key=?", [key]))[0];
@@ -514,7 +516,7 @@ async function processRun(run) {
   // Record the failures separately; the core analysis/report pipeline continues.
   await gold.goldAfterRun(finalRun || run, changes).catch(e => console.error("goldAfterRun:", e.message));
   await admin.checkAlerts().catch(e => console.error("checkAlerts:", e.message));
-  // มีสถานการณ์/เหตุการณ์ใหม่: วิเคราะห์ต่อใน 12 ช่วงถัดไป (ช่วงละ 5 นาที) ไม่รอให้ผู้ใช้เห็นขั้นตอนนี้
+  // The five-minute market continuation uses bounded formulas; only the hourly round uses AI.
   if (issues.length || pendingAcceptedEvents.length) planSituation({ runId: run.id, issues, world, changes }).catch(e => console.error("situation follow-through:", e?.message || e));
   return { run: finalRun || { ...run, status: failed ? "partial" : "done" }, n: changes.length, events: counts.messages || 0, failed, changes, evts, world: issues.length ? world : "", issues, counts };
 }
@@ -531,6 +533,8 @@ async function ensureHourlyAnalysis() {
   if (!guildSetupReady || hourlyCheckRunning) return;
   hourlyCheckRunning = true;
   try {
+    // One automatic AI analysis slot per local clock hour. Delivery recovery is
+    // housekeeping only and does not invoke the analysis model.
     // Retry pending deliveries and restore report jobs if the process stopped after
     // committing an analysis run but before every guild/route job reached the outbox.
     await dispatchPendingAnalysisDeliveries({ limit: 100 }).catch(e => console.error("analysis delivery retry:", e.message));
@@ -541,20 +545,20 @@ async function ensureHourlyAnalysis() {
         await setMeta("real_sync", today());
       } catch (e) {
         console.error("syncReal:", e.message);
-        // Do not mark the daily sync complete on failure; the 5-minute catch-up will retry.
+        // Do not mark the daily sync complete on failure; the next hourly slot retries it.
       }
     }
     await gold.syncGold(true).catch(e => console.error("syncGold:", e.message));
     gold.pruneGold();
 
-    // A unique key for every local clock hour: the previous daily 00/12 key
-    // caused the hourly setInterval to silently skip eleven out of twelve hours.
+    // A durable unique key for each local clock hour. Startup catch-up and cron
+    // share this key, so the same hour can never create a second automatic round.
     const key = `h:${currentHourKey()}`;
     const r = await runAnalysis(key, "hourly");
     await publishRecoveredAnalysisRuns(r);
     if (r.skipped) return;
     if (r.failed) {
-      console.error(`รอบวิเคราะห์ ${r.run?.id || key} ยังไม่สมบูรณ์: ${r.failed} ชุด จะลองต่อในรอบตรวจถัดไป`);
+      console.error(`รอบวิเคราะห์ ${r.run?.id || key} ยังไม่สมบูรณ์: ${r.failed} ชุด จะกู้คืนในรอบรายชั่วโมงถัดไป`);
       return;
     }
     console.log("วิเคราะห์ประจำชั่วโมง:", r.n, "สกุลเงิน ล้มเหลว", r.failed);
@@ -963,59 +967,8 @@ async function tickEvents() {
   finally { await releaseSystemLock("event-scheduler", token); }
 }
 
-async function analyzeAcceptedEvent(id, attempt = 0) {
-  const scheduleNextPending = async () => {
-    const [nextPending] = await q(`select id from awb_events where status='accepted' and cross_effect_run_id is null
-      and decided_at >= datetime('now','-7 day') and id<>? order by id limit 1`, [id]);
-    if (nextPending) {
-      const timer = setTimeout(() => { analyzeAcceptedEvent(nextPending.id).catch(() => {}); }, 5000);
-      timer.unref?.();
-    }
-  };
-  const retry = () => {
-    if (attempt >= 20) {
-      console.error(`[AWB event ${id}] analysis remains pending after retries`);
-      return;
-    }
-    const timer = setTimeout(() => analyzeAcceptedEvent(id, attempt + 1).catch(() => {}), 15000);
-    timer.unref?.();
-  };
-  try {
-    // A normal hourly/admin round may already have consumed this accepted event.
-    // In that case, restore/publish that exact run instead of creating a second FX run.
-    const [event] = await q("select cross_effect_run_id from awb_events where id=? and status='accepted'", [id]);
-    if (event?.cross_effect_run_id) {
-      const [linkedRun] = await q("select * from analysis_runs where id=?", [event.cross_effect_run_id]);
-      if (linkedRun) {
-        let result;
-        if (linkedRun.status === "done") result = await restoreCompletedAnalysisResult(linkedRun);
-        else if (["running", "partial"].includes(linkedRun.status)) result = await runAnalysis(linkedRun.key, linkedRun.kind);
-        else return;
-        await publishRecoveredAnalysisRuns(result);
-        if (result.failed) { retry(); return; }
-        if (!result.skipped) {
-          await publishAnalysisRound(result, analysisRoundTitle(result.run?.kind || linkedRun.kind), { notify: false });
-        }
-        await scheduleNextPending();
-        return;
-      }
-    }
-
-    const eventRun = await runAnalysis(`event:${id}`, "event");
-    await publishRecoveredAnalysisRuns(eventRun);
-    if (eventRun.skipped) return;
-    if (eventRun.failed) { retry(); return; }
-    await publishAnalysisRound(eventRun, "วิเคราะห์ด่วนหลังยอมรับเหตุการณ์");
-    await scheduleNextPending();
-  } catch (error) {
-    if (/กำลังวิเคราะห์|สูญเสียสิทธิ์ประมวลผล/.test(String(error?.message || error)) && attempt < 20) {
-      retry();
-      console.log(`[AWB event ${id}] queued until the active analysis finishes`);
-      return;
-    }
-    console.error(`[AWB event ${id}] cross-border analysis:`, error?.message || error);
-  }
-}
+// Accepted events are intentionally not analyzed immediately. Their cross-currency
+// effects are collected by processRun() during the next scheduled hourly round.
 
 async function onEventButton(i, act, id) {
   await i.deferUpdate();
@@ -1066,7 +1019,7 @@ async function onEventButton(i, act, id) {
   const pts = (await histPts(c.code, 30)).map(h => h.rate), up = ev.impact >= 0;
   await i.editReply({ content: "", components: [], embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)
     .setTitle(`${ev.title} · ${c.code}`)
-    .setDescription(`${ev.body}\n\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(now.rate)} USD\n${dir(ev.impact)} ${sgn(ev.impact)} ตลาดจะทยอยปรับเข้าสู่ระดับ **${fmt(target)} USD** อย่างค่อยเป็นค่อยไป`)
+    .setDescription(`${ev.body}\n\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(now.rate)} USD\n${dir(ev.impact)} ${sgn(ev.impact)} ตลาดจะทยอยปรับเข้าสู่ระดับ **${fmt(target)} USD** อย่างค่อยเป็นค่อยไป\n\nผลกระทบต่อสกุลเงินอื่นจะถูกรวมในการวิเคราะห์อัตโนมัติรอบรายชั่วโมงถัดไป`)
     .setImage(lineURL(pts, up, 560, 220)).setFooter(foot())] });
   const eventNotice = { embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)
     .setTitle(`ประกาศเหตุการณ์ · ${ev.title}`)
@@ -1080,9 +1033,9 @@ async function onEventButton(i, act, id) {
     await broadcastRoute("economic_events", eventNotice);
     await broadcastRoute("history", eventNotice);
   }
-  // The accepted event has already changed its source rate; update the live board before AI cross-impact work.
+  // The accepted event has already changed its source rate; update the live board before the next hourly cross-impact analysis.
   await autos.publishLiveRoutes(["rates", "market", "history"]);
-  await analyzeAcceptedEvent(id);
+  console.log(`[AWB event ${id}] accepted; cross-currency impact queued for the next hourly analysis`);
 }
 
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (ส่งทาง DM ต้องกดยอมรับเอง) =================
@@ -1730,13 +1683,6 @@ bot.once(Events.ClientReady, async () => {
     console.log(`พร้อมใช้งาน: ${bot.user.tag} | Server ${bot.guilds.cache.size} แห่ง | ห้องที่อ่าน ${watch.size} | ยกเว้น ${ignore.size}`);
   } catch (e) { console.error("เชื่อมฐานข้อมูลไม่สำเร็จ:", e.message); }
   setTimeout(ensureHourlyAnalysis, 45000);
-  setTimeout(async () => {
-    try {
-      const [pending] = await q(`select id from awb_events where status='accepted' and cross_effect_run_id is null
-        and decided_at >= datetime('now','-7 day') order by id limit 1`);
-      if (pending) await analyzeAcceptedEvent(pending.id);
-    } catch (error) { console.error("resume accepted-event analysis:", error?.message || error); }
-  }, 30000);
   setTimeout(tickVolatility, 60000);
   setTimeout(roles.autoSyncAll, 60000);
   // Catch up every enabled Auto board after startup, including changes made while the bot was offline.
@@ -1809,9 +1755,8 @@ bot.on(Events.InteractionCreate, i => withGuildContext(i.guildId, async () => {
   }
 }));
 
-cron.schedule("0 * * * *", ensureHourlyAnalysis, { timezone: TZN }); // รอบวิเคราะห์กลางทุก 1 ชั่วโมง
-cron.schedule("*/5 * * * *", tickVolatility, { timezone: TZN }); // ใช้แผนที่ AI เตรียมไว้ อัปเดตค่าเงินทุก 5 นาที
-setInterval(ensureHourlyAnalysis, 5 * 60e3); // catch-up/retry ภายในชั่วโมงเดิม; run key ป้องกันการวิเคราะห์ซ้ำ
+cron.schedule("0 * * * *", ensureHourlyAnalysis, { timezone: TZN }); // วิเคราะห์ AI อัตโนมัติหนึ่งรอบต่อชั่วโมง (24 รอบ/วัน)
+cron.schedule("*/5 * * * *", tickVolatility, { timezone: TZN }); // ใช้แผนคำนวณล่วงหน้า (ไม่เรียก AI) อัปเดตตลาดทุก 5 นาที
 setInterval(tickEvents, 3600000);
 setInterval(gold.tickGold, 30 * 60e3);
 setInterval(autos.tickAuto, 30 * 1000); // อัปเดตกระดานอัตโนมัติที่ถึงกำหนด ทุก 30 วินาที
