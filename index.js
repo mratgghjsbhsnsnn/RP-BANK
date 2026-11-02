@@ -1,14 +1,14 @@
 import http from "http";
 import crypto from "crypto";
 import { createSerialQueue } from "./analysis-queue.js";
-import { ANALYSIS_BATCH_SIZE, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN, MAX_MESSAGES_PER_SOURCE, MAX_MESSAGES_PER_RUN, MAX_GLOBAL_EVENT_OFFERS_PER_TICK, analysisSlotKey, chunkCurrencies, takePerKey, ANALYSIS_AI_CONCURRENCY, URGENT_AI_CONCURRENCY, isUrgentKey, urgentKey } from "./analysis-policy.js";
+import { ANALYSIS_BATCH_SIZE, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN, MAX_MESSAGES_PER_SOURCE, MAX_MESSAGES_PER_RUN, MAX_GLOBAL_EVENT_OFFERS_PER_TICK, analysisSlotKey, chunkCurrencies, takePerKey, MAX_MESSAGE_CHARS, ISSUE_CHUNK_CHARS, ANALYSIS_AI_CONCURRENCY, URGENT_AI_CONCURRENCY, isUrgentKey, urgentKey } from "./analysis-policy.js";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
 import { ctx, E, ADMIN, eph, FX, TZN, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage, broadcastRoute, withGuildContext } from "./lib.js";
 import { AI_OPTS_NORMAL, AI_OPTS_URGENT, setAIMode } from "./lib.js";
 import { ensureSchema } from "./schema.js";
-import { filterInput, rebuild } from "./chatfilter.js";
+import { filterInput, rebuild, chunkInput, mergeIssues, cleanIssue } from "./chatfilter.js";
 import * as economy from "./economy.js";
 import { assessRemedies, applyRemedies } from "./remedy.js";
 import * as gold from "./gold.js";
@@ -211,7 +211,7 @@ async function collect(run, reps) {
     if (e.channel === "บันทึกสถานการณ์") notes++;
     if (e.msg_id) { idx.set(e.msg_id, n); info.set(e.msg_id, { n, author_id: e.author_id }); }
     const re = e.ref_id && idx.has(e.ref_id) ? ` (ตอบ #${idx.get(e.ref_id)})` : "";
-    items.push({ n, content: e.content, author_id: e.author_id, created_at: e.created_at, msg_id: e.msg_id, keepAlways: e.channel === "บันทึกสถานการณ์", text: `#${n} [${e.channel}] ${e.author}${tag}${re}: ${e.content}` });
+    items.push({ n, content: e.content, author_id: e.author_id, author: e.author, channel: e.channel, ref_id: e.ref_id, created_at: e.created_at, msg_id: e.msg_id, keepAlways: e.channel === "บันทึกสถานการณ์", text: `#${n} [${e.channel}] ${e.author}${tag}${re}: ${e.content}` });
   }
   for (const e of oldReactionParents) {
     const id = Number(e.id);
@@ -686,21 +686,36 @@ async function processRun(run) {
     const inp = rem.used.size ? { ...inp0, ...rebuild(inp0, rem.used) } : inp0;
     counts = { ...inp0.count, consumedEventIds: inp0.consumedEventIds || [], runStartedAt: run.started_at, remedies: rem.results };
     updateAnalysisProgress({ consumedEventIds: counts.consumedEventIds });
-    if (inp.story || inp.react) {
+    const chunks = chunkInput(inp0, rem.used, ISSUE_CHUNK_CHARS);
+    if (chunks.length) {
       const catalog = [...all.filter(c => !c.locked && c.kind === "rp" && c.code !== "USD").map(c => `${c.country}=${c.code}`), ...(await union.unionCatalog())].join(", ");
       const prev = JSON.parse((await getMeta("issues_ongoing")) || "[]");
-      const o = await askAI(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react), true,
-        value => !!value && typeof value === "object" && Array.isArray(value.issues) &&
-          typeof value.summary === "string" && value.summary.trim().length >= 8 && value.issues.every(issue => issue &&
-            typeof issue.headline === "string" && issue.headline.trim().length >= 3 && Array.isArray(issue.msgs) && issue.msgs.length > 0 &&
-            Number.isFinite(Number(issue.credibility)) && Number(issue.credibility) >= 0 && Number(issue.credibility) <= 1 &&
-            Number.isFinite(Number(issue.relevance)) && Number(issue.relevance) >= 0 && Number(issue.relevance) <= 1),
-        "สกัดประเด็นโลก", aiOpts);
+      const roster = await rosterText(reps);
+      // The whole filtered window is read: it is split into ~14k-character chunks that are extracted in
+      // parallel and merged, instead of one request whose story was cut to the newest 40,000 characters.
+      updateAnalysisProgress({ stage: "extracting", note: `กำลังสกัดประเด็นจากข้อความ ${inp0.kept.length} ข้อความ แบ่งเป็น ${chunks.length} ชุด` });
+      const settled = [];
+      let nextChunk = 0;
+      await Promise.all(Array.from({ length: Math.min(chunks.length, urgent ? URGENT_AI_CONCURRENCY : ANALYSIS_AI_CONCURRENCY) }, async () => {
+        while (nextChunk < chunks.length) {
+          const at = nextChunk++, chunk = chunks[at];
+          try {
+            settled[at] = await askAI(promptIssues(world, prev, catalog, roster, chunk.story, chunk.react), true,
+              value => !!value && typeof value === "object" && Array.isArray(value.issues) &&
+                typeof value.summary === "string" && value.summary.trim().length >= 8 && value.issues.some(cleanIssue) === (value.issues.length > 0),
+              "สกัดประเด็นโลก", aiOpts);
+          } catch (error) { settled[at] = { error }; }
+        }
+      }));
+      const failedChunk = settled.find(x => x?.error);
+      if (failedChunk) throw failedChunk.error;        // nothing is consumed; the whole window is retried safely
       await assertAnalysisLease();
       // ประเด็นต้องมีข้อความใหม่ที่ผ่านการคัดกรองรองรับ และมีความน่าเชื่อถือ×ความเกี่ยวข้องไม่ต่ำเกินไป (กันประเด็นที่ AI ดึงจากข้อมูลเก่า)
-      issues = (Array.isArray(o.issues) ? o.issues : []).filter(x => (Array.isArray(x.msgs) ? x.msgs : []).some(m => inp.valid.has(Number(m))) && (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.15).slice(0, 30)
+      issues = mergeIssues(settled.flatMap((o, at) => (Array.isArray(o.issues) ? o.issues : []).filter(cleanIssue)
+        .filter(x => x.msgs.some(m => chunks[at].valid.has(Number(m))))))
+        .filter(x => (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.10)
         .map((x, n) => ({ ...x, id: n + 1, ongoing: x.ongoing === true }));
-      world = String(o.summary || world).slice(0, 800);
+      world = settled.map(o => String(o.summary || "").trim()).filter(Boolean).join(" ").slice(0, 800) || world;
       // Commit shared world/news context only after every currency in this run succeeds.
       // The marker survives a partial-run restart so the resumed run can commit it later.
       counts.worldUpdated = true;
@@ -2218,12 +2233,31 @@ async function isTracked(id) {
   if (ok) { if (tracked.size > 5000) tracked.clear(); tracked.set(id, true); }
   return ok;
 }
+// Everything readable in a roleplay post, not only the plain text: webhook/bot embeds (many RP bots post as embeds),
+// forwarded messages, and attachment names. Plain user link previews are ignored to avoid website noise.
+function captureText(m) {
+  const parts = [];
+  const body = m.cleanContent?.trim();
+  if (body) parts.push(body);
+  if (m.webhookId || m.author?.bot) {
+    for (const e of m.embeds || []) {
+      const bits = [e.title, e.description, ...(e.fields || []).map(f => `${f.name}: ${f.value}`), e.footer?.text]
+        .map(x => String(x || "").trim()).filter(Boolean);
+      if (bits.length) parts.push(`[embed] ${bits.join(" | ")}`);
+    }
+  }
+  const snaps = m.messageSnapshots?.values ? [...m.messageSnapshots.values()] : [];
+  for (const snap of snaps) { const c = String(snap?.content || "").trim(); if (c) parts.push(`[ข้อความที่ส่งต่อ] ${c}`); }
+  const files = m.attachments?.values ? [...m.attachments.values()].map(a => a.name).filter(Boolean) : [];
+  if (files.length && parts.length) parts.push(`[แนบไฟล์: ${files.slice(0, 5).join(", ")}]`);
+  return parts.join("\n").slice(0, MAX_MESSAGE_CHARS);
+}
 bot.on(Events.MessageCreate, m => {
   if (!m.guildId || m.author.id === bot.user.id) return;
   // Webhook roleplay is valid source material even though Discord marks webhook authors as bots.
   // Ordinary bot messages remain ignored unless READ_BOTS=true.
   if (m.author.bot && !m.webhookId && E.READ_BOTS !== "true") return;
-  const text = m.cleanContent?.trim();
+  const text = captureText(m);
   if (!text || !isWatched(m)) return;
   const th = m.channel.isThread();
   if (tracked.size > 5000) tracked.clear();
@@ -2231,7 +2265,22 @@ bot.on(Events.MessageCreate, m => {
   if (!m.webhookId) noteMember(m.author, m.member?.displayName);
   const authorLabel = m.member?.displayName || (m.webhookId ? `Webhook: ${m.author.username}` : m.author.username);
   buf.push([(th ? m.channel.parent?.name : m.channel.name) || "?", authorLabel,
-    text.slice(0, 1000), m.webhookId ? null : m.author.id, m.id, m.reference?.messageId || null]);
+    text, m.webhookId ? null : m.author.id, m.id, m.reference?.messageId || null]);
+});
+// Edited roleplay posts used to be lost: the stored text stayed as the first draft. An edit replaces the text
+// while the message is still unanalysed (queued in memory or already in D1); analysed rows are never replayed.
+bot.on(Events.MessageUpdate, async (_old, next) => {
+  try {
+    const m = next.partial ? await next.fetch() : next;
+    if (!m.guildId || !m.author || m.author.id === bot.user.id) return;
+    if (m.author.bot && !m.webhookId && E.READ_BOTS !== "true") return;
+    if (!isWatched(m)) return;
+    const text = captureText(m);
+    if (!text) return;
+    const queued = buf.find(r => r[4] === m.id);
+    if (queued) { queued[2] = text; return; }
+    if (await isTracked(m.id)) await q("update events set content=? where msg_id=? and analyzed=0", [text, m.id]);
+  } catch (e) { console.error("message edit:", e.message); }
 });
 for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRemove, -1]]) {
   bot.on(ev, async (r, u) => {

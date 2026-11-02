@@ -5,8 +5,12 @@ export const MAX_ACCEPTED_EVENTS_PER_CURRENCY = 12;
 export const MAX_ACCEPTED_EVENTS_PER_RUN = 48;
 // A single world incident is offered to at most six eligible countries per two-hour event tick.
 export const MAX_GLOBAL_EVENT_OFFERS_PER_TICK = 6;
-export const MAX_MESSAGES_PER_SOURCE = 12;
-export const MAX_MESSAGES_PER_RUN = 120;
+// v3.1: the old 12 / 120 caps left most of a busy two-hour window waiting in D1 for later rounds.
+// Issue extraction is now chunked, so a larger window no longer overloads a single AI request.
+export const MAX_MESSAGES_PER_SOURCE = 40;
+export const MAX_MESSAGES_PER_RUN = 400;
+export const MAX_MESSAGE_CHARS = 4000;      // was 1000: long roleplay posts lost most of their content
+export const ISSUE_CHUNK_CHARS = 14_000;    // story text per issue-extraction request
 
 /** Stable two-hour slot key in the configured local timezone. */
 export function analysisSlotKey(now = new Date(), timeZone = "Asia/Bangkok") {

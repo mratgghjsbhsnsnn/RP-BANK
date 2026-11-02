@@ -271,8 +271,8 @@ console.info(`[RP-BANK] AI keys configured: Groq=${!!E.GROQ_API_KEY}, OpenRouter
 // Urgent rounds (/analyze): hedged provider race and no artificial pauses.
 export const AI_OPTS_NORMAL = Object.freeze({ repair: true, effort: "medium", maxTokens: 12_288 });
 export const AI_OPTS_URGENT = Object.freeze({ repair: true, race: true, hedgeMs: 15_000, effort: "medium", maxTokens: 14_000, timeoutMs: 75_000 });
-export const aiPacing = { ms: 2000, opts: AI_OPTS_NORMAL };
-export const setAIMode = urgent => { aiPacing.ms = urgent ? 0 : 2000; aiPacing.opts = urgent ? AI_OPTS_URGENT : AI_OPTS_NORMAL; };
+export const aiPacing = { ms: 2000, conc: 2, opts: AI_OPTS_NORMAL };
+export const setAIMode = urgent => { aiPacing.ms = urgent ? 0 : 2000; aiPacing.conc = urgent ? 4 : 2; aiPacing.opts = urgent ? AI_OPTS_URGENT : AI_OPTS_NORMAL; };
 const askAI = (prompt, json = true, validate = null, task = "general", opts = {}) =>
   requestAI(prompt, { json, validate, task, ...aiPacing.opts, ...opts });
 export const aiStats = () => requestAI.stats();
@@ -297,6 +297,10 @@ const promptIssues = (world, prev, catalog, roster, story, react) => `คุณ�
 - ให้ขนาดเล็ก/เล็กมากเมื่อเป็นโครงการภายในหรือคำประกาศที่ยังไม่มีงบประมาณ ข้อมูลรายได้ จำนวนผู้ใช้บริการ มูลค่าการลงทุน หรือผลต่อดุลชำระเงิน; อย่าเหมารวมว่าคำประกาศระดับประเทศ มีหลายกระทรวง หรือครอบคลุมทั่วประเทศ จะมีขนาดมหภาค; ตัวเลขมูลค่าเงินอย่างเดียวต้องเทียบกับ GDP/การค้า/ทุนสำรองก่อนจึงประเมินว่าใหญ่ได้
 - อย่าระบุ affected/related เป็นทุกประเทศ ให้ใส่เฉพาะสกุลเงินที่มีช่องทางการค้า เงินทุน หรือต้นทุนเชื่อมโยงที่อธิบายได้
 
+- ครอบคลุมทุกเหตุการณ์ที่มีสาระในข้อความด้านล่าง ห้ามข้ามเพราะเกิดขึ้นเพียงครั้งเดียวหรือผู้พิมพ์เป็นผู้เล่นทั่วไป (การชั่งน้ำหนักทำในขั้นถัดไป) ข้อความเดียวอาจมีหลายประเด็น ให้แยกเป็นหลายประเด็น
+- โพสต์ต่อเนื่องของผู้เขียนคนเดียวกันและข้อความตอบกลับที่เล่าเรื่องเดียวกัน ให้รวมเป็นประเด็นเดียวและใส่เลข # ทุกข้อความที่เกี่ยวข้องใน msgs
+- เหตุการณ์ที่ระบุผู้ได้รับผลหลายประเทศ (พันธมิตร คู่ค้า คู่ขัดแย้ง) ให้ระบุทั้งหมดใน affected/related ตามหลักฐาน ไม่ใช่เฉพาะประเทศผู้กระทำ
+
 ประเทศ=สกุลเงิน: ${catalog}
 ผู้แทนที่ผู้ดูแลระบบยืนยันแล้ว: ${roster || "(ไม่มี)"}
 บริบทพื้นหลังโดยย่อ (อ้างอิงเท่านั้น ห้ามสร้างประเด็นหรือคิดผลจากส่วนนี้): ${String(world).slice(0, 500)}
@@ -308,7 +312,7 @@ ${react}
 
 ตอบเป็น JSON object เดียว:
 {"summary":"สรุปภาพรวมสั้นๆ ของสิ่งที่เกิดขึ้นจากข้อความใหม่ ภาษาไทยทางการ ไม่เกิน 600 ตัวอักษร","issues":[{"id":1,"headline":"สั้นๆ","detail":"ไม่เกิน 200 ตัวอักษร","src":"owner|rep|public|system","by":"ชื่อผู้พิมพ์","msgs":[1],"affected":["XYZ"],"related":["ABC"],"kind":"war|sanction|trade|policy|crisis|disaster|finance|politics|other","credibility":0.0,"relevance":0.0,"support":"สรุปปฏิกิริยา หรือ -","stage":"proposal|announced|approved|implementing|operational|realized","scale":"micro|small|medium|large|systemic","scope":"domestic|bilateral|regional|global","flow_evidence":"intent|planned|execution|observed|quantified","fx_channels":["services_exports"],"ongoing":true}]}
-ไม่เกิน 30 ประเด็น "affected" = สกุลเงินที่ได้รับผลโดยตรง "related" = ได้รับผลทางอ้อม ใส่เฉพาะประเด็นที่มีผลทางเศรษฐกิจจริง`;
+ไม่เกิน 25 ประเด็นสำหรับข้อความชุดนี้ "affected" = สกุลเงินที่ได้รับผลโดยตรง "related" = ได้รับผลทางอ้อม ใส่เฉพาะประเด็นที่มีผลทางเศรษฐกิจจริง`;
 
 const promptBatch = (world, overview, rel, batch, acceptedEvents = []) => `คุณคือนักเศรษฐศาสตร์และนักวิเคราะห์ตลาดของโลกโรลเพลย์สมมติ rate = มูลค่า 1 หน่วยเป็นดอลลาร์สหรัฐ (USD คงที่ ไม่ต้องวิเคราะห์) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
 

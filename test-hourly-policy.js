@@ -13,8 +13,8 @@ assert.match(index, /await assertAnalysisLease\(\)/);
 assert.equal(ANALYSIS_BATCH_SIZE, 12);
 assert.equal(MAX_ACCEPTED_EVENTS_PER_CURRENCY, 12);
 assert.equal(MAX_ACCEPTED_EVENTS_PER_RUN, 48);
-assert.equal(MAX_MESSAGES_PER_SOURCE, 12);
-assert.equal(MAX_MESSAGES_PER_RUN, 120);
+assert.equal(MAX_MESSAGES_PER_SOURCE, 40);
+assert.equal(MAX_MESSAGES_PER_RUN, 400);
 assert.equal(MAX_GLOBAL_EVENT_OFFERS_PER_TICK, 6);
 assert.equal(analysisSlotKey(new Date("2026-11-01T04:59:00Z"), "Asia/Bangkok"), "b:2026-11-01:10");
 assert.equal(analysisSlotKey(new Date("2026-11-01T05:00:00Z"), "Asia/Bangkok"), "b:2026-11-01:12");
@@ -33,7 +33,7 @@ assert.match(policy, /ANALYSIS_BATCH_SIZE = 12/);
 assert.deepEqual(takePerKey([
   { author: "A", id: 1 }, { author: "A", id: 2 }, { author: "B", id: 3 }, { author: "A", id: 4 }
 ], x => x.author, 2, 3).map(x => x.id), [1, 2, 3]);
-assert.equal(takePerKey(Array.from({ length: 500 }, (_, i) => ({ author: `u${i}`, id: i })), x => x.author).length, 120);
+assert.equal(takePerKey(Array.from({ length: 500 }, (_, i) => ({ author: `u${i}`, id: i })), x => x.author).length, 400);
 assert.match(index, /row_number\(\) over \(partition by e\.code order by e\.id\)/);
 assert.match(index, /currency_position <= \?/);
 assert.match(index, /markConsumedInputs\(counts, run\)/);
