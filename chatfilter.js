@@ -1,7 +1,7 @@
 // ด่านคัดกรอง "คุยเล่น/นอกบทบาท" ก่อนสกัดประเด็น
 // เหตุผล: คำพูดติดปาก เช่น "เออลืมเลย" เคยถูกตีความเป็นเหตุการณ์ในโลกจนค่าเงินตกผิดปกติ
 // ลำดับ: (1) กรองข้อความสั้น/ไร้เนื้อหาด้วยกฎ (2) ให้ AI แยกเหตุการณ์ในโลกออกจากคุยเล่น (ไม่แน่ใจ = คุยเล่น)
-import { askAI, sleep } from "./lib.js";
+import { askAI, sleep, aiPacing } from "./lib.js";
 
 const FILLER = /^(?:5{2,}\+*|ฮ่า+|ฮา+|เออ+|อ่า+|อ๋อ+|อืม+|เอ่อ+|หึ+|โอเค|ok|okay|ได้|ครับ|ค่ะ|คับ|จ้า|จ้ะ|ลืมเลย|เออลืมเลย|จริงดิ|เหรอ|หรอ|ขอบคุณ|ขอบใจ|555)+$/i;
 export function substantive(text) {
@@ -30,7 +30,7 @@ export async function classifyChat(items) {
   for (let k = 0; k < items.length;) {
     let size = 0, chunk = [];
     while (k < items.length && chunk.length < 80 && size < 9000) { chunk.push(items[k]); size += items[k].text.length; k++; }
-    if (!first) await sleep(7000);
+    if (!first && aiPacing.ms > 0) await sleep(aiPacing.ms);
     first = false;
     const o = await askAI(promptChat(chunk.map(i => i.text).join("\n")), true,
       value => !!value && typeof value === "object" && Array.isArray(value.ic) && Array.isArray(value.ctx),

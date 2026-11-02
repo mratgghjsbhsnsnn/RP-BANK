@@ -5,7 +5,7 @@
 //   2) ถ้าเจ้าของ/ผู้แทนสวมบทบาท "แก้สถานการณ์" หลังเหตุการณ์ AI จะประเมินว่าเป็นการแก้ไขจริงหรือไม่
 //      และแก้ได้ดีเพียงใด (ให้คะแนน 0-1) แล้วระบบคำนวณการคืนค่าเงินจากคะแนนตามกฎในโค้ด
 //   3) ข้อความที่ถูกใช้ประเมินแล้วจะไม่ถูกนำไปวิเคราะห์เป็นข่าวซ้ำอีก (ใช้ครั้งเดียว)
-import { q, sq, sgn, askAI, sleep } from "./lib.js";
+import { q, sq, sgn, askAI, sleep, aiPacing } from "./lib.js";
 
 const DAYS = Number(process.env.REMEDY_DAYS) || 7;            // ช่วงเวลาที่เหตุการณ์ยังแก้ไขได้
 const MAX_SHARE = Number(process.env.REMEDY_MAX_SHARE) || 0.7;   // แก้ได้ดีที่สุดคืนไม่เกินสัดส่วนนี้ของส่วนที่หายไปต่อรอบ
@@ -63,7 +63,7 @@ export async function assessRemedies(kept, acceptedEventIds = []) {
     const chunk = withMsgs.slice(k, k + 6);
     const msgs = [...new Map(chunk.flatMap(e => cand.get(e.id)).map(m => [m.n, m])).values()].sort((a, b) => a.n - b.n)
       .map(m => `#${m.n} [${chunk.filter(e => cand.get(e.id).includes(m)).map(e => e.code).join("/")}] ${m.text.replace(/^#\d+ \[[^\]]*\] /, "")}`).join("\n").slice(0, 12000);
-    if (k) await sleep(7000);
+    if (k && aiPacing.ms > 0) await sleep(aiPacing.ms);
     const o = await askAI(prompt(chunk.map(e => ({ event_id: e.id, code: e.code, title: e.title, detail: String(e.body || "").slice(0, 300), impact_pct: e.impact, recovered_pct: Math.round((rec.get(e.id) || 0) * 100) })), msgs), true,
       value => !!value && typeof value === "object" && Array.isArray(value.results) &&
         value.results.length === chunk.length && value.results.every(item => item &&

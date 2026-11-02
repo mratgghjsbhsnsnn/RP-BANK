@@ -185,7 +185,7 @@ const pCritic = (u, d, B) => `คุณคือผู้ตรวจสอบ�
 หากเห็นด้วย ให้ adjusted_change_pct เท่ากับค่าเดิม`;
 
 async function deepAnalysis(u, ctxd, sig, aiState) {
-  const pause = async () => { if (aiState.used) await sleep(7000); aiState.used = true; };
+  const pause = async () => { if (aiState.used && aiState.pauseMs > 0) await sleep(aiState.pauseMs); aiState.used = true; };
   const members = [];
   let contagion = "";
   for (let k = 0; k < ctxd.basketRows.length; k += 10) {
@@ -199,7 +199,7 @@ async function deepAnalysis(u, ctxd, sig, aiState) {
           Number.isFinite(Number(member.stress)) && Number(member.stress) >= 0 && Number(member.stress) <= 1 &&
           Number.isFinite(Number(member.exit_risk)) && Number(member.exit_risk) >= 0 && Number(member.exit_risk) <= 1 &&
           ["negative", "neutral", "positive"].includes(String(member.effect)) && typeof member.note === "string"),
-      "วิเคราะห์สมาชิกสหภาพ");
+      "วิเคราะห์สมาชิกสหภาพ", aiState.opts);
     members.push(...(Array.isArray(o.members) ? o.members : []));
     if (o.contagion && o.contagion !== "-") contagion = String(o.contagion).slice(0, 200);
   }
@@ -213,14 +213,14 @@ async function deepAnalysis(u, ctxd, sig, aiState) {
       typeof value.reason === "string" && value.reason.trim().length > 0 &&
       typeof value.analysis === "string" && value.analysis.trim().length >= 40 &&
       typeof value.outlook === "string" && value.outlook.trim().length >= 2,
-    "สังเคราะห์ผลกระทบสหภาพ");
+    "สังเคราะห์ผลกระทบสหภาพ", aiState.opts);
   let C = null;
   try { await pause(); C = await askAI(pCritic(u, d, B), true,
     value => !!value && typeof value === "object" &&
       ["agree", "reduce", "increase", "reverse"].includes(String(value.verdict)) &&
       Number.isFinite(Number(value.adjusted_change_pct)) && Number.isFinite(Number(value.confidence)) &&
       Number(value.confidence) >= 0 && Number(value.confidence) <= 1 &&
-      Array.isArray(value.objections) && value.objections.every(item => typeof item === "string"), "ตรวจสอบผลสังเคราะห์สหภาพ");
+      Array.isArray(value.objections) && value.objections.every(item => typeof item === "string"), "ตรวจสอบผลสังเคราะห์สหภาพ", aiState.opts);
   } catch (e) { console.error("critic:", e.message); }
   return { B, C, members, contagion };
 }
@@ -287,9 +287,10 @@ export function decideUnion(x, m, issues = [], acceptedEvents = []) {
     reason: `${reasonBase}${reasonBase ? " · " : ""}คะแนนผลกระทบ FX ${scored.score.toFixed(1)}/100`.slice(0, 200) };
 }
 // ---------- ขั้นวิเคราะห์สกุลเงินรวมในรอบการวิเคราะห์ (ต่อจากสกุลเงินปกติ) ----------
-export async function analyzeUnions(run, { issues, world, done, loadCarryovers = null, carryoverSQL = null, acceptedEvents = [], remedies = [], applyRemedies = null }) {
+export async function analyzeUnions(run, { issues, world, done, loadCarryovers = null, carryoverSQL = null, acceptedEvents = [], remedies = [], applyRemedies = null, aiOpts = {}, urgent = false }) {
   const us = await q("select code,name,country,rate,owner_id from currencies where kind='union' and locked=0 and rate>0 order by code");
-  const aiState = { used: false };
+  // Fixed 7 s pause per AI call (v2.9) made unions the slowest part of every round; provider cooldowns now handle rate limits.
+  const aiState = { used: false, opts: aiOpts, pauseMs: urgent ? 0 : 2500 };
   let failed = 0, n = 0;
   for (const c of us) {
     if (done.has(c.code)) continue;

@@ -47,3 +47,17 @@ export function takePerKey(items, keyOf, perKey = MAX_MESSAGES_PER_SOURCE, total
   }
   return out;
 }
+
+// ---- v3.0 urgent analysis & parallel AI ----
+// Parallel AI requests per round. Scheduled rounds stay gentle on free-tier rate limits;
+// urgent rounds use more workers. Both can be overridden with AI_CONCURRENCY / AI_URGENT_CONCURRENCY.
+const envInt = (name, fallback, max) => {
+  const n = Math.trunc(Number(process.env?.[name]));
+  return Number.isFinite(n) && n >= 1 ? Math.min(max, n) : fallback;
+};
+export const ANALYSIS_AI_CONCURRENCY = envInt("AI_CONCURRENCY", 2, 6);
+export const URGENT_AI_CONCURRENCY = envInt("AI_URGENT_CONCURRENCY", 4, 8);
+export const URGENT_KEY_PREFIX = "urgent:";
+export const isUrgentKey = key => String(key ?? "").startsWith(URGENT_KEY_PREFIX);
+/** Unique key per urgent request: it can never collide with a finished two-hour slot. */
+export const urgentKey = (now = Date.now()) => `${URGENT_KEY_PREFIX}${now}`;

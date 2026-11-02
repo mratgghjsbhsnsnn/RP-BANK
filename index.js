@@ -1,11 +1,12 @@
 import http from "http";
 import crypto from "crypto";
 import { createSerialQueue } from "./analysis-queue.js";
-import { ANALYSIS_BATCH_SIZE, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN, MAX_MESSAGES_PER_SOURCE, MAX_MESSAGES_PER_RUN, MAX_GLOBAL_EVENT_OFFERS_PER_TICK, analysisSlotKey, chunkCurrencies, takePerKey } from "./analysis-policy.js";
+import { ANALYSIS_BATCH_SIZE, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN, MAX_MESSAGES_PER_SOURCE, MAX_MESSAGES_PER_RUN, MAX_GLOBAL_EVENT_OFFERS_PER_TICK, analysisSlotKey, chunkCurrencies, takePerKey, ANALYSIS_AI_CONCURRENCY, URGENT_AI_CONCURRENCY, isUrgentKey, urgentKey } from "./analysis-policy.js";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
 import { ctx, E, ADMIN, eph, FX, TZN, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage, broadcastRoute, withGuildContext } from "./lib.js";
+import { AI_OPTS_NORMAL, AI_OPTS_URGENT, setAIMode } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild } from "./chatfilter.js";
 import * as economy from "./economy.js";
@@ -502,7 +503,7 @@ function extractBatchResults(o, slice) {
 
 // When another bot process owns the D1 lease, wait for it to finish instead of
 // rejecting the request. Expired leases are reclaimed by acquireSystemLock().
-async function acquireSystemLockWithWait(lockKey, token, minutes = 15, maxWaitMs = 30 * 60_000) {
+async function acquireSystemLockWithWait(lockKey, token, minutes = 15, maxWaitMs = 30 * 60_000, fast = false) {
   const startedAt = Date.now();
   let attempts = 0;
   let lastNoticeAt = startedAt;
@@ -521,11 +522,13 @@ async function acquireSystemLockWithWait(lockKey, token, minutes = 15, maxWaitMs
       lastNoticeAt = Date.now();
     }
     attempts++;
-    await sleep(Math.min(10_000, 1500 + attempts * 350));
+    await sleep(fast ? 1000 : Math.min(10_000, 1500 + attempts * 350));
   }
 }
 
 async function executeAnalysis(key, kind) {
+  const urgent = isUrgentKey(key);
+  setAIMode(urgent);          // chat filter / remedy / union / issue / batch calls all follow the round mode
   const token = crypto.randomUUID();
   let heartbeat = null;
   updateAnalysisProgress({ key, kind, stage: "waiting_lock", startedAt: Date.now(),
@@ -533,7 +536,7 @@ async function executeAnalysis(key, kind) {
     failedBatches: 0, currentBatch: 0, snapshotToId: null, snapshotStartedAt: null,
     acceptedEventIds: [], consumedEventIds: [], note: "รอสิทธิ์ล็อกกลางเพื่อไม่ให้หลายโปรเซสเขียนผลพร้อมกัน" });
   try {
-    await acquireSystemLockWithWait("analysis", token, ANALYSIS_LEASE_MINUTES);
+    await acquireSystemLockWithWait("analysis", token, ANALYSIS_LEASE_MINUTES, urgent ? 10 * 60_000 : 30 * 60_000, urgent);
     activeAnalysisLockToken = token;
     activeAnalysisLeaseLost = false;
     // Heartbeat keeps a live long analysis leased; a crashed worker releases naturally
@@ -553,14 +556,20 @@ async function executeAnalysis(key, kind) {
     // could postpone a partial/running recovery for another two hours and make the queue
     // appear stuck even though the worker had already released its lease.
     const open = (await q("select * from analysis_runs where status in ('running','partial') order by id limit 1"))[0];
+    let recoveredFirst = null;
     if (open) {
       const recovered = await processRun(open);
-      return { ...recovered, recoveredOnly: true, recoveredRuns: [recovered] };
+      // Scheduled work stops after recovery (one unit per tick). An urgent request recovers the
+      // stuck round first and then continues straight into its own round, so the admin never has
+      // to press the command twice.
+      if (!urgent || recovered.failed) return { ...recovered, recoveredOnly: true, recoveredRuns: [recovered] };
+      recoveredFirst = recovered;
     }
     const recent = (await q(`select id,key,kind,status,started_at,finished_at from analysis_runs
-      where status='done' and coalesce(finished_at,started_at) > datetime('now','-120 minutes')
+      where status='done' and coalesce(finished_at,started_at) > datetime('now','-120 minutes') and key not like 'urgent:%'
       order by coalesce(finished_at,started_at) desc,id desc limit 1`))[0];
-    if (recent && recent.key !== key) {
+    // Urgent rounds ignore the two-hour cooldown, and never start one for the next scheduled slot.
+    if (!urgent && recent && recent.key !== key) {
       updateAnalysisProgress({ stage: "cooldown", note: `รอบล่าสุด #${recent.id} เสร็จเมื่อ ${recent.finished_at || recent.started_at}; เริ่มรอบใหม่ได้เมื่อครบ 2 ชั่วโมงหลังเสร็จ` });
       return { skipped: true, cooldown: true, recent };
     }
@@ -575,12 +584,13 @@ async function executeAnalysis(key, kind) {
       run = (await q("select * from analysis_runs where key=?", [key]))[0];
     }
     const current = await processRun(run);
-    return current;
+    return recoveredFirst ? { ...current, recoveredRuns: [recoveredFirst] } : current;
   } catch (error) {
     updateAnalysisProgress({ stage: "error", note: String(error?.message || error).slice(0, 350) });
     throw error;
   } finally {
     if (heartbeat) clearInterval(heartbeat);
+    setAIMode(false);
     // Ensure local state is released even if D1 is temporarily unavailable.
     await releaseSystemLock("analysis", token).catch(e => console.error("release analysis lock:", e.message));
     if (activeAnalysisLockToken === token) { activeAnalysisLockToken = null; activeAnalysisLeaseLost = false; }
@@ -594,10 +604,30 @@ async function executeAnalysis(key, kind) {
 // FIFO queue prevents overlapping work in this process. The key-based map also
 // collapses duplicate triggers (e.g. cron catch-up + hourly cron) into one run.
 function runAnalysis(key, kind) {
-  return analysisQueue.enqueue(key, () => executeAnalysis(key, kind));
+  // Urgent (/analyze) jobs jump ahead of queued scheduled jobs; they never interrupt a running one.
+  return analysisQueue.enqueue(key, () => executeAnalysis(key, kind), { priority: isUrgentKey(key) });
+}
+
+// Recent momentum per currency (last 5 rounds, newest first) so the model can avoid double-counting a story
+// the market already priced in and can judge overshoot. One bounded query per round, not per batch.
+async function loadRecentMoves(codes) {
+  const out = new Map();
+  if (!codes.length) return out;
+  const [m] = await q("select max(id) as m from analysis_runs");
+  const from = Math.max(0, (Number(m?.m) || 0) - 6);
+  const found = await q(`select run_id,code,change_pct from analysis_log where run_id>? and code in (${codes.map(sq).join(",")}) order by run_id desc`, [from]);
+  for (const r of found) {
+    const list = out.get(r.code) || [];
+    if (list.length < 5) { list.push(+Number(r.change_pct || 0).toFixed(2)); out.set(r.code, list); }
+  }
+  return out;
 }
 
 async function processRun(run) {
+  const urgent = isUrgentKey(run.key);
+  // Every AI call in a round shares these options: one repair round for rejected JSON, and for
+  // urgent rounds a hedged race across providers so a slow/limited primary never blocks the admin.
+  const aiOpts = urgent ? AI_OPTS_URGENT : AI_OPTS_NORMAL;
   updateAnalysisProgress({ key: run.key, kind: run.kind, stage: "collecting",
     snapshotToId: Number(run.to_id) || 0, snapshotStartedAt: run.started_at || null, consumedEventIds: [],
     note: `กำลังจับภาพข้อมูลถึงรายการ #${Number(run.to_id) || 0}; ข้อมูลใหม่กว่านี้จะอยู่ในช่องรอรอบ #2` });
@@ -665,7 +695,7 @@ async function processRun(run) {
             typeof issue.headline === "string" && issue.headline.trim().length >= 3 && Array.isArray(issue.msgs) && issue.msgs.length > 0 &&
             Number.isFinite(Number(issue.credibility)) && Number(issue.credibility) >= 0 && Number(issue.credibility) <= 1 &&
             Number.isFinite(Number(issue.relevance)) && Number(issue.relevance) >= 0 && Number(issue.relevance) <= 1),
-        "สกัดประเด็นโลก");
+        "สกัดประเด็นโลก", aiOpts);
       await assertAnalysisLease();
       // ประเด็นต้องมีข้อความใหม่ที่ผ่านการคัดกรองรองรับ และมีความน่าเชื่อถือ×ความเกี่ยวข้องไม่ต่ำเกินไป (กันประเด็นที่ AI ดึงจากข้อมูลเก่า)
       issues = (Array.isArray(o.issues) ? o.issues : []).filter(x => (Array.isArray(x.msgs) ? x.msgs : []).some(m => inp.valid.has(Number(m))) && (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.15).slice(0, 30)
@@ -701,54 +731,102 @@ async function processRun(run) {
       changes: [], evts: [], world: "", issues: [], counts, skipped: true, noData: true };
   }
   if (!hasFreshInputs) todo = todo.filter(c => shockCodes.has(c.code));
+  const recentMoves = hasFreshInputs ? await loadRecentMoves(todo.map(c => c.code)).catch(() => new Map()) : new Map();
   const batches = chunkCurrencies(todo, ANALYSIS_BATCH_SIZE);
   updateAnalysisProgress({ stage: usesAIInputs ? "analyzing" : "calculating",
     totalCurrencies: todo.length, processedCurrencies: 0, totalBatches: batches.length,
     completedBatches: 0, failedBatches: 0, currentBatch: 0,
     note: hasFreshInputs ? "กำลังประมวลผลข้อมูลใหม่ แบ่งเป็นชุดละ 12 สกุลเงินเพื่อจำกัดขนาดคำขอ" : "ไม่มีข่าวใหม่ กำลังคำนวณเฉพาะสกุลเงินที่มีแรงกระทบคงค้างด้วยสูตร" });
-  let failed = 0, ai = false, processedCurrencies = 0, failedBatches = 0;
-  for (let batchNo = 0; batchNo < batches.length; batchNo++) {
-    const k = batchNo * ANALYSIS_BATCH_SIZE;
-    await assertAnalysisLease();
-    const slice = batches[batchNo], codes = new Set(slice.map(c => c.code));
-    updateAnalysisProgress({ stage: usesAIInputs ? "analyzing" : "calculating", currentBatch: batchNo + 1,
-      note: `${hasFreshInputs ? "กำลังวิเคราะห์" : "กำลังคำนวณ"}ชุด ${batchNo + 1}/${batches.length} · ${slice.length} สกุลเงิน` });
-    const rel = issues.filter(s => {
+  let failed = 0, processedCurrencies = 0, failedBatches = 0;
+  // ---- per-currency result validation (shared by every attempt) ----
+  const SEVERITIES = ["none", "minor", "moderate", "major", "severe", "collapse"];
+  const itemOk = item => {
+    const change = Number(item?.change_pct), confidence = Number(item?.confidence);
+    const factorsValid = Array.isArray(item?.factors) && item.factors.every(factor => factor &&
+      typeof factor.label === "string" && factor.label.trim().length > 0 &&
+      Number.isFinite(Number(factor.effect_pct)) && Number.isFinite(Number(factor.weight)));
+    return !!item && Number.isFinite(change) && SEVERITIES.includes(String(item.severity)) &&
+      Number.isFinite(confidence) && confidence >= 0 && confidence <= 1 && factorsValid &&
+      (Math.abs(change) <= 0.005 || item.factors.length > 0) &&
+      typeof item.reason === "string" && item.reason.trim().length >= 5 &&
+      typeof item.analysis === "string" && item.analysis.trim().length >= 40 &&
+      typeof item.outlook === "string" && item.outlook.trim().length >= 2;
+  };
+  const validItems = (value, subset) => {
+    const wanted = new Set(subset.map(c => c.code)), found = new Map();
+    for (const item of extractBatchResults(value, subset)) {
+      const code = String(item?.code || "").toUpperCase();
+      if (wanted.has(code) && !found.has(code) && itemOk(item)) found.set(code, item);
+    }
+    return found;
+  };
+  const relOf = slice => {
+    const codes = new Set(slice.map(c => c.code));
+    return issues.filter(s => {
       const targets = [...(Array.isArray(s.affected) ? s.affected : []), ...(Array.isArray(s.related) ? s.related : [])]
         .map(a => String(a).toUpperCase());
       return !targets.length || targets.some(code => codes.has(code));
     });
+  };
+  // Partial-credit batches: a provider answer that is valid for only some currencies is KEPT, and only the
+  // missing/invalid currencies are asked again (up to 3 rounds). Previously one bad item discarded the
+  // whole 12-currency answer and every provider was re-asked for all 12.
+  const analyzeBatchAI = async (slice, rel) => {
+    const found = new Map();
+    let remaining = slice;
+    for (let attempt = 1; attempt <= 3 && remaining.length; attempt++) {
+      const subset = remaining;
+      let o;
+      try {
+        o = await askAI(promptBatch(world, overview, rel, subset.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate, ...(recentMoves.get(c.code)?.length ? { recent_rounds_pct: recentMoves.get(c.code) } : {}) })), acceptedEventPromptContext), true,
+          value => validItems(value, subset).size > 0, "วิเคราะห์ผลกระทบรายสกุลเงิน", aiOpts);
+      } catch (error) {
+        if (!found.size) throw error;
+        console.warn(`ชุดวิเคราะห์ได้ผลบางส่วน ${found.size}/${slice.length} และผู้ให้บริการ AI ตอบรอบเสริมไม่ได้: ${String(error?.message || error).slice(0, 200)}`);
+        break;
+      }
+      for (const [code, item] of validItems(o, subset)) found.set(code, item);
+      remaining = subset.filter(c => !found.has(c.code));
+      if (remaining.length) console.warn(`AI ตอบครบ ${found.size}/${slice.length} สกุลเงิน; ถามซ้ำเฉพาะ ${remaining.map(c => c.code).join(",")} (รอบที่ ${attempt}/3)`);
+    }
+    return { out: [...found.values()], missing: remaining.map(c => c.code) };
+  };
+  // ---- bounded parallel AI: batches are requested concurrently, but results are committed in order ----
+  const aiNeeded = batches.map(slice => relOf(slice).length > 0 || acceptedEventContext.length > 0);
+  const concurrency = Math.max(1, urgent ? URGENT_AI_CONCURRENCY : ANALYSIS_AI_CONCURRENCY);
+  const jobs = new Array(batches.length).fill(null);
+  let launched = 0, running = 0;
+  const pump = () => {
+    while (running < concurrency && launched < batches.length) {
+      const no = launched++;
+      if (!aiNeeded[no]) { jobs[no] = Promise.resolve({ out: [], missing: [] }); continue; }
+      running++;
+      const job = analyzeBatchAI(batches[no], relOf(batches[no])).finally(() => { running--; pump(); });
+      job.catch(() => {});          // the in-order loop below owns error handling for each batch
+      jobs[no] = job;
+    }
+  };
+  pump();
+  for (let batchNo = 0; batchNo < batches.length; batchNo++) {
+    const k = batchNo * ANALYSIS_BATCH_SIZE;
+    await assertAnalysisLease();
+    const slice = batches[batchNo];
+    updateAnalysisProgress({ stage: usesAIInputs ? "analyzing" : "calculating", currentBatch: batchNo + 1,
+      note: `${hasFreshInputs ? "กำลังวิเคราะห์" : "กำลังคำนวณ"}ชุด ${batchNo + 1}/${batches.length} · ${slice.length} สกุลเงิน${urgent && batches.length > 1 ? ` · ประมวลผลขนานสูงสุด ${concurrency} ชุด` : ""}` });
+    let missing = new Set();
     try {
       let out = [];
-      if (rel.length || acceptedEventContext.length) {
-        if (ai) await sleep(2500);
-        ai = true;
-        const o = await askAI(promptBatch(world, overview, rel, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate })), acceptedEventPromptContext), true,
-          value => {
-            const results = extractBatchResults(value, slice);
-            const byCode = new Map(results.map(item => [String(item?.code || "").toUpperCase(), item]));
-            return slice.every(currency => {
-              const item = byCode.get(currency.code);
-              const change = Number(item?.change_pct), confidence = Number(item?.confidence);
-              const factorsValid = Array.isArray(item?.factors) && item.factors.every(factor => factor &&
-                typeof factor.label === "string" && factor.label.trim().length > 0 &&
-                Number.isFinite(Number(factor.effect_pct)) && Number.isFinite(Number(factor.weight)));
-              return !!item && Number.isFinite(change) &&
-                ["none", "minor", "moderate", "major", "severe", "collapse"].includes(String(item.severity)) &&
-                Number.isFinite(confidence) && confidence >= 0 && confidence <= 1 && factorsValid &&
-                (Math.abs(change) <= 0.005 || item.factors.length > 0) &&
-                typeof item.reason === "string" && item.reason.trim().length >= 5 &&
-                typeof item.analysis === "string" && item.analysis.trim().length >= 40 &&
-                typeof item.outlook === "string" && item.outlook.trim().length >= 2;
-            });
-          }, "วิเคราะห์ผลกระทบรายสกุลเงิน");
+      if (aiNeeded[batchNo]) {
+        const result = await jobs[batchNo];
         await assertAnalysisLease();
-        out = extractBatchResults(o, slice);
-        if (!out.length) console.warn(`ชุดที่ ${batchNo + 1}: AI ไม่ส่งผลรายสกุลเงินที่อ่านได้ (${Object.keys(o || {}).slice(0, 5).join(",")})`);
+        out = result.out;
+        missing = new Set(result.missing);
+        if (!out.length) console.warn(`ชุดที่ ${batchNo + 1}: AI ไม่ส่งผลรายสกุลเงินที่อ่านได้`);
       }
       const carried = await loadCarryovers(run.id, slice.map(c => c.code));
       const stmts = [];
       for (const c of slice) {
+        if (missing.has(c.code)) continue;      // no valid AI answer: leave unlogged, recovery retries only these
         let aiResult = out.find(x => String(x.code).toUpperCase() === c.code);
         // A direct AWB impact is already booked into its source currency at acceptance.
         // Remove any model factor that tries to apply that same event to the source code again.
@@ -807,14 +885,15 @@ async function processRun(run) {
       }
       await assertAnalysisLease();
       if (stmts.length) await q(stmts.join("\n"));
+      if (missing.size) { failed++; failedBatches++; console.error(`ชุดที่ ${batchNo + 1}: ยังไม่ได้ผลที่ใช้ได้จาก AI สำหรับ ${[...missing].join(",")} (บันทึกสกุลอื่นในชุดแล้ว)`); }
     } catch (e) { failed++; failedBatches++; console.error("ชุดที่", batchNo + 1, e.message); }
-    processedCurrencies += slice.length;
+    processedCurrencies += slice.length - missing.size;
     updateAnalysisProgress({ processedCurrencies, completedBatches: batchNo + 1,
       failedBatches, note: `จบชุด ${batchNo + 1}/${batches.length} · เหลือ ${Math.max(0, todo.length - processedCurrencies)} สกุลเงิน` });
   }
   updateAnalysisProgress({ stage: "committing", note: "กำลังตรวจสอบผลและบันทึกประวัติ" });
   await assertAnalysisLease();
-  { const U = await union.analyzeUnions(run, { issues, world, done, loadCarryovers, carryoverSQL, acceptedEvents: acceptedEventContext, remedies: counts.remedies || [], applyRemedies }); failed += U.failed; }
+  { const U = await union.analyzeUnions(run, { issues, world, done, loadCarryovers, carryoverSQL, acceptedEvents: acceptedEventContext, remedies: counts.remedies || [], applyRemedies, aiOpts, urgent }); failed += U.failed; }
   // Do not activate carryover shocks from a partial run. A same-run shock must never
   // feed back into the spot calculation that created it.
   if (!failed) {
@@ -1107,7 +1186,8 @@ async function dispatchPendingAnalysisDeliveries({ runId = null, guildIds = null
   }
 }
 
-function analysisRoundTitle(kind) {
+function analysisRoundTitle(kind, key = "") {
+  if (isUrgentKey(key)) return "วิเคราะห์ด่วนโดยผู้ดูแลระบบ";
   if (kind === "scheduled" || kind === "manual") return "ตามรอบ 2 ชั่วโมง";
   if (kind === "hourly") return "ประจำชั่วโมง (รอบเก่า)";
   if (kind === "event") return "วิเคราะห์เหตุการณ์";
@@ -1208,14 +1288,14 @@ async function recoverRecentAnalysisDeliveries() {
     and finished_at >= datetime('now','-4 hour') order by id desc limit 30`);
   for (const run of recent) {
     const restored = await restoreCompletedAnalysisResult(run);
-    await publishAnalysisRound(restored, analysisRoundTitle(run.kind), { notify: false, refreshBoards: false });
+    await publishAnalysisRound(restored, analysisRoundTitle(run.kind, run.key), { notify: false, refreshBoards: false });
   }
 }
 
 async function publishRecoveredAnalysisRuns(result) {
   for (const recovered of result?.recoveredRuns || []) {
     if (!recovered?.run || recovered.failed || recovered.noData || recovered.skipped) continue;
-    await publishAnalysisRound(recovered, analysisRoundTitle(recovered.run.kind));
+    await publishAnalysisRound(recovered, analysisRoundTitle(recovered.run.kind, recovered.run.key));
   }
 }
 
@@ -1505,7 +1585,7 @@ const commands = [
     .addSubcommand(s => s.setName("rollback").setDescription("ย้อนกลับผลของรอบการวิเคราะห์ (ผู้ดูแลระบบ)").addIntegerOption(o => o.setName("id").setDescription("เลขรอบ").setRequired(true)))
     .addSubcommand(s => s.setName("deleterun").setDescription("ลบผลและบันทึกของรอบเฉพาะรอบ เช่นรอบทดสอบ (ผู้ดูแลระบบ)").addIntegerOption(o => o.setName("id").setDescription("เลขรอบ").setRequired(true))
       .addBooleanOption(o => o.setName("reprocess").setDescription("คืนข้อความและปฏิกิริยาของรอบนั้นเข้าคิวเพื่อวิเคราะห์ใหม่"))),
-  new SlashCommandBuilder().setName("analyze").setDescription("สั่งวิเคราะห์และปรับอัตราแลกเปลี่ยนทันที (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
+  new SlashCommandBuilder().setName("analyze").setDescription("วิเคราะห์ด่วนทันที ข้ามรอบ 2 ชั่วโมงและแทรกคิว (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
   new SlashCommandBuilder().setName("setrate").setDescription("กำหนดอัตราแลกเปลี่ยนโดยตรง (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
     .addStringOption(multiOpt(true, "สกุลเงินที่จะปรับ หลายสกุลได้ เช่น THB,JPY หรือ ALL (ALL -THB = ยกเว้น)"))
     .addNumberOption(o => o.setName("usd").setDescription("อัตราใหม่ต่อ 1 หน่วยเป็นดอลลาร์ (0 = สูญเสียมูลค่า) ใช้กับสกุลเดียว").setMinValue(0).setMaxValue(10000))
@@ -1757,46 +1837,64 @@ async function onCommand(i) {
       return say(`ย้อนกลับอัตราแลกเปลี่ยนจำนวน ${lg.length} สกุลเงินของรอบที่ ${id} เรียบร้อยแล้ว (ข้อมูลของรอบนี้ถือว่าได้รับการวิเคราะห์แล้ว จะไม่ประมวลผลซ้ำ)`);
     }
     if (n === "analyze") {
-      if (Date.now() - lastRun < 10000) return say("คำขอเพิ่งถูกตรวจสอบไป ระบบไม่สร้างงานซ้ำ กรุณาตรวจสถานะจากข้อความก่อนหน้า");
-      const key = analysisSlotKey(new Date(), TZN);
+      // ---- วิเคราะห์ด่วน (v3.0) ----
+      // ไม่ติดเวลาเว้นระยะ 2 ชั่วโมง ไม่ติดคีย์รอบที่เสร็จแล้ว แทรกคิวก่อนงานตามรอบ และส่งผลทางช่องแชทแทน
+      // หากโทเคนของคำสั่ง (15 นาที) หมดอายุระหว่างรอ AI
+      if (Date.now() - lastRun < 5000) return say("คำขอเพิ่งถูกส่งไป ระบบไม่สร้างงานซ้ำ กรุณาดูสถานะจากข้อความก่อนหน้า");
+      const deliver = async content => {
+        try { return await say(content); }
+        catch (error) {
+          const expired = [10015, 10062, 50027, 40060].includes(error?.code) || /Invalid Webhook Token|Unknown (Webhook|Interaction)/i.test(String(error?.message));
+          if (!expired || !i.channel?.send) throw error;
+          const payload = typeof content === "string" ? { content: content.slice(0, 1990) } : { ...content, content: undefined };
+          return i.channel.send({ ...payload, allowedMentions: { parse: [] } });
+        }
+      };
+      const sendMore = async embeds => {
+        try { await i.followUp({ embeds, ephemeral: isPrivateCommand(i), allowedMentions: { parse: [] } }); }
+        catch (error) { if (i.channel?.send) await i.channel.send({ embeds, allowedMentions: { parse: [] } }); else throw error; }
+      };
       let backlog = await getAnalysisBacklog().catch(() => ({ messages: 0, reactions: 0, events: 0, activeRun: null, leaseExpiresAt: null }));
       const localQueue = analysisQueue.status();
-      const externalLeaseActive = !!backlog.leaseExpiresAt;
-      if (localQueue.active > 0 || localQueue.pending > 0 || externalLeaseActive) {
-        const statusKey = backlog.activeRun?.key || localQueue.activeKey || localQueue.pendingKeys?.[0] || key;
-        return say(`มีงานวิเคราะห์อยู่แล้ว ระบบจะไม่สร้างคำขอซ้ำหรือเพิ่มคิวซ้อน\n\n${analysisQueueStatusText(statusKey, backlog)}`);
-      }
+      const existingUrgent = [localQueue.activeKey, ...(localQueue.pendingKeys || [])].find(isUrgentKey);
+      if (existingUrgent) return say(`มีคำสั่งวิเคราะห์ด่วนกำลังทำงานหรือรอคิวอยู่แล้ว ระบบไม่สร้างซ้ำ\n\n${analysisQueueStatusText(existingUrgent, backlog)}`);
+      const busyNow = localQueue.active > 0 || localQueue.pending > 0 || !!backlog.leaseExpiresAt;
+      const key = urgentKey();
       lastRun = Date.now();
       const task = runAnalysis(key, "manual");
       backlog = await getAnalysisBacklog().catch(() => backlog);
-      await say(analysisQueueStatusText(key, backlog));
+      const banner = busyNow
+        ? "**รับคำสั่งวิเคราะห์ด่วนแล้ว** · มีรอบอื่นกำลังทำอยู่ รอบด่วนแทรกคิวและเริ่มทันทีเมื่อรอบนั้นจบ (ไม่รอรอบ 2 ชั่วโมง)"
+        : "**รับคำสั่งวิเคราะห์ด่วนแล้ว** · เริ่มทันที ไม่รอรอบ 2 ชั่วโมงและไม่ติดช่วงเว้นระยะ";
+      await say(`${banner}\n\n${analysisQueueStatusText(key, backlog)}`);
+      let refreshAlive = true;
       const refresh = setInterval(async () => {
+        if (!refreshAlive) return;
         try {
-          if (i.deleted) return;
           backlog = await getAnalysisBacklog().catch(() => backlog);
-          await say(analysisQueueStatusText(key, backlog));
-        } catch (error) { console.warn("analysis status refresh:", error?.message || error); }
-      }, 60000);
+          await say(`${banner}\n\n${analysisQueueStatusText(key, backlog)}`);
+        } catch (error) { refreshAlive = false; console.warn("analysis status refresh:", error?.message || error); }
+      }, 15_000);
       refresh.unref?.();
       try {
         const r = await task;
+        refreshAlive = false;
         await publishRecoveredAnalysisRuns(r);
         if (r.recoveredOnly) {
-          if (r.failed) return say(`พบรอบค้างและพยายามกู้คืนแล้ว แต่ยังไม่สมบูรณ์ ${r.failed} ชุด ระบบจะไม่สร้างรอบใหม่ซ้อน ข้อมูลที่เหลือยังอยู่ใน D1\n\n${analysisQueueStatusText(key, backlog)}`);
-          if (r.noData) return say(`กู้คืนรอบค้างแล้ว: ไม่มีข้อมูลใหม่ที่ต้องเรียก AI จึงไม่มีการปรับอัตรา\n\n${analysisQueueStatusText(key, backlog)}`);
-          return say(`กู้คืนรอบค้าง #${r.run?.id ?? "-"} สำเร็จแล้ว ระบบไม่เริ่มรอบที่สองซ้ำในคำสั่งเดียวกัน\n\n${analysisQueueStatusText(key, backlog)}`);
+          if (r.failed) return deliver(`พบรอบค้างและพยายามกู้คืนแล้ว แต่ยังไม่สมบูรณ์ ${r.failed} ชุด ระบบจึงยังไม่เริ่มรอบด่วนซ้อน ข้อมูลที่เหลือยังอยู่ใน D1 ลองสั่ง /analyze อีกครั้งเพื่อกู้คืนต่อ\n\n${analysisQueueStatusText(key, backlog)}`);
+          return deliver(`กู้คืนรอบค้างแล้ว\n\n${analysisQueueStatusText(key, backlog)}`);
         }
-        if (r.cooldown) return say(`ยังไม่เริ่มรอบใหม่: รอบ #${r.recent?.id ?? "-"} เสร็จเมื่อ ${r.recent?.finished_at || r.recent?.started_at || "ไม่ทราบเวลา"} ระบบเว้นอย่างน้อย 2 ชั่วโมงหลังรอบก่อนเสร็จ\nข้อมูลใหม่ยังคงอยู่ใน D1 และรอรอบถัดไป ไม่ถูกลบ\n\n${analysisQueueStatusText(key, backlog)}`);
-        if (r.noData) return say(`ตรวจคิวเสร็จแล้ว: ไม่มีประเด็นใหม่ที่ผ่านเกณฑ์และไม่มีแรงกระทบคงค้าง จึงไม่ได้เรียก AI เพื่อปรับอัตรา และไม่มีการเปลี่ยนแปลงค่าเงิน\nข้อมูลที่เข้ามาหลังจุดตัดของรอบนี้จะคงอยู่ในคิวสำหรับรอบ 2 ชั่วโมงถัดไป\n\n${analysisQueueStatusText(key, backlog)}`);
-        if (r.skipped) return say(`ไม่มีงานใหม่ให้ดำเนินการในรอบนี้ หรือรอบนี้ถูกรันไปแล้ว ระบบไม่เรียก AI ซ้ำ\n\n${analysisQueueStatusText(key, backlog)}`);
-        if (r.failed) return say(`รอบวิเคราะห์ยังไม่สมบูรณ์: ${r.failed} ชุดผิดพลาด · ${r.n} สกุลเงินมีผลบันทึกแล้ว\nข้อมูลชุดที่ผิดพลาดยังคงรอการกู้คืนในรอบ 2 ชั่วโมงถัดไป\n${analysisQueueStatusText(key, backlog)}`);
-        const published = await publishAnalysisRound(r, "วิเคราะห์ตามรอบ 2 ชั่วโมง", { guildIds: [i.guildId] });
-        for (const batch of published.batches.slice(1)) await i.followUp({ embeds: batch, ephemeral: isPrivateCommand(i), allowedMentions: { parse: [] } });
-        return say({ embeds: published.batches[0] || [] });
+        if (r.noData) return deliver(`ตรวจคิวเสร็จแล้ว: ไม่มีข้อความ ปฏิกิริยา หรือเหตุการณ์ใหม่ที่ผ่านเกณฑ์ และไม่มีแรงกระทบคงค้าง จึงไม่เรียก AI และไม่เปลี่ยนค่าเงินโดยไม่มีเหตุผล\n\n${analysisQueueStatusText(key, backlog)}`);
+        if (r.skipped) return deliver(`ไม่มีงานใหม่ให้ดำเนินการ ระบบไม่เรียก AI ซ้ำ\n\n${analysisQueueStatusText(key, backlog)}`);
+        if (r.failed) return deliver(`รอบด่วนเสร็จบางส่วน: ${r.failed} ชุดยังไม่สมบูรณ์ · ${r.n} สกุลเงินมีผลบันทึกแล้ว\nสกุลที่ยังไม่ได้ผลจะถูกกู้คืนอัตโนมัติ (หรือสั่ง /analyze ซ้ำเพื่อกู้คืนทันที)\n${analysisQueueStatusText(key, backlog)}`);
+        const published = await publishAnalysisRound(r, "วิเคราะห์ด่วนโดยผู้ดูแลระบบ", { guildIds: [i.guildId] });
+        for (const batch of published.batches.slice(1)) await sendMore(batch);
+        return deliver({ embeds: published.batches[0] || [] });
       } catch (error) {
+        refreshAlive = false;
         const detail = String(error?.message || error).slice(0, 450);
         updateAnalysisProgress({ stage: "error", note: detail });
-        return say(`การวิเคราะห์หยุดทำงาน: ${detail}\n\nระบบไม่ได้เริ่มงานซ้อน ข้อมูลที่ยังไม่เสร็จจะคงอยู่ใน D1 เพื่อรอกู้คืนรอบถัดไป\n${analysisQueueStatusText(key, backlog)}`);
+        return deliver(`การวิเคราะห์ด่วนหยุดทำงาน: ${detail}\n\nระบบไม่ได้เริ่มงานซ้อน ข้อมูลที่ยังไม่เสร็จคงอยู่ใน D1 และสั่ง /analyze ซ้ำเพื่อกู้คืนได้ทันที\n${analysisQueueStatusText(key, backlog)}`).catch(() => {});
       } finally { clearInterval(refresh); }
     }
     if (n === "setrate") {

@@ -267,8 +267,15 @@ const AI_ORDER = getAIProviderOrder(E);
 const requestAI = createAIFallback({ env: E });
 console.info(`[RP-BANK] AI order: ${AI_ORDER.map((p, i) => `${p.id === "groq" ? "Groq" : p.id === "openrouter" ? "OpenRouter" : "Gemini"}${i ? ` backup ${i}` : " primary"}/${p.model}`).join(" · ")}`);
 console.info(`[RP-BANK] AI keys configured: Groq=${!!E.GROQ_API_KEY}, OpenRouter=${!!E.OPENROUTER_API_KEY}, Gemini=${!!(E.GEMINI_API_KEY || E.GOOGLE_API_KEY)}`);
-const askAI = (prompt, json = true, validate = null, task = "general") =>
-  requestAI(prompt, { json, validate, task });
+// Per-round AI behaviour. Scheduled rounds: one repair round, gentle pacing between chunks.
+// Urgent rounds (/analyze): hedged provider race and no artificial pauses.
+export const AI_OPTS_NORMAL = Object.freeze({ repair: true, effort: "medium", maxTokens: 12_288 });
+export const AI_OPTS_URGENT = Object.freeze({ repair: true, race: true, hedgeMs: 15_000, effort: "medium", maxTokens: 14_000, timeoutMs: 75_000 });
+export const aiPacing = { ms: 2000, opts: AI_OPTS_NORMAL };
+export const setAIMode = urgent => { aiPacing.ms = urgent ? 0 : 2000; aiPacing.opts = urgent ? AI_OPTS_URGENT : AI_OPTS_NORMAL; };
+const askAI = (prompt, json = true, validate = null, task = "general", opts = {}) =>
+  requestAI(prompt, { json, validate, task, ...aiPacing.opts, ...opts });
+export const aiStats = () => requestAI.stats();
 
 const promptIssues = (world, prev, catalog, roster, story, react) => `คุณคือนักวิเคราะห์ข่าวเศรษฐกิจ การเมือง การค้า และความขัดแย้งของโลกโรลเพลย์สมมติ งานนี้คือ "สกัดประเด็น" จากข้อมูลที่ระบบรวบรวม (ยังไม่ต้องกำหนดอัตราแลกเปลี่ยน) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
 
@@ -318,6 +325,14 @@ const promptBatch = (world, overview, rel, batch, acceptedEvents = []) => `ค�
 - นโยบายส่งเสริมการท่องเที่ยว การแพทย์ หรือภาคบริการจะเพิ่มอุปสงค์เงินท้องถิ่นได้เมื่อมีผู้ใช้บริการต่างชาติและรายรับที่แลกเปลี่ยนเป็นเงินท้องถิ่นจริง ต้องพิจารณาการนำเข้ายา/อุปกรณ์ ต้นทุนต่างประเทศ และการส่งกำไรกลับด้วย
 - นโยบายในประเทศที่ยังไม่มีขนาดงบประมาณ ผู้ใช้บริการ รายรับ การลงทุน หรือช่องทางเงินตราต่างประเทศที่พิสูจน์ได้ ให้ผลต่ออัตราใกล้ศูนย์ แม้ข้อความจะระบุว่าตั้งใจทำให้ค่าเงินแข็ง
 - ห้ามกระจายผลต่อทุกสกุลเงินจากนโยบายภายในประเทศ เว้นแต่มีความเชื่อมโยงการค้า/เงินทุน/ห่วงโซ่อุปทานที่ระบุได้
+หลักสอบเทียบขนาดต่อรอบ (ค่าอ้างอิง ไม่ใช่เพดานตายตัว; ผลสุดท้ายยังถูกคำนวณด้วยคะแนนความมีนัยสำคัญของระบบอีกชั้น):
+- ความตั้งใจ/แผน/ประกาศ ในประเทศ ไม่มีตัวเลขเงินตราต่างประเทศ: |change_pct| ไม่เกิน 0.3
+- กำลังดำเนินการ ขนาดเล็ก-กลาง มีช่องทาง FX ชัด: ประมาณ 0.2-1.5
+- เกิดขึ้นจริงและมีหลักฐานกระแสเงิน ขนาดกลาง: ประมาณ 1-5
+- เหตุการณ์ใหญ่ที่เกิดขึ้นแล้วและกระทบทั้งระบบ (สงคราม คว่ำบาตร ทุนสำรองหมด วิกฤตการเงิน): ประมาณ 5-25; เกิน 40 ต้องมีหลักฐานรุนแรงหลายชั้นเท่านั้น
+- recent_rounds_pct (ถ้ามี) คือการเปลี่ยนแปลงของสกุลนี้ในรอบล่าสุด เรียงจากใหม่ไปเก่า ใช้ประกอบเท่านั้น: หากเพิ่งเคลื่อนไหวแรงต่อเนื่องจากเรื่องเดียวกัน ให้ถือว่าตลาดรับรู้ไปแล้วและลดขนาด ห้ามนับซ้ำ; ข่าวใหม่คนละเรื่องให้ประเมินตามหลักฐานปกติ; ค่าเงินที่ตกหนักมาก่อนมีแรงดีดกลับได้เฉพาะเมื่อมีเหตุแก้ไขจริงในข้อมูล
+- ก่อนตอบให้ตรวจตัวเอง: results ครบทุกสกุลที่ขอ, ทิศทางของ change_pct ตรงกับผลรวม effect_pct ของ factors (ต่างกันไม่เกินราว 20%), และทุก factor มีกลไกที่อ้างหลักฐานจริง
+
 กติกา:
 - change_pct: บวก = แข็งค่า ลบ = อ่อนค่า 0 = ทรงตัว −100 = สูญเสียมูลค่าทั้งหมด (ใช้ได้เมื่อ severity = collapse และมีหลักฐานชัดเจนเท่านั้น)
 - severity: none (≤0.5%) | minor (≤5%) | moderate (≤15%) | major (≤40%) | severe (≤80%) | collapse (ล่มสลาย ลดได้ถึง 100%)

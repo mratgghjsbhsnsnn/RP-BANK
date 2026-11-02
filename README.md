@@ -1,4 +1,7 @@
-# RP-BANK Discord Bot v2.9.2 — Four Daily D1 Sync Windows
+# RP-BANK Discord Bot v3.0.0 — Urgent Analysis & Fast AI
+
+> v3.0.0: `/analyze` เป็นวิเคราะห์ด่วนจริง (ข้ามช่วงเว้นระยะ 2 ชั่วโมง แทรกคิว ไม่ตายเมื่อรอเกิน 15 นาที) และ AI เร็ว/แม่นขึ้น (ขนาน, Hedged Race, Repair Round, Partial-credit, Prompt สอบเทียบขนาด) ดู CHANGELOG-3.0.0.md
+
 
 รุ่นนี้รวมระบบเดิมของ RP-BANK, AI Failover, D1 Read Optimization, ระบบเหตุการณ์ระดับโลก 270 รายการ และการตรวจสอบ D1 แบบประหยัดวันละ 4 รอบ โดยยังคงรอบ AI ทุก 2 ชั่วโมงและข้อมูล D1 เดิม
 

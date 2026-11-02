@@ -1,16 +1,25 @@
 /**
- * Multi-provider AI failover for RP-BANK.
+ * Multi-provider AI failover for RP-BANK (v3.0).
  * Order: Groq -> OpenRouter Free Router -> Gemini.
  * Providers are accepted only after transport, completion, JSON and caller schema validation.
  * Temporary provider failures are cooled down so a rate-limited or unhealthy API is not
  * hammered again for every currency batch in the same analysis round.
+ *
+ * v3.0 additions (all opt-in per call, defaults keep the v2.9 behaviour):
+ *   repair   - one same-provider retry that tells the model exactly why its JSON was rejected
+ *   race     - hedged requests: if the first provider has not answered after hedgeMs (or fails),
+ *              the next provider starts immediately and the first valid answer wins (urgent mode)
+ *   effort   - Groq reasoning_effort (low | medium | high)
+ *   maxTokens/timeoutMs/signal - per-call limits and cancellation
+ * Per-provider latency/success statistics are exposed through requestAI.stats().
  */
 
 const DEFAULTS = Object.freeze({
-  groq: { model: "openai/gpt-oss-120b", timeoutMs: 60_000 },
-  openrouter: { model: "openrouter/free", timeoutMs: 90_000 },
-  gemini: { model: "gemini-3.8-flash", timeoutMs: 120_000 },
+  groq: { model: "openai/gpt-oss-120b", timeoutMs: 50_000 },
+  openrouter: { model: "openrouter/free", timeoutMs: 80_000 },
+  gemini: { model: "gemini-3.8-flash", timeoutMs: 100_000 },
 });
+const DEFAULT_MAX_TOKENS = 12_288;
 
 function configuredModel(env, key, fallback) {
   const value = String(env[key] || "").trim();
@@ -45,6 +54,13 @@ const PROVIDERS = env => [
     timeoutMs: DEFAULTS.gemini.timeoutMs,
   },
 ];
+
+function makeSignal(timeoutMs, external) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  if (!external) return timeout;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([timeout, external]);
+  return timeout;
+}
 
 function safeText(value, max = 500) {
   if (typeof value === "string") return value.slice(0, max);
@@ -150,7 +166,7 @@ function httpError(provider, response, detail) {
   return error;
 }
 
-async function callOpenAICompatible(provider, apiKey, prompt, json, env, fetchImpl) {
+async function callOpenAICompatible(provider, apiKey, prompt, json, env, fetchImpl, opts = {}) {
   const headers = { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` };
   if (provider.id === "openrouter") {
     if (env.SITE_URL) headers["HTTP-Referer"] = String(env.SITE_URL).slice(0, 300);
@@ -160,21 +176,22 @@ async function callOpenAICompatible(provider, apiKey, prompt, json, env, fetchIm
     ? {
         model: provider.model,
         messages: [{ role: "user", content: prompt }],
-        max_completion_tokens: 8192,
-        reasoning_effort: "medium",
+        max_completion_tokens: opts.maxTokens || DEFAULT_MAX_TOKENS,
+        reasoning_effort: ["low", "medium", "high"].includes(opts.effort) ? opts.effort : "medium",
+        temperature: 0.2,
         ...(json ? { response_format: { type: "json_object" } } : {}),
       }
     : {
         model: provider.model,
         messages: [{ role: "user", content: prompt }],
-        max_tokens: 8192,
+        max_tokens: Math.min(opts.maxTokens || DEFAULT_MAX_TOKENS, 12_288),
         temperature: 0.1,
         // The Free Router selects a compatible model; strict JSON/schema validation stays local.
       };
 
   const response = await fetchImpl(provider.url, {
     method: "POST", headers, body: JSON.stringify(body),
-    signal: AbortSignal.timeout(provider.timeoutMs),
+    signal: makeSignal(opts.timeoutMs || provider.timeoutMs, opts.signal),
   });
   if (!response.ok) {
     const detail = await readErrorResponse(response);
@@ -184,19 +201,19 @@ async function callOpenAICompatible(provider, apiKey, prompt, json, env, fetchIm
   return contentFromOpenAI(payload);
 }
 
-async function callGemini(provider, apiKey, prompt, json, fetchImpl) {
+async function callGemini(provider, apiKey, prompt, json, fetchImpl, opts = {}) {
   const response = await fetchImpl(provider.url, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
     body: JSON.stringify({
       contents: [{ role: "user", parts: [{ text: prompt }] }],
       generationConfig: {
-        maxOutputTokens: 8192,
+        maxOutputTokens: opts.maxTokens || DEFAULT_MAX_TOKENS,
         temperature: 0.1,
         ...(json ? { responseMimeType: "application/json" } : {}),
       },
     }),
-    signal: AbortSignal.timeout(provider.timeoutMs),
+    signal: makeSignal(opts.timeoutMs || provider.timeoutMs, opts.signal),
   });
   if (!response.ok) {
     const detail = await readErrorResponse(response);
@@ -231,53 +248,134 @@ function cooldownFor(error) {
   return 20_000;
 }
 
+const REPAIRABLE = /schema_validation_error|response_(?:not|invalid|truncated)_json|empty_completion|truncated_completion/i;
+
 export function createAIFallback({ env = process.env, fetchImpl = globalThis.fetch, logger = console, now = Date.now } = {}) {
   if (typeof fetchImpl !== "function") throw new TypeError("fetch implementation is required");
   const providers = PROVIDERS(env);
   const cooldowns = new Map();
+  const stats = new Map(providers.map(p => [p.id, { ok: 0, fail: 0, emaMs: 0, lastError: "" }]));
 
-  return async function requestAI(prompt, { json = true, validate = null, task = "general" } = {}) {
-    const failures = [];
+  const note = (id, ok, ms, error = "") => {
+    const s = stats.get(id);
+    if (ok) { s.ok++; s.emaMs = s.emaMs ? Math.round(s.emaMs * 0.7 + ms * 0.3) : Math.round(ms); }
+    else { s.fail++; s.lastError = error.slice(0, 160); }
+  };
+
+  async function callOnce(provider, apiKey, prompt, json, opts) {
+    if (provider.id === "gemini") return callGemini(provider, apiKey, prompt, json, fetchImpl, opts);
+    return callOpenAICompatible(provider, apiKey, prompt, json, env, fetchImpl, opts);
+  }
+
+  function parseAndValidate(raw, json, validate) {
+    const result = json ? extractJSON(raw) : raw;
+    if (json && typeof validate === "function") {
+      let valid = false;
+      try { valid = validate(result) === true; }
+      catch (error) { throw new Error(`schema_validation_error: ${formatError(error)}`); }
+      if (!valid) throw new Error("schema_validation_error: response did not match the required task schema");
+    }
+    return result;
+  }
+
+  // One provider, optionally with a single "repair" round that quotes the rejection reason.
+  async function attempt(provider, apiKey, prompt, { json, validate, repair, opts }) {
+    const started = now();
+    try {
+      const raw = await callOnce(provider, apiKey, prompt, json, opts);
+      let result;
+      try { result = parseAndValidate(raw, json, validate); }
+      catch (error) {
+        if (!repair || !json || opts.signal?.aborted || !REPAIRABLE.test(String(error?.message))) throw error;
+        const fixPrompt = `${prompt}\n\n---\nคำตอบก่อนหน้าของคุณถูกระบบปฏิเสธ เพราะ: ${formatError(error)}\nตอบใหม่ทั้งหมดเป็น JSON object เดียวที่ถูกต้องตามรูปแบบที่กำหนด ครบทุกรายการ ห้ามมีข้อความอื่นนอก JSON และห้ามตัดคำตอบกลางคัน`;
+        const raw2 = await callOnce(provider, apiKey, fixPrompt, json, opts);
+        result = parseAndValidate(raw2, json, validate);
+      }
+      note(provider.id, true, now() - started);
+      return result;
+    } catch (error) {
+      error.provider = error.provider || provider.id;
+      throw error;
+    }
+  }
+
+  function trip(provider, error, failures, task) {
+    if (error?.aborted) return;
+    const reason = formatError(error);
+    const pause = cooldownFor(error);
+    cooldowns.set(provider.id, now() + pause);
+    note(provider.id, false, 0, reason);
+    failures.push(`${provider.id}: ${reason}`);
+    logger.error?.(`[RP-BANK][AI] ${task}: ${provider.id}/${provider.model} failed; cooldown ${Math.ceil(pause / 1000)}s: ${reason}`);
+  }
+
+  function usableProviders(failures) {
+    const list = [];
     for (const provider of providers) {
       const apiKey = provider.key(env);
-      if (!apiKey) {
-        failures.push(`${provider.id}: not_configured`);
-        continue;
-      }
+      if (!apiKey) { failures.push(`${provider.id}: not_configured`); continue; }
       const until = cooldowns.get(provider.id) || 0;
-      if (until > now()) {
-        const left = Math.ceil((until - now()) / 1000);
-        failures.push(`${provider.id}: cooldown ${left}s`);
-        continue;
-      }
+      if (until > now()) { failures.push(`${provider.id}: cooldown ${Math.ceil((until - now()) / 1000)}s`); continue; }
+      list.push({ provider, apiKey });
+    }
+    return list;
+  }
+
+  async function requestAI(prompt, { json = true, validate = null, task = "general", repair = false, race = false,
+    hedgeMs = 12_000, effort = "medium", maxTokens = DEFAULT_MAX_TOKENS, timeoutMs = 0, signal = null } = {}) {
+    const failures = [];
+    const usable = usableProviders(failures);
+    const baseOpts = { effort, maxTokens, timeoutMs, signal };
+
+    if (race && usable.length > 1) {
+      // Hedged race: the next provider starts when the previous one fails or hedgeMs elapses.
+      return await new Promise((resolve, reject) => {
+        const controllers = [];
+        let started = 0, settled = false, finished = 0, timer = null;
+        const stop = () => { settled = true; clearTimeout(timer); for (const c of controllers) c.abort(); };
+        const startNext = () => {
+          if (settled || started >= usable.length) return;
+          const { provider, apiKey } = usable[started++];
+          const ctrl = new AbortController();
+          controllers.push(ctrl);
+          const external = signal ? (typeof AbortSignal.any === "function" ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal) : ctrl.signal;
+          attempt(provider, apiKey, prompt, { json, validate, repair, opts: { ...baseOpts, signal: external } })
+            .then(result => {
+              if (settled) return;
+              cooldowns.delete(provider.id);
+              if (failures.length) logger.warn?.(`[RP-BANK][AI] ${task}: race winner ${provider.id}/${provider.model}; previous: ${failures.join(" | ")}`);
+              stop(); resolve(result);
+            })
+            .catch(error => {
+              if (settled) return;
+              trip(provider, error, failures, task);
+              finished++;
+              if (started < usable.length) startNext();
+              else if (finished >= started) { stop(); reject(new Error(`AI ทุกระบบไม่สามารถประมวลผลงาน${task}ได้: ${failures.join(" | ")}`)); }
+            });
+          if (started < usable.length) { clearTimeout(timer); timer = setTimeout(startNext, hedgeMs); }
+        };
+        startNext();
+      });
+    }
+
+    for (const { provider, apiKey } of usable) {
       try {
-        let raw;
-        if (provider.id === "gemini") raw = await callGemini(provider, apiKey, prompt, json, fetchImpl);
-        else raw = await callOpenAICompatible(provider, apiKey, prompt, json, env, fetchImpl);
-
-        const result = json ? extractJSON(raw) : raw;
-        if (json && typeof validate === "function") {
-          let valid = false;
-          try { valid = validate(result) === true; }
-          catch (error) { throw new Error(`schema_validation_error: ${formatError(error)}`); }
-          if (!valid) throw new Error("schema_validation_error: response did not match the required task schema");
-        }
-
+        const result = await attempt(provider, apiKey, prompt, { json, validate, repair, opts: baseOpts });
         cooldowns.delete(provider.id);
         if (failures.length) {
           logger.warn?.(`[RP-BANK][AI] ${task}: fallback selected ${provider.id}/${provider.model}; previous: ${failures.join(" | ")}`);
         }
         return result;
       } catch (error) {
-        const reason = formatError(error);
-        const pause = cooldownFor(error);
-        cooldowns.set(provider.id, now() + pause);
-        failures.push(`${provider.id}: ${reason}`);
-        logger.error?.(`[RP-BANK][AI] ${task}: ${provider.id}/${provider.model} failed; cooldown ${Math.ceil(pause / 1000)}s: ${reason}`);
+        trip(provider, error, failures, task);
       }
     }
     throw new Error(`AI ทุกระบบไม่สามารถประมวลผลงาน${task}ได้: ${failures.join(" | ")}`);
-  };
+  }
+
+  requestAI.stats = () => Object.fromEntries([...stats].map(([id, s]) => [id, { ...s, cooldownSec: Math.max(0, Math.ceil(((cooldowns.get(id) || 0) - now()) / 1000)) }]));
+  return requestAI;
 }
 
 export const AI_PROVIDER_ORDER = Object.freeze(getAIProviderOrder());

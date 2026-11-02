@@ -39,7 +39,7 @@ assert.match(index, /currency_position <= \?/);
 assert.match(index, /markConsumedInputs\(counts, run\)/);
 assert.match(index, /MAX_MESSAGES_PER_SOURCE/);
 assert.match(index, /MAX_ACCEPTED_EVENTS_PER_RUN/);
-assert.match(index, /if \(localQueue\.active > 0 \|\| localQueue\.pending > 0 \|\| externalLeaseActive\)/);
+assert.match(index, /const busyNow = localQueue\.active > 0 \|\| localQueue\.pending > 0 \|\| !!backlog\.leaseExpiresAt/);
 assert.match(index, /cron\.schedule\("10 \*\/2 \* \* \*", tickEvents/);
 assert.match(index, /ensureGlobalEventOccurrence\(analysisSlotKey\(new Date\(\), TZN\)\)/);
 assert.match(index, /selectGlobalEventRecipients\(notificationReady, occurrence.id, MAX_GLOBAL_EVENT_OFFERS_PER_TICK\)/);
