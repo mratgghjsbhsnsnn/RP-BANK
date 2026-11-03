@@ -1,6 +1,8 @@
-// ระบบยศสกุลเงินอัตโนมัติ
-//  - สกุลเงินประเทศเดียว: ยศชื่อเดียวกับสกุลเงิน มอบให้เจ้าของและผู้แทนที่ยืนยันแล้ว
-//  - สกุลเงินรวม: ยศชื่อสกุลเงิน (เจ้าของ/ผู้ก่อตั้ง) + ยศ "สมาชิก <ชื่อสกุลเงิน>" (ประเทศสมาชิกที่ลงทะเบียน)
+// ระบบยศสกุลเงินอัตโนมัติ (v3.2)
+//  - สกุลเงินประเทศเดียว: ยศชื่อ "รหัสสกุลเงิน" (เช่น THB) มอบให้เจ้าของและผู้แทนที่ยืนยันแล้ว
+//  - สกุลเงินรวม: ยศรหัสสกุลเงิน (เจ้าของ/ผู้ก่อตั้ง) + ยศ "สมาชิก <รหัส>" (ประเทศสมาชิกที่ลงทะเบียน)
+//  - ยศ "สมาชิกธนาคาร" มอบอัตโนมัติให้ทุกคนที่มีสกุลเงิน เป็นผู้แทน หรือเป็นสมาชิกสหภาพ (ถอดเมื่อไม่มีสิทธิ์แล้ว)
+//  - ชื่อเล่นในเซิร์ฟเวอร์ของเจ้าของสกุลเงินเปลี่ยนเป็นชื่อประเทศที่ลงทะเบียนไว้ (เปิด/ปิดด้วย /roles nickname)
 //  - ซิงก์อัตโนมัติเมื่อ: เปิดสกุลเงิน แก้ชื่อ/รหัส โอนเจ้าของ เพิ่ม-ถอดสมาชิกหรือผู้แทน ลบสกุลเงิน
 //  - ให้ยศย้อนหลังด้วย /roles sync (มี dry_run) · บอทถอดเฉพาะยศที่ตัวเองเคยมอบ (ตาราง role_grants) ไม่แตะยศที่คนแจกเอง
 // ต้องการสิทธิ์ Manage Roles และยศของบอทต้องอยู่เหนือยศที่สร้าง (ยศใหม่ถูกสร้างไว้ล่างสุดอยู่แล้ว)
@@ -8,17 +10,22 @@ import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { ctx, q, getMeta, setMeta, COL, foot, ADMIN, currentGuildId } from "./lib.js";
 import { resolveTargets, problems, multiOpt } from "./targets.js";
 
-const MANAGE_ROLES = 1n << 28n, COLORS = { cur: 0xf1c40f, member: 0x3498db };
-const KIND_TH = { cur: "สกุลเงิน", member: "สมาชิก" };
-const nameOf = (kind, c) => (kind === "member" ? `สมาชิก ${c.name}` : c.name).slice(0, 100);
+const MANAGE_ROLES = 1n << 28n, MANAGE_NICKNAMES = 1n << 27n, COLORS = { cur: 0xf1c40f, member: 0x3498db, bank: 0x2ecc71 };
+export const BANK_ROLE_NAME = "สมาชิกธนาคาร";
+const BANK_CODE = "*";
+const KIND_TH = { cur: "สกุลเงิน", member: "สมาชิก", bank: "สมาชิกธนาคาร" };
+// ชื่อยศใช้รหัสสกุลเงิน ไม่ใช้ชื่อสกุลเงิน
+const nameOf = (kind, c) => (kind === "member" ? `สมาชิก ${c.code}` : c.code).slice(0, 100);
 
 export const autoOn = async () => (await getMeta("roles_auto")) !== "0";
+export const nicknameOn = async () => (await getMeta("roles_nickname")) !== "0";
 const getGuild = (guildId = currentGuildId()) => { if (!guildId) throw new Error("ไม่พบ Server ID สำหรับระบบยศ"); return ctx.bot.guilds.fetch(guildId); };
 const canManage = async g => (await (g.members.me ? g.members.me : g.members.fetchMe())).permissions.has(MANAGE_ROLES);
+const canNick = async g => (await (g.members.me ? g.members.me : g.members.fetchMe())).permissions.has(MANAGE_NICKNAMES);
 
 // ยศและผู้ที่ควรได้รับ คำนวณจากฐานข้อมูลทั้งหมด (ผลลัพธ์เดียวกันไม่ว่าจะเรียกกี่ครั้ง)
 async function desired(code) {
-  const [c] = await q("select code,name,owner_id,coalesce(kind,'rp') as kind from currencies where code=?", [code]);
+  const [c] = await q("select code,name,country,owner_id,coalesce(kind,'rp') as kind from currencies where code=?", [code]);
   if (!c || !["rp", "union"].includes(c.kind)) return null;
   const reps = (await q("select user_id from representatives where code=?", [code])).map(r => r.user_id);
   const kinds = { cur: { name: nameOf("cur", c), users: new Set([c.owner_id, ...reps].filter(Boolean)) } };
@@ -69,6 +76,68 @@ async function syncCodeUnlocked(code, { dry = false, guildId = currentGuildId() 
       if (!dry) await q("delete from guild_role_grants where guild_id=? and code=? and kind=? and user_id=?", [guildId, code, kind, uid]);
     }
   }
+  if (!dry && d.c.kind === "rp" && d.c.country && await nicknameOn()) await applyNicknames(g, d, rep);
+  return rep;
+}
+
+// ชื่อเล่นในเซิร์ฟเวอร์ = ชื่อประเทศที่ลงทะเบียนไว้ ใช้กับเจ้าของสกุลเงิน และผู้แทนที่ไม่ได้เป็นเจ้าของสกุลเงินอื่น
+async function applyNicknames(g, d, rep) {
+  if (!(await canNick(g))) return;
+  const nick = String(d.c.country).trim().slice(0, 32);
+  if (!nick) return;
+  const owners = new Set((await q("select distinct owner_id from currencies where owner_id is not null and coalesce(kind,'rp')='rp'")).map(r => String(r.owner_id)));
+  const users = [d.c.owner_id, ...[...d.kinds.cur.users].filter(u => u && !owners.has(String(u)))].filter(Boolean);
+  for (const uid of new Set(users.map(String))) {
+    if (String(uid) === String(g.ownerId)) continue;                       // บอทเปลี่ยนชื่อเล่นเจ้าของเซิร์ฟเวอร์ไม่ได้
+    const m = await g.members.fetch(uid).catch(() => null);
+    if (!m || m.nickname === nick || !m.manageable) { if (m && !m.manageable && m.nickname !== nick) rep.errors.push(`เปลี่ยนชื่อเล่น ${uid}: ยศของบอทต่ำกว่าสมาชิกคนนี้`); continue; }
+    await m.setNickname(nick, `AWB ชื่อเล่นตามประเทศที่ลงทะเบียน (${d.c.code})`).catch(e => rep.errors.push(`เปลี่ยนชื่อเล่น ${uid}: ${e.message}`));
+  }
+}
+
+// ยศ "สมาชิกธนาคาร": ทุกคนที่เป็นเจ้าของสกุลเงิน ผู้แทน หรือสมาชิกสหภาพที่ใช้งานอยู่ (คำนวณจากฐานข้อมูลทั้งหมดทุกครั้ง)
+export async function syncBankMembers({ dry = false, guildId = currentGuildId() } = {}) {
+  const rep = { added: 0, removed: 0, created: false, errors: [], missing: [] };
+  const [owners, reps, members] = await Promise.all([
+    q("select owner_id as u from currencies where owner_id is not null and coalesce(kind,'rp') in ('rp','union')"),
+    q("select user_id as u from representatives"),
+    q("select user_id as u from union_members where status='active'"),
+  ]);
+  const wanted = new Set([...owners, ...reps, ...members].map(r => String(r.u)).filter(Boolean));
+  const g = await getGuild(guildId);
+  let role = null;
+  const [row] = await q("select role_id from guild_currency_roles where guild_id=? and code=? and kind='bank'", [guildId, BANK_CODE]);
+  if (row) role = g.roles.cache.get(row.role_id) ?? await g.roles.fetch(row.role_id).catch(() => null);
+  if (!role) {
+    role = g.roles.cache.find(r => r.name === BANK_ROLE_NAME) || null;     // ใช้ยศที่ผู้ดูแลสร้างไว้แล้วก่อน ไม่สร้างซ้ำ
+    if (!role) {
+      if (dry) { rep.created = true; rep.added = wanted.size; return rep; }
+      try { role = await g.roles.create({ name: BANK_ROLE_NAME, color: COLORS.bank, mentionable: false, reason: "AWB ยศสมาชิกธนาคาร" }); rep.created = true; }
+      catch (e) { rep.errors.push(`สร้างยศ ${BANK_ROLE_NAME}: ${e.message}`); return rep; }
+    }
+    if (!dry) await q("insert into guild_currency_roles (guild_id,code,kind,role_id) values (?,?,'bank',?) on conflict(guild_id,code,kind) do update set role_id=excluded.role_id", [guildId, BANK_CODE, role.id]);
+  }
+  const grants = new Set((await q("select user_id from guild_role_grants where guild_id=? and code=? and kind='bank'", [guildId, BANK_CODE])).map(r => String(r.user_id)));
+  for (const uid of wanted) {
+    const m = await g.members.fetch(uid).catch(() => null);
+    if (!m) { rep.missing.push(uid); continue; }
+    if (!m.roles.cache.has(role.id)) {
+      if (dry) { rep.added++; continue; }
+      if (!(await m.roles.add(role, "AWB ยศสมาชิกธนาคาร").then(() => true).catch(e => { rep.errors.push(`มอบยศ ${BANK_ROLE_NAME} ให้ ${uid}: ${e.message}`); return false; }))) continue;
+      rep.added++;
+    }
+    if (!dry) await q("insert or ignore into guild_role_grants (guild_id,code,kind,user_id) values (?,?,'bank',?)", [guildId, BANK_CODE, uid]);
+  }
+  for (const uid of grants) {
+    if (wanted.has(uid)) continue;
+    const m = await g.members.fetch(uid).catch(() => null);
+    if (m?.roles.cache.has(role.id)) {
+      if (dry) { rep.removed++; continue; }
+      if (!(await m.roles.remove(role, "AWB ไม่มีสกุลเงินหรือสมาชิกภาพแล้ว").then(() => true).catch(e => { rep.errors.push(`ถอนยศ ${BANK_ROLE_NAME} ${uid}: ${e.message}`); return false; }))) continue;
+      rep.removed++;
+    }
+    if (!dry) await q("delete from guild_role_grants where guild_id=? and code=? and kind='bank' and user_id=?", [guildId, BANK_CODE, uid]);
+  }
   return rep;
 }
 
@@ -100,7 +169,10 @@ export async function syncAll({ dry = false, codes = null, guildId = currentGuil
     reports.push(rep); rep.missing.forEach(u => missing.add(u)); errors.push(...rep.errors);
   }
   const sum = k => reports.reduce((a, b) => a + (Array.isArray(b[k]) ? b[k].length : b[k]), 0);
-  return { reports, missing, errors, tot: { created: sum("created"), renamed: sum("renamed"), added: sum("added"), removed: sum("removed") }, codes: list };
+  let bank = { added: 0, removed: 0, created: false, errors: [], missing: [] };
+  try { bank = await syncBankMembers({ dry, guildId }); } catch (e) { bank.errors.push(`ยศ ${BANK_ROLE_NAME}: ${e.message}`); }
+  bank.missing.forEach(u => missing.add(u)); errors.push(...bank.errors);
+  return { reports, bank, missing, errors, tot: { created: sum("created") + (bank.created ? 1 : 0), renamed: sum("renamed"), added: sum("added") + bank.added, removed: sum("removed") + bank.removed }, codes: list };
 }
 let autoRunning = false;
 let autoSyncPending = false;
@@ -151,7 +223,7 @@ export function queueSync(code) {
     clearTimeout(timers.get(key));
     timers.set(key, setTimeout(async () => {
       timers.delete(key);
-      try { if (await autoOn()) await syncCode(code, { guildId }); } catch (e) { console.error("roles sync", guildId, code, e.message); }
+      try { if (await autoOn()) { await syncCode(code, { guildId }); await syncBankMembers({ guildId }); } } catch (e) { console.error("roles sync", guildId, code, e.message); }
     }, 2000));
   }
 }
@@ -163,6 +235,7 @@ export const commands = [
       .addBooleanOption(o => o.setName("dry_run").setDescription("แสดงสิ่งที่จะเปลี่ยนโดยไม่ลงมือทำ")))
     .addSubcommand(s => s.setName("status").setDescription("ตรวจสอบสิทธิ์ของบอทและสกุลเงินที่ยังไม่มียศ"))
     .addSubcommand(s => s.setName("auto").setDescription("เปิดหรือปิดการมอบยศอัตโนมัติ").addBooleanOption(o => o.setName("on").setDescription("เปิดใช้งาน").setRequired(true)))
+    .addSubcommand(s => s.setName("nickname").setDescription("เปิดหรือปิดการเปลี่ยนชื่อเล่นอัตโนมัติตามชื่อประเทศที่ลงทะเบียน").addBooleanOption(o => o.setName("on").setDescription("เปิดใช้งาน").setRequired(true)))
     .addSubcommand(s => s.setName("clear").setDescription("ลบยศที่ระบบสร้างของสกุลเงินที่ระบุ")
       .addStringOption(multiOpt(true, "สกุลเงินที่จะลบยศ หลายสกุลได้ หรือ ALL"))
       .addBooleanOption(o => o.setName("confirm").setDescription("ยืนยันการลบ").setRequired(true))),
@@ -179,13 +252,19 @@ export async function handle(i, say) {
     if (on) await autoSyncAll();
     return say(on ? "เปิดการมอบยศอัตโนมัติแล้ว และซิงก์ยศที่ควรได้รับจากฐานข้อมูลล่าสุดทันที" : "ปิดการมอบยศอัตโนมัติแล้ว (ยังใช้ /roles sync ได้เมื่อต้องการ)");
   }
+  if (sub === "nickname") {
+    const on = i.options.getBoolean("on");
+    await setMeta("roles_nickname", on ? "1" : "0");
+    if (on) await autoSyncAll();
+    return say(on ? "เปิดการเปลี่ยนชื่อเล่นอัตโนมัติแล้ว: เจ้าของสกุลเงินจะใช้ชื่อประเทศที่ลงทะเบียนไว้เป็นชื่อเล่นในเซิร์ฟเวอร์ (ต้องให้บอทมีสิทธิ์ Manage Nicknames และยศบอทอยู่เหนือสมาชิก)" : "ปิดการเปลี่ยนชื่อเล่นอัตโนมัติแล้ว (ชื่อเล่นที่เปลี่ยนไปแล้วไม่ถูกเปลี่ยนกลับ)");
+  }
   if (sub === "status") {
     const [t] = await q("select (select count(*) from guild_currency_roles where guild_id=?) as roles, (select count(*) from guild_role_grants where guild_id=?) as grants", [i.guildId, i.guildId]);
     const miss = await q(`select c.code from currencies c where coalesce(c.kind,'rp') in ('rp','union') and (
       not exists (select 1 from guild_currency_roles r where r.guild_id=? and r.code=c.code and r.kind='cur')
       or (c.kind='union' and not exists (select 1 from guild_currency_roles r where r.guild_id=? and r.code=c.code and r.kind='member')))`, [i.guildId, i.guildId]);
     return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("สถานะระบบยศสกุลเงิน")
-      .setDescription(`การมอบยศอัตโนมัติ: **${(await autoOn()) ? "เปิด" : "ปิด"}**\nสิทธิ์ Manage Roles ของบอท: **${(await canManage(g)) ? "มี" : "ไม่มี"}**\nยศที่ระบบดูแล ${t.roles} ยศ · การมอบยศที่บันทึกไว้ ${t.grants} รายการ · ยศในเซิร์ฟเวอร์ ${g.roles.cache.size}/250\nสกุลเงินที่ยังไม่มียศครบ ${miss.length}${miss.length ? `: ${miss.slice(0, 20).map(m => m.code).join(", ")}` : ""}${miss.length ? "\nใช้ /roles sync เพื่อสร้างและมอบยศย้อนหลัง" : ""}`).setFooter(foot())] });
+      .setDescription(`การมอบยศอัตโนมัติ: **${(await autoOn()) ? "เปิด" : "ปิด"}**\nสิทธิ์ Manage Roles ของบอท: **${(await canManage(g)) ? "มี" : "ไม่มี"}**\nเปลี่ยนชื่อเล่นอัตโนมัติ: **${(await nicknameOn()) ? "เปิด" : "ปิด"}** · สิทธิ์ Manage Nicknames ของบอท: **${(await canNick(g)) ? "มี" : "ไม่มี"}**\nยศที่ระบบดูแล ${t.roles} ยศ · การมอบยศที่บันทึกไว้ ${t.grants} รายการ · ยศในเซิร์ฟเวอร์ ${g.roles.cache.size}/250\nสกุลเงินที่ยังไม่มียศครบ ${miss.length}${miss.length ? `: ${miss.slice(0, 20).map(m => m.code).join(", ")}` : ""}${miss.length ? "\nใช้ /roles sync เพื่อสร้างและมอบยศย้อนหลัง" : ""}`).setFooter(foot())] });
   }
   const input = i.options.getString("code"), R = await resolveTargets(input, { all: ["rp", "union"], allow: ["rp", "union"], emptyMeansAll: true });
   if (!R.rows.length) return say(problems(R) || "ไม่พบสกุลเงินที่ระบุ");

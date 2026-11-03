@@ -27,12 +27,27 @@ const CHANNEL = Object.freeze({
   reserve_changes: 0.82,
   risk_premium: 0.78,
   commodity_terms_of_trade: 0.70,
+  trade_policy: 0.72,
+  capital_controls: 0.80,
+  fiscal_policy: 0.58,
   supply_chain: 0.48,
   remittances: 0.48,
   tourism_services: 0.55,
   medical_services_exports: 0.55,
   productivity_exports: 0.45,
 });
+
+// นโยบายที่เป็นข้อบังคับจริง (ภาษี/อากร โควตา ห้ามนำเข้า-ส่งออก ควบคุมเงินทุน ผูกค่าเงิน ดอกเบี้ย กฎหมาย) ต่างจากนโยบาย "ส่งเสริม/ตั้งเป้า"
+// ซึ่งเป็นแค่ความตั้งใจ ข้อบังคับที่มีผลแล้วส่งผลต่อกระแสการค้าและเงินทุนทันที จึงไม่ถูกลดน้ำหนักเป็นเพียงคำประกาศ
+const BINDING_POLICY = /ภาษีนำเข้า|อากรขาเข้า|อากรนำเข้า|ภาษีส่งออก|เก็บภาษี|ขึ้นภาษี|ลดภาษี|ปรับภาษี|โควตา|ห้ามนำเข้า|ห้ามส่งออก|จำกัดการนำเข้า|จำกัดการส่งออก|ระงับการนำเข้า|ระงับการส่งออก|ควบคุมเงินทุน|จำกัดการโอนเงิน|ห้ามโอนเงินออก|ผูกค่าเงิน|ตรึงค่าเงิน|ปรับอัตราดอกเบี้ย|ขึ้นอัตราดอกเบี้ย|ลดอัตราดอกเบี้ย|ออกกฎหมาย|ตรากฎหมาย|ลงนามกฎหมาย|ผ่านกฎหมาย|คว่ำบาตร|อายัดทรัพย์สิน|ปิดน่านน้ำ/;
+const IN_FORCE = /มีผลบังคับใช้|บังคับใช้แล้ว|เริ่มบังคับใช้|เริ่มเก็บภาษี|มีผลทันที|มีผลตั้งแต่วันนี้|เริ่มใช้มาตรการ|ประกาศใช้แล้ว|ใช้บังคับแล้ว/;
+const FUTURE = /เสนอ|วางแผน|เตรียม|อาจจะ|คาดว่า|ตั้งเป้า|จะมีผล|จะบังคับใช้|ร่างกฎหมาย|ร่าง/;
+function policyForce(issue, text) {
+  const status = pick(issue, ['policy_status'], '');
+  const binding = BINDING_POLICY.test(text) || ['enacted', 'in_force'].includes(status);
+  const inForce = status === 'in_force' || (BINDING_POLICY.test(text) && IN_FORCE.test(text) && !FUTURE.test(text));
+  return { binding, inForce, enacted: status === 'enacted' || (binding && /อนุมัติแล้ว|ผ่านแล้ว|ลงนามแล้ว/.test(text) && !inForce) };
+}
 
 const pick = (obj, keys, fallback) => {
   for (const key of keys) {
@@ -43,6 +58,9 @@ const pick = (obj, keys, fallback) => {
 };
 const clamp01 = n => Math.max(0, Math.min(1, Number(n) || 0));
 const words = value => String(value || '').normalize('NFKC').toLowerCase();
+// "ยังไม่มีผลบังคับใช้" / "ไม่ได้เริ่มเก็บภาษี" ต้องไม่ถูกอ่านเป็นข้อเท็จจริงที่เกิดขึ้นแล้ว
+const NEGATED_FACT = /(?:ยังไม่|ไม่ได้|ไม่)\s*(?:มี)?\s*(?:ผลบังคับใช้|บังคับใช้|ผลทันที|เริ่มบังคับใช้|เริ่มเก็บภาษี|เริ่มดำเนินการ|เริ่มให้บริการ|ได้เริ่มบังคับใช้)/g;
+const stripNegated = value => value.replace(NEGATED_FACT, ' ');
 
 function inferStage(issue, factor, text) {
   if (issue?.accepted_event === true) return 'realized';
@@ -121,6 +139,9 @@ function inferChannel(issue, factor, text) {
   // never from the AI factor label/channel alone.
   if (/ธนาคารกลาง.{0,35}(?:ปรับขึ้น|ปรับลด|ขึ้นอัตรา|ลดอัตรา)|ขึ้นอัตราดอกเบี้ยนโยบาย|ลดอัตราดอกเบี้ยนโยบาย|ปรับอัตราดอกเบี้ย.{0,20}(?:เป็น|จาก)/.test(text)) return 'policy_rate_differential';
   if (/แทรกแซงตลาดเงินตรา|แทรกแซงค่าเงิน|ขายเงินสำรอง|ซื้อเงินสำรอง|เปลี่ยนแปลงทุนสำรอง/.test(text)) return 'fx_intervention';
+  if (/ควบคุมเงินทุน|จำกัดการโอนเงิน|ห้ามโอนเงินออก|ผูกค่าเงิน|ตรึงค่าเงิน/.test(text)) return 'capital_controls';
+  if (/ภาษีนำเข้า|อากรขาเข้า|อากรนำเข้า|ภาษีส่งออก|โควตา|ห้ามนำเข้า|ห้ามส่งออก|จำกัดการนำเข้า|จำกัดการส่งออก|ระงับการนำเข้า|ระงับการส่งออก/.test(text)) return 'trade_policy';
+  if (/ขึ้นภาษี|ลดภาษี|ปรับภาษี|งบประมาณขาดดุล|เพิ่มงบประมาณ|ลดงบประมาณ|มาตรการคลัง/.test(text)) return 'fiscal_policy';
   if (/ผู้ป่วยต่างชาติ|นักท่องเที่ยวต่างชาติ|รายรับจากนักท่องเที่ยว|รายได้จากผู้ป่วยต่างชาติ|รายรับบริการจากต่างชาติ/.test(text)) return 'services_exports';
   if (/รายได้ส่งออก|มูลค่าการส่งออก|ยอดส่งออกจริง|คำสั่งซื้อส่งออก/.test(text)) return 'goods_exports';
   if (/ยอดนำเข้า|มูลค่าการนำเข้า|ต้นทุนนำเข้าที่เพิ่ม|ต้นทุนนำเข้าที่ลด/.test(text)) return 'import_demand';
@@ -135,13 +156,19 @@ function inferChannel(issue, factor, text) {
 /** Returns a 0..1 score for the amount of an AI-proposed FX move justified by real economic transmission. */
 export function scoreEconomicMateriality(issue = {}, factor = {}) {
   // Only source material counts as evidence; model-generated factor labels are not evidence.
-  const text = words([issue.headline, issue.detail, issue.support, issue.title].join(' '));
-  const stage = inferStage(issue, factor, text);
+  const text = stripNegated(words([issue.headline, issue.detail, issue.support, issue.title].join(' ')));
+  let stage = inferStage(issue, factor, text);
   const scale = inferScale(issue, factor, text);
-  const flow = inferFlow(issue, factor, stage, text);
+  let flow = inferFlow(issue, factor, stage, text);
   const scope = inferScope(issue, factor);
   const channel = inferChannel(issue, factor, text);
   const kind = pick(issue, ['kind'], 'other');
+  const force = policyForce(issue, text);
+  // A binding measure already in force acts on trade and capital flows now; it is not just an announcement.
+  if (force.inForce) {
+    if (['proposal', 'announced', 'approved', 'implementing'].includes(stage)) stage = 'operational';
+    if (flow === 'intent' || flow === 'planned') flow = 'execution';
+  }
   const stageScore = STAGE[stage];
   const scaleScore = SCALE[scale];
   const flowScore = FLOW[flow];
@@ -157,8 +184,10 @@ export function scoreEconomicMateriality(issue = {}, factor = {}) {
   // Domestic policy announcements without observed/quantified cross-border flows are capped.
   // This directly prevents stated goals (e.g. "make the currency stronger") becoming FX demand.
   const policyLike = kind === 'policy' || /นโยบาย|มาตรการ|ส่งเสริม|แผนพัฒนา/.test(text);
-  if (policyLike && ['proposal', 'announced', 'approved'].includes(stage) && ['intent', 'planned'].includes(flow)) {
-    score = Math.min(score, stage === 'approved' ? 0.04 : 0.02);
+  if (policyLike && !force.inForce && ['proposal', 'announced', 'approved'].includes(stage) && ['intent', 'planned'].includes(flow)) {
+    // Legislated-but-not-yet-effective binding measures keep a higher ceiling than aspirational promotion policy.
+    const ceiling = stage === 'approved' ? (force.binding || force.enacted ? 0.10 : 0.04) : (force.binding ? 0.05 : 0.02);
+    score = Math.min(score, ceiling);
   }
   // No numeric evidence of scale: do not treat an aspirational announcement as macro-critical.
   const numericEvidence = /\d[\d,.]*\s*(?:ล้าน|พันล้าน|ล้านล้าน|%|ร้อยละ|คน|ราย|ดอลลาร์|usd|eur|บาท|ผู้ป่วย|นักท่องเที่ยว)/.test(text)

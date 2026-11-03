@@ -1,4 +1,4 @@
-# RP-BANK Discord Bot v3.1.0 — Complete Chat Capture, Urgent Analysis & Fast AI
+# RP-BANK Discord Bot v3.3.0 — Policy-Aware Analysis, Clean Channels, Private Tickets
 
 > v3.0.0: `/analyze` เป็นวิเคราะห์ด่วนจริง (ข้ามช่วงเว้นระยะ 2 ชั่วโมง แทรกคิว ไม่ตายเมื่อรอเกิน 15 นาที) และ AI เร็ว/แม่นขึ้น (ขนาน, Hedged Race, Repair Round, Partial-credit, Prompt สอบเทียบขนาด) ดู CHANGELOG-3.0.0.md
 

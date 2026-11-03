@@ -7,6 +7,7 @@ import { ROUTES } from "./community.js";
 import { autoSyncAll as syncAutoRoles } from "./roles.js";
 import { checkAlerts as checkAutoAlerts } from "./admin.js";
 import { groupAcceptedGlobalEvents } from "./global-event-library.js";
+import { newsStories, formatNewsStories, formatWorldEvents, clip as newsClip } from "./news-format.js";
 
 const routeChoices = ROUTES.map(r => ({ name: r.name, value: r.key }));
 const routeMap = new Map(ROUTES.map(r => [r.key, r]));
@@ -24,8 +25,8 @@ const clean = (v, n = 180) => String(v ?? "").replace(/@everyone|@here/g, "(ment
 const TABLE_ROUTE_DEPENDENCIES = {
   currencies: ["announcements", "rates", "market", "converter", "gold", "countries", "currencies", "unions", "admin"],
   rate_history: ["rates", "market", "history"],
-  analysis_runs: ["announcements", "economy_news", "logs"],
-  analysis_log: ["history", "logs"],
+  analysis_runs: ["announcements", "analysis", "economy_news", "logs"],
+  analysis_log: ["analysis", "history", "logs"],
   economic_shocks: ["world"],
   economic_shock_log: ["world", "logs"],
   awb_events: ["economic_events"],
@@ -96,13 +97,14 @@ async function flushLiveRefresh() {
 }
 
 async function getRoleSourceFingerprint() {
-  const [currencies, representatives, members, rolesEnabled] = await Promise.all([
-    q("select code,name,owner_id,coalesce(kind,'rp') as kind from currencies where coalesce(kind,'rp') in ('rp','union') order by code"),
+  const [currencies, representatives, members, rolesEnabled, nicknameFlag] = await Promise.all([
+    q("select code,name,country,owner_id,coalesce(kind,'rp') as kind from currencies where coalesce(kind,'rp') in ('rp','union') order by code"),
     q("select code,user_id from representatives order by code,user_id"),
     q("select union_code,user_id,status from union_members order by union_code,user_id"),
     getMeta("roles_auto"),
+    getMeta("roles_nickname"),
   ]);
-  return crypto.createHash("sha256").update(JSON.stringify({ currencies, representatives, members, rolesEnabled: rolesEnabled !== "0" })).digest("hex");
+  return crypto.createHash("sha256").update(JSON.stringify({ currencies, representatives, members, rolesEnabled: rolesEnabled !== "0", nicknames: nicknameFlag !== "0" })).digest("hex");
 }
 
 async function refreshRolesIfChanged() {
@@ -276,22 +278,43 @@ async function boardPayload(routeKey, layout = "detailed") {
   if (routeKey === "rates" || routeKey === "market") {
     const rows = await getMarketRows();
     if (!rows.length) return { embeds: [baseEmbed(routeName, "ยังไม่มีข้อมูลสกุลเงินในทะเบียน")] };
-    const moved = rows.map(r => ({ ...r, change: pctChange(r) }));
-    const sorted = [...moved].sort((a, b) => b.change - a.change);
-    const fmtRow = x => `**${x.code}** · ${fmt(x.rate)} USD · ${dir(x.change)} ${sgn(x.change)}`;
     if (routeKey === "rates") {
-      return { embeds: [baseEmbed("อัตราแลกเปลี่ยนล่าสุด", sorted.slice(0, topN).map(fmtRow).join("\n") + `\n\nจำนวนสกุลเงิน ${rows.length} · อ้างอิง USD`, COL.blue)] };
+      // กระดานอัตราแลกเปลี่ยนล้วน ๆ: รหัส ชื่อ และอัตราปัจจุบัน เรียงตามรหัส ไม่มีเหตุผล การวิเคราะห์ หรือการคาดการณ์
+      const sortedRows = [...rows].sort((a, b) => String(a.code).localeCompare(String(b.code)));
+      const lineOf = x => `**${x.code}** · ${newsClip(x.name || x.country || "", 30)} · ${x.rate > 0 ? `${fmt(x.rate)} USD` : "ไม่มีมูลค่า"}`;
+      const budget = compact ? 1800 : 5000;
+      const shown = []; let used = 0;
+      for (const x of sortedRows) { const line = lineOf(x); if (used + line.length + 1 > budget) break; shown.push(line); used += line.length + 1; }
+      const note = `แสดง ${shown.length} จาก ${rows.length} สกุลเงิน · อัตราต่อ 1 หน่วย อ้างอิง USD${shown.length < rows.length ? " · ดูสกุลอื่นด้วย /rate" : ""}`;
+      const embeds = [];
+      for (let k = 0; k < shown.length; k += 1) {
+        const last = embeds.at(-1);
+        if (last && last.desc.length + shown[k].length + 1 <= 3800) last.desc += `\n${shown[k]}`;
+        else embeds.push({ desc: shown[k] });
+      }
+      return { embeds: embeds.map((e, n) => baseEmbed(n === 0 ? "อัตราแลกเปลี่ยนล่าสุด" : "อัตราแลกเปลี่ยนล่าสุด (ต่อ)", n === embeds.length - 1 ? `${e.desc}\n\n${note}` : e.desc, COL.blue)) };
     }
+    const moved = rows.map(r => ({ ...r, change: pctChange(r) }));
+    const fmtRow = x => `**${x.code}** · ${fmt(x.rate)} USD · ${dir(x.change)} ${sgn(x.change)}`;
     const gain = moved.filter(x => x.change > 0).sort((a, b) => b.change - a.change).slice(0, 5);
     const loss = moved.filter(x => x.change < 0).sort((a, b) => a.change - b.change).slice(0, 5);
     const highest = [...rows].sort((a, b) => b.rate - a.rate).slice(0, 5);
-    const e = baseEmbed("ภาพรวมตลาดการเงิน", `สกุลเงินที่ติดตาม **${rows.length}** สกุล\nแข็งค่า ${moved.filter(x => x.change > 0).length} · อ่อนค่า ${moved.filter(x => x.change < 0).length} · ทรงตัว ${moved.filter(x => x.change === 0).length}`);
+    const avg = moved.length ? moved.reduce((s, x) => s + x.change, 0) / moved.length : 0;
+    const e = baseEmbed("ภาพรวมตลาดการเงิน", `สกุลเงินที่ติดตาม **${rows.length}** สกุล\nแข็งค่า ${moved.filter(x => x.change > 0).length} · อ่อนค่า ${moved.filter(x => x.change < 0).length} · ทรงตัว ${moved.filter(x => x.change === 0).length}\nการเปลี่ยนแปลงเฉลี่ยของตลาด ${sgn(avg)}`);
     e.addFields(
       { name: "แข็งค่ามากที่สุด", value: gain.map(fmtRow).join("\n") || "-", inline: true },
       { name: "อ่อนค่ามากที่สุด", value: loss.map(fmtRow).join("\n") || "-", inline: true },
       { name: "อัตราต่อหน่วยสูงสุด", value: highest.map(x => `**${x.code}** · ${fmt(x.rate)} USD`).join("\n") || "-" }
     );
     return { embeds: [e] };
+  }
+  if (routeKey === "analysis") {
+    const [r] = await q("select id,finished_at,n from analysis_runs where status='done' and coalesce(n,0)>0 order by id desc limit 1");
+    if (!r) return { embeds: [baseEmbed("บทวิเคราะห์ตลาดรอบล่าสุด", "ยังไม่มีรอบวิเคราะห์ที่เปลี่ยนอัตราแลกเปลี่ยน", COL.blue)] };
+    const rows = await q(`select code,old_rate,new_rate,reason from analysis_log where run_id=?
+      order by abs(new_rate-old_rate)/case when old_rate>0 then old_rate else 1 end desc limit ?`, [r.id, compact ? 5 : 8]);
+    const body = rows.map(x => { const p = x.old_rate > 0 ? pct(x.new_rate, x.old_rate) : 0; return `**${x.code}** · ${dir(p)} ${sgn(p)}\n${clean(publicReason(x.reason), 220)}`; }).join("\n\n");
+    return { embeds: [baseEmbed(`บทวิเคราะห์ตลาดรอบล่าสุด · รอบ ${r.id}`, `${body || "ไม่มีรายละเอียด"}\n\nอัปเดต ${dateText(r.finished_at)} · เปลี่ยนแปลง ${num(r.n)} สกุลเงิน`, COL.blue)] };
   }
   if (routeKey === "converter") {
     const [c] = await q("select count(*) as n from currencies where rate>0");
@@ -308,28 +331,15 @@ async function boardPayload(routeKey, layout = "detailed") {
     return { embeds: [baseEmbed("ประวัติการเปลี่ยนแปลงตลาดล่าสุด", rs.map(x => `**${x.code}** · ${fmt(x.rate)} USD · ${dateText(x.created_at)}\n${clean(publicReason(x.reason), 100)}`).join("\n\n") || "ยังไม่มีประวัติ", COL.gray)] };
   }
   if (routeKey === "economy_news") {
-    const [r] = await q("select id,kind,issues,world,started_at,finished_at,status from analysis_runs order by id desc limit 1");
-    // Only publish issue content after the same round has fully completed.
-    // Running/partial rows remain a status notice; they must not masquerade as the latest news round.
-    const completed = r?.status === "done";
-    const issues = completed ? safeJSON(r?.issues, []) : [];
-    const list = (Array.isArray(issues) ? issues : []).slice(0, compact ? 4 : 10);
-    const text = list.map(x => `**${clean(x.headline || x.title || "ประเด็นเศรษฐกิจ", 120)}**\n${clean(x.detail || x.support || "", 240)}\nกระทบ: ${(Array.isArray(x.affected) ? x.affected : []).join(", ") || "ติดตามภาพรวม"}`).join("\n\n");
-    const accepted = completed && r?.id ? await q("select code,title,body,impact,global_event_id from awb_events where status='accepted' and cross_effect_run_id=? order by id desc limit 5", [r.id]) : [];
-    const eventText = groupAcceptedGlobalEvents(accepted.map(x => ({
+    const [r] = await q("select id,issues,finished_at,status from analysis_runs where status='done' and coalesce(issues,'')<>'' and issues<>'[]' order by id desc limit 1");
+    const stories = r ? newsStories(safeJSON(r.issues, []), compact ? 4 : 10) : [];
+    const accepted = r ? await q("select id,code,title,body,impact,global_event_id from awb_events where status='accepted' and cross_effect_run_id=? order by id desc limit 5", [r.id]) : [];
+    const worldEvents = formatWorldEvents(groupAcceptedGlobalEvents(accepted.map(x => ({
       source_event_id: x.id, global_event_id: x.global_event_id, source_code: x.code,
       title: x.title, detail: x.body, impact_already_applied_pct: x.impact
-    }))).map(group => {
-      const sources = group.accepted_sources.map(source => `${source.source_code} ${sgn(source.impact_already_applied_pct)}`).join(", ");
-      return `**เหตุการณ์โลก #${group.global_event_id || "เดิม"} · ${clean(group.title, 120)}**\nประเทศที่ยอมรับ: ${sources}\n${clean(group.detail, 220)}\nผลตรงถูกบันทึกในสกุลเงินต้นทางแล้ว`;
-    }).join("\n\n");
-    const parts = [text, eventText].filter(Boolean);
-    const body = parts.length ? parts.join("\n\n") : (r
-      ? completed
-        ? `รอบวิเคราะห์ #${r.id} ประเภท ${clean(r.kind || "analysis", 24)} · สถานะ ${clean(r.status || "unknown", 24)}\n\nไม่มีข่าวใหม่ที่ผ่านเกณฑ์ในรอบนี้ ระบบอัปเดตรอบข้อมูลแล้ว และไม่แสดงข่าวเก่าเสมือนเป็นข่าวใหม่`
-        : `รอบวิเคราะห์ล่าสุด #${r.id} ยังไม่เสร็จสมบูรณ์ · สถานะ ${clean(r.status || "unknown", 24)}\n\nระบบจะเผยแพร่ข่าวของรอบนี้หลังประมวลผลครบแล้ว โดยไม่ดึงข่าวจากรอบก่อนมาปะปน`
-      : "ยังไม่มีรอบวิเคราะห์ในฐานข้อมูลกลาง");
-    return { embeds: [baseEmbed(`ข่าวเศรษฐกิจ · รอบ ${r?.id ?? "-"}`, body, COL.gold)] };
+    }))), 5);
+    const body = [formatNewsStories(stories), worldEvents].filter(Boolean).join("\n\n") || "ยังไม่มีข่าวใหม่";
+    return { embeds: [baseEmbed("ข่าวสถานการณ์โลก", `${body}${r?.finished_at ? `\n\nอัปเดต ${dateText(r.finished_at)}` : ""}`, COL.gold)] };
   }
   if (routeKey === "world") {
     // The public world board must describe the latest completed round, never a
@@ -340,8 +350,9 @@ async function boardPayload(routeKey, layout = "detailed") {
       from economic_shocks s left join analysis_runs r on r.id=coalesce(s.last_refresh_run_id,s.source_run_id)
       where s.active=1 and (r.id is null or r.status='done')
       order by abs(s.carry_pct) desc limit ?`, [compact ? 6 : 12]);
-    const shockText = shocks.map(x => `**${x.code}** · ${clean(x.title, 90)} · ยังส่งผลต่อเนื่อง`).join("\n");
-    return { embeds: [baseEmbed("สถานการณ์โลกและเสถียรภาพทางเศรษฐกิจ", `${clean(world || "ยังไม่มีบทสรุปสถานการณ์โลก", 1200)}\n\n**ประเด็นที่ยังส่งผลต่อเนื่อง**\n${shockText || "ไม่มีประเด็นที่ยังส่งผลต่อเนื่อง"}`, COL.gold)] };
+    const ongoing = [...new Set(shocks.map(x => clean(x.title, 110)).filter(Boolean))];
+    const shockText = ongoing.map(t => `• ${t}`).join("\n");
+    return { embeds: [baseEmbed("สถานการณ์โลก", `${clean(world || "ยังไม่มีบทสรุปสถานการณ์โลก", 1500)}\n\n**เหตุการณ์ที่ยังดำเนินอยู่**\n${shockText || "ไม่มีเหตุการณ์ที่ยังดำเนินอยู่"}`, COL.gold)] };
   }
   if (routeKey === "economic_events") {
     const rs = await q("select id,code,title,body,impact,status,created_at,global_event_id from awb_events order by id desc limit ?", [compact ? 6 : 12]);

@@ -9,6 +9,7 @@ import { ctx, E, ADMIN, eph, FX, TZN, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CO
 import { AI_OPTS_NORMAL, AI_OPTS_URGENT, setAIMode } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild, chunkInput, mergeIssues, cleanIssue } from "./chatfilter.js";
+import { newsStories, formatNewsStories, formatWorldEvents } from "./news-format.js";
 import * as economy from "./economy.js";
 import { assessRemedies, applyRemedies } from "./remedy.js";
 import * as gold from "./gold.js";
@@ -623,6 +624,40 @@ async function loadRecentMoves(codes) {
   return out;
 }
 
+// ทะเบียนนโยบาย: บันทึกนโยบายที่ AI สกัดได้ (ต่อสกุลเงินที่ได้รับผลโดยตรง) นโยบายที่ใช้บังคับแล้วคงอยู่จนกว่าจะถูกยกเลิก
+async function recordPolicies(run, issues, validCodes) {
+  const keep = (v, n) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, n);
+  const stmts = [];
+  for (const x of issues) {
+    const type = String(x.policy_type || "").toLowerCase();
+    if (!type || type === "none") continue;
+    const status = ["proposed", "enacted", "in_force", "repealed"].includes(String(x.policy_status)) ? String(x.policy_status) : "proposed";
+    const codes = [...new Set((Array.isArray(x.affected) ? x.affected : []).map(c => String(c).toUpperCase()))].filter(c => validCodes.has(c)).slice(0, 3);
+    for (const code of codes) {
+      stmts.push(`insert into country_policies (code,policy_type,headline,detail,status,active,first_run_id,last_run_id)
+        values (${sq(code)},${sq(type)},${sq(keep(x.headline, 140))},${sq(keep(x.detail || x.news, 300))},${sq(status)},${status === "repealed" ? 0 : 1},${Number(run.id) || 0},${Number(run.id) || 0})
+        on conflict(code,policy_type,headline) do update set status=excluded.status,detail=excluded.detail,last_run_id=excluded.last_run_id,
+        active=${status === "repealed" ? 0 : 1},updated_at=datetime('now');`);
+    }
+  }
+  if (stmts.length) await q(stmts.join("\n"));
+}
+
+// นโยบายที่ยังมีผลของแต่ละสกุลเงิน (ใช้เป็นบริบทพื้นฐานของการวิเคราะห์): in_force คงอยู่ ส่วนที่เสนอ/ผ่านแล้วเก็บไว้ราว 40 รอบหลังเห็นล่าสุด
+async function loadStandingPolicies(codes) {
+  const out = new Map();
+  if (!codes.length) return out;
+  const [m] = await q("select max(id) as m from analysis_runs");
+  const from = Math.max(0, (Number(m?.m) || 0) - 40);
+  const rows = await q(`select code,policy_type,status,headline from country_policies where active=1 and code in (${codes.map(sq).join(",")})
+    and (status='in_force' or last_run_id>=?) order by case status when 'in_force' then 0 when 'enacted' then 1 else 2 end,last_run_id desc`, [from]);
+  for (const r of rows) {
+    const list = out.get(r.code) || [];
+    if (list.length < 5) { list.push({ type: r.policy_type, status: r.status, headline: r.headline }); out.set(r.code, list); }
+  }
+  return out;
+}
+
 async function processRun(run) {
   const urgent = isUrgentKey(run.key);
   // Every AI call in a round shares these options: one repair round for rejected JSON, and for
@@ -716,6 +751,7 @@ async function processRun(run) {
         .filter(x => (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.10)
         .map((x, n) => ({ ...x, id: n + 1, ongoing: x.ongoing === true }));
       world = settled.map(o => String(o.summary || "").trim()).filter(Boolean).join(" ").slice(0, 800) || world;
+      await recordPolicies(run, issues, new Set(all.map(c => String(c.code).toUpperCase()))).catch(error => console.warn("บันทึกทะเบียนนโยบายไม่สำเร็จ:", error?.message || error));
       // Commit shared world/news context only after every currency in this run succeeds.
       // The marker survives a partial-run restart so the resumed run can commit it later.
       counts.worldUpdated = true;
@@ -747,6 +783,7 @@ async function processRun(run) {
   }
   if (!hasFreshInputs) todo = todo.filter(c => shockCodes.has(c.code));
   const recentMoves = hasFreshInputs ? await loadRecentMoves(todo.map(c => c.code)).catch(() => new Map()) : new Map();
+  const standingPolicies = await loadStandingPolicies(todo.map(c => c.code)).catch(() => new Map());
   const batches = chunkCurrencies(todo, ANALYSIS_BATCH_SIZE);
   updateAnalysisProgress({ stage: usesAIInputs ? "analyzing" : "calculating",
     totalCurrencies: todo.length, processedCurrencies: 0, totalBatches: batches.length,
@@ -793,7 +830,7 @@ async function processRun(run) {
       const subset = remaining;
       let o;
       try {
-        o = await askAI(promptBatch(world, overview, rel, subset.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate, ...(recentMoves.get(c.code)?.length ? { recent_rounds_pct: recentMoves.get(c.code) } : {}) })), acceptedEventPromptContext), true,
+        o = await askAI(promptBatch(world, overview, rel, subset.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate, ...(recentMoves.get(c.code)?.length ? { recent_rounds_pct: recentMoves.get(c.code) } : {}), ...(standingPolicies.get(c.code)?.length ? { standing_policies: standingPolicies.get(c.code) } : {}) })), acceptedEventPromptContext), true,
           value => validItems(value, subset).size > 0, "วิเคราะห์ผลกระทบรายสกุลเงิน", aiOpts);
       } catch (error) {
         if (!found.size) throw error;
@@ -1209,30 +1246,19 @@ function analysisRoundTitle(kind, key = "") {
   return "รอบวิเคราะห์";
 }
 
+// ข่าวที่เผยแพร่ในช่องข่าว: รายงานข้อเท็จจริงของสถานการณ์โลกเท่านั้น (ไม่แสดงสกุลเงินที่ได้รับผลกระทบ ผลต่ออัตรา หรือสถานะรอบวิเคราะห์)
 function newsRoundEmbed(r) {
-  const issues = Array.isArray(r.issues) ? r.issues : [];
-  const lines = issues.slice(0, 12).map(x =>
-    `**${String(x.headline || x.title || "ประเด็นเศรษฐกิจ").slice(0, 140)}** · ${(x.affected || []).join(", ") || "ผลกระทบทางอ้อม"}\n${String(x.detail || x.support || "").slice(0, 230)}`
-  );
-  const acceptedEvents = groupAcceptedGlobalEvents((Array.isArray(r.evts) ? r.evts : []).map(x => ({
+  const stories = newsStories(r.issues, 12);
+  const worldEvents = formatWorldEvents(groupAcceptedGlobalEvents((Array.isArray(r.evts) ? r.evts : []).map(x => ({
     source_event_id: x.id, global_event_id: x.global_event_id, source_code: x.code, country: x.country,
     title: x.title, detail: x.body, impact_already_applied_pct: x.impact, accepted_at: x.decided_at
-  }))).map(group => {
-    const sources = group.accepted_sources.map(source => `${source.source_code} ${sgn(source.impact_already_applied_pct)}`).join(", ");
-    return `**${group.global_event_id ? `เหตุการณ์โลก #${group.global_event_id}` : "เหตุการณ์เดิม"}: ${String(group.title || "").slice(0, 130)}**\nประเทศที่ยอมรับ: ${sources}\n${String(group.detail || "").slice(0, 200)}\nผลตรงถูกบันทึกในสกุลเงินต้นทางแล้ว`;
-  });
-  const sections = [];
-  if (lines.length) sections.push(lines.join("\n\n"));
-  if (acceptedEvents.length) sections.push(acceptedEvents.slice(0, 5).join("\n\n"));
-  const body = sections.length
-    ? sections.join("\n\n")
-    : `รอบวิเคราะห์ที่ **${r.run?.id ?? "-"}** ไม่มีข่าวหรือประเด็นใหม่ที่ผ่านเกณฑ์การตรวจสอบในรอบนี้\n\nระบบได้ประมวลผลรอบใหม่แล้ว และคงแยกข่าวเดิมออกจากผลตกค้างของสถานการณ์ก่อนหน้า ไม่มีการนำข่าวเก่ามาแสดงซ้ำเสมือนเป็นข่าวใหม่`;
-  const e = new EmbedBuilder().setColor(COL.gold)
-    .setTitle(`ข่าวเศรษฐกิจ · รอบวิเคราะห์ #${r.run?.id ?? "-"}`)
+  }))), 5);
+  const sections = [formatNewsStories(stories), worldEvents].filter(Boolean);
+  const body = sections.length ? sections.join("\n\n") : "ไม่มีข่าวใหม่ในช่วงนี้";
+  return new EmbedBuilder().setColor(COL.gold)
+    .setTitle("ข่าวสถานการณ์โลก")
     .setDescription(body.slice(0, 3900))
-    .addFields({ name: "สถานะรอบข้อมูล", value: `ประมวลผล ${r.run?.kind || "analysis"} · ${r.run?.status || "done"} · ${issues.length} ประเด็นใหม่ · ${acceptedEvents.length} เหตุการณ์ที่ยอมรับ` })
-    .setFooter(foot()).setTimestamp();
-  return e;
+    .setFooter({ text: "RP-BANK · ข่าวสถานการณ์โลก" }).setTimestamp();
 }
 
 // Every analysis entry point uses the same publisher and the same per-guild routing.
@@ -1243,14 +1269,16 @@ async function publishAnalysisRound(r, title, { guildIds = null, notify = true, 
   const batches = splitReportEmbeds(embeds);
   const newsPost = { embeds: [plainEmbed(newsRoundEmbed(r))] };
   const worldPost = r.world && r.world !== "(ยังไม่มี)"
-    ? { embeds: [plainEmbed(new EmbedBuilder().setColor(COL.blue).setTitle(`สถานการณ์โลก · อ้างอิงรอบ #${r.run?.id ?? "-"}`)
-        .setDescription(String(r.world).slice(0, 3200)).setFooter(foot()).setTimestamp())] }
+    ? { embeds: [plainEmbed(new EmbedBuilder().setColor(COL.blue).setTitle("สรุปสถานการณ์โลก")
+        .setDescription(String(r.world).slice(0, 3200)).setFooter({ text: "RP-BANK · สถานการณ์โลก" }).setTimestamp())] }
     : null;
   const logPost = { content: `รอบวิเคราะห์ ${r.run?.id || "-"} (${r.run?.kind || "analysis"}) เสร็จสิ้น · เปลี่ยนแปลง ${r.changes?.length || 0} สกุลเงิน · ข้อความที่รวบรวม ${r.events || 0} · ข้อผิดพลาด ${r.failed || 0}` };
   const targetGuilds = guildIds?.length
     ? guildIds.map(id => bot.guilds.cache.get(id)).filter(Boolean)
     : [...bot.guilds.cache.values()];
-  const reportRoutes = ["announcements", "market", "rates", "history"];
+  // The full AI analysis report is NOT posted into the rate, market or history channels: those channels hold
+  // pure data boards. It goes to the dedicated analysis channel, or to announcements when none is bound.
+  const analysisRoutes = ["analysis", "announcements"];
   const singleJobs = [
     ["economy_news", newsPost],
     ...(worldPost ? [["world", worldPost]] : []),
@@ -1260,13 +1288,13 @@ async function publishAnalysisRound(r, title, { guildIds = null, notify = true, 
   // Stage only routes configured for that exact guild. Payloads are persisted before send,
   // so one server's failure never redirects the message to another server's channel.
   for (const guild of targetGuilds) {
-    const neededRoutes = [...reportRoutes, ...singleJobs.map(([route]) => route)];
+    const neededRoutes = [...analysisRoutes, ...singleJobs.map(([route]) => route)];
     const configured = new Set((await q(`select route_key from guild_channel_routes where guild_id=?
       and route_key in (${neededRoutes.map(() => "?").join(",")})`, [guild.id, ...neededRoutes])).map(x => x.route_key));
-    for (const routeKey of reportRoutes) {
-      if (!configured.has(routeKey)) continue;
+    const reportRoute = analysisRoutes.find(route => configured.has(route));
+    if (reportRoute) {
       for (let n = 0; n < batches.length; n++) {
-        await queueAnalysisDelivery(r.run.id, guild.id, routeKey, n, { embeds: batches[n].map(plainEmbed) });
+        await queueAnalysisDelivery(r.run.id, guild.id, reportRoute, n, { embeds: batches[n].map(plainEmbed) });
       }
     }
     for (const [routeKey, payload] of singleJobs) {
@@ -1277,7 +1305,7 @@ async function publishAnalysisRound(r, title, { guildIds = null, notify = true, 
   const delivery = await dispatchPendingAnalysisDeliveries({ runId: r.run.id, guildIds: targetGuilds.map(g => g.id), limit: 300 });
   if (notify) await notifyChanges(r.changes || []);
   // Live boards are data-driven and guild-scoped; refresh each guild's own configured board.
-  if (refreshBoards) await autos.publishLiveRoutes(["rates", "market", "history", "economy_news", "world", "economic_events"]);
+  if (refreshBoards) await autos.publishLiveRoutes(["rates", "market", "analysis", "history", "economy_news", "world", "economic_events"]);
   return { embeds, batches, delivery };
 }
 
@@ -2294,7 +2322,7 @@ for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRe
 
 bot.on(Events.InteractionCreate, i => withGuildContext(i.guildId, async () => {
   try {
-    if (i.isButton?.() || i.isModalSubmit?.()) {
+    if (i.isButton?.() || i.isModalSubmit?.() || i.isStringSelectMenu?.()) {
       if (await panels.handleComponent(i, { rateEmbed })) return;
       if (i.isButton?.()) {
         const [kind, act, arg] = i.customId.split(":");
@@ -2308,7 +2336,7 @@ bot.on(Events.InteractionCreate, i => withGuildContext(i.guildId, async () => {
     await onCommand(i);
   } catch (e) {
     console.error("interaction:", e.message);
-    if (i.isButton?.() || i.isModalSubmit?.()) {
+    if (i.isButton?.() || i.isModalSubmit?.() || i.isStringSelectMenu?.()) {
       const payload = { content: "ระบบไม่สามารถดำเนินการได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง หรือแจ้งผู้ดูแลระบบ", ...eph };
       if (i.deferred || i.replied) i.followUp(payload).catch(() => {});
       else i.reply(payload).catch(() => {});

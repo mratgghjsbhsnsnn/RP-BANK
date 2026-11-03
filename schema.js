@@ -252,6 +252,29 @@ export const SCHEMA = [
      updated_by text,
      updated_at text default (datetime('now'))
    );`,
+  // ทะเบียนนโยบายของแต่ละสกุลเงิน/ประเทศ: นโยบายที่ยังมีผลบังคับใช้เป็นบริบทของการวิเคราะห์ทุกรอบ ไม่ถูกลืมหลังรอบที่ประกาศ
+  `create table if not exists country_policies (
+     id integer primary key autoincrement,
+     code text not null,
+     policy_type text not null,
+     headline text not null,
+     detail text,
+     status text not null default 'proposed',
+     active integer not null default 1,
+     first_run_id integer,
+     last_run_id integer,
+     created_at text default (datetime('now')),
+     updated_at text default (datetime('now'))
+   );`,
+  `create unique index if not exists ux_country_policies_key on country_policies(code,policy_type,headline);`,
+  `create index if not exists ix_country_policies_active on country_policies(active,code,last_run_id);`,
+  // ยศเจ้าหน้าที่ของระบบ Ticket: เห็นช่อง Ticket ใหม่และถูกแท็ก (route_key = all | support | feedback)
+  `create table if not exists guild_ticket_staff (
+     guild_id text not null,
+     route_key text not null,
+     role_id text not null,
+     primary key(guild_id,route_key,role_id)
+   );`,
   `create table if not exists guild_service_panels (
      guild_id text not null,
      route_key text not null,

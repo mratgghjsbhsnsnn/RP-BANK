@@ -1,6 +1,6 @@
 {
   "name": "rp-bank-bot",
-  "version": "3.1.0",
+  "version": "3.3.0",
   "type": "module",
   "scripts": {
     "start": "node index.js",
@@ -8,12 +8,13 @@
     "test:charts": "node test-chart-url.js",
     "test:queue": "node test-analysis-queue.js",
     "test:hourly": "node test-hourly-policy.js",
-    "test:policy": "node test-hourly-policy.js",
+    "test:policy": "node test-policy.js",
     "test:global-events": "node test-global-events.js",
     "test:ai-fallback": "node test-ai-fallback.js",
     "test:d1": "node test-d1-read-optimization.js",
     "test:urgent": "node test-urgent-analysis.js",
-    "test:chat": "node test-chat-capture.js"
+    "test:chat": "node test-chat-capture.js",
+    "test:auto": "node test-auto-channels.js"
   },
   "dependencies": {
     "discord.js": "^14.22.1",
