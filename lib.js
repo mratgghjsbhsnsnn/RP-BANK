@@ -460,6 +460,138 @@ async function announce(payload) {
   if (guildId) return routeMessage("announcements", payload, guildId);
   return (await broadcastRoute("announcements", payload)) > 0;
 }
+// Discord อนุญาต Embed รวมไม่เกิน 6,000 ตัวอักษร และไม่เกิน 10 Embeds ต่อข้อความ
+// Route นี้จึงแบ่งรายงานอัตโนมัติ โดยรักษาข้อความทั้งหมดไว้แทนการตัดทิ้ง
+const ROUTE_EMBED_LIMITS = { total: 6000, count: 10, title: 256, description: 4096, fieldName: 256, fieldValue: 1024, fields: 25, footer: 2048, author: 256 };
+
+function routeEmbedJSON(embed) {
+  if (typeof embed?.toJSON === "function") return embed.toJSON();
+  return embed?.data || embed || {};
+}
+
+function routeEmbedTextLength(embed) {
+  return String(embed.title || "").length + String(embed.description || "").length
+    + (Array.isArray(embed.fields) ? embed.fields.reduce((n, f) => n + String(f.name || "").length + String(f.value || "").length, 0) : 0)
+    + String(embed.footer?.text || "").length + String(embed.author?.name || "").length;
+}
+
+function splitRouteText(value, limit) {
+  const text = String(value ?? "");
+  if (!text) return [];
+  const parts = [];
+  let rest = text;
+  while (rest.length > limit) {
+    let cut = rest.lastIndexOf("\n", limit);
+    if (cut < Math.floor(limit * 0.55)) cut = rest.lastIndexOf(" ", limit);
+    if (cut <= 0) cut = limit;
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
+function splitRouteEmbed(embed) {
+  const source = { ...routeEmbedJSON(embed) };
+  const originalFields = Array.isArray(source.fields) ? source.fields : [];
+  const originalDescription = String(source.description || "");
+  delete source.fields;
+  delete source.description;
+
+  const leadingText = [];
+  const trailingText = [];
+  if (String(source.title || "").length > ROUTE_EMBED_LIMITS.title) {
+    const title = String(source.title);
+    source.title = title.slice(0, ROUTE_EMBED_LIMITS.title);
+    leadingText.push(`ข้อความหัวข้อเพิ่มเติม: ${title.slice(ROUTE_EMBED_LIMITS.title)}`);
+  }
+  if (source.author && String(source.author.name || "").length > ROUTE_EMBED_LIMITS.author) {
+    const author = String(source.author.name);
+    source.author = { ...source.author, name: author.slice(0, ROUTE_EMBED_LIMITS.author) };
+    leadingText.push(`ข้อความผู้เขียนเพิ่มเติม: ${author.slice(ROUTE_EMBED_LIMITS.author)}`);
+  }
+  if (source.footer && String(source.footer.text || "").length > ROUTE_EMBED_LIMITS.footer) {
+    const footer = String(source.footer.text);
+    source.footer = { ...source.footer, text: footer.slice(0, ROUTE_EMBED_LIMITS.footer) };
+    trailingText.push(`ข้อความท้ายเพิ่มเติม: ${footer.slice(ROUTE_EMBED_LIMITS.footer)}`);
+  }
+
+  const baseLength = routeEmbedTextLength(source);
+  const descriptionLimit = Math.max(1, Math.min(ROUTE_EMBED_LIMITS.description, ROUTE_EMBED_LIMITS.total - baseLength));
+  const parts = [];
+  let current = { ...source, fields: [] };
+  let used = baseLength;
+  let hasContent = false;
+  const fresh = () => ({ ...source, fields: [] });
+  const flush = () => {
+    if (!hasContent) return;
+    if (!current.fields.length) delete current.fields;
+    parts.push(current);
+    current = fresh();
+    used = baseLength;
+    hasContent = false;
+  };
+  const addDescription = value => {
+    for (const chunk of splitRouteText(value, descriptionLimit)) {
+      if (current.description) flush();
+      if (used + chunk.length > ROUTE_EMBED_LIMITS.total) flush();
+      current.description = chunk;
+      used += chunk.length;
+      hasContent = true;
+    }
+  };
+
+  for (const value of leadingText) addDescription(value);
+  if (originalDescription) addDescription(originalDescription);
+
+  for (const field of originalFields) {
+    let name = String(field?.name || "ช่องข้อมูล");
+    let value = String(field?.value ?? " ");
+    if (name.length > ROUTE_EMBED_LIMITS.fieldName) {
+      value = `ชื่อฟิลด์เพิ่มเติม: ${name.slice(ROUTE_EMBED_LIMITS.fieldName)}\n${value}`;
+      name = name.slice(0, ROUTE_EMBED_LIMITS.fieldName);
+    }
+    const chunks = splitRouteText(value, ROUTE_EMBED_LIMITS.fieldValue);
+    for (let index = 0; index < chunks.length; index++) {
+      const continuedName = index === 0 ? name : `${name.slice(0, ROUTE_EMBED_LIMITS.fieldName - 7)} (ต่อ)`;
+      const nextField = { name: continuedName, value: chunks[index] || " ", ...(field?.inline === true ? { inline: true } : {}) };
+      const fieldLength = nextField.name.length + nextField.value.length;
+      if (current.fields.length >= ROUTE_EMBED_LIMITS.fields || used + fieldLength > ROUTE_EMBED_LIMITS.total) flush();
+      current.fields.push(nextField);
+      used += fieldLength;
+      hasContent = true;
+    }
+  }
+  for (const value of trailingText) {
+    if (current.fields.length) flush();
+    addDescription(value);
+  }
+  flush();
+
+  // Embed ที่มีเฉพาะรูป/เมทาดาทาก็ต้องถูกส่งต่อ ไม่ทิ้งโดยไม่มีเหตุผล
+  if (!parts.length) parts.push(source);
+  return parts;
+}
+
+function routeEmbedBatches(embeds) {
+  const fragments = (embeds || []).flatMap(splitRouteEmbed);
+  const batches = [];
+  let current = [];
+  let used = 0;
+  for (const embed of fragments) {
+    const size = routeEmbedTextLength(embed);
+    if (current.length && (current.length >= ROUTE_EMBED_LIMITS.count || used + size > ROUTE_EMBED_LIMITS.total)) {
+      batches.push(current);
+      current = [];
+      used = 0;
+    }
+    current.push(embed);
+    used += size;
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}
+
 async function routeMessage(routeKey, payload, guildId = currentGuildId()) {
   try {
     if (!guildId || !ctx.bot) return false;
@@ -467,7 +599,20 @@ async function routeMessage(routeKey, payload, guildId = currentGuildId()) {
     if (!r?.channel_id) return false;
     const ch = await ctx.bot.channels.fetch(r.channel_id);
     if (!ch?.isTextBased?.() || !ch.send || ch.guildId !== guildId) return false;
-    await ch.send({ ...payload, allowedMentions: payload.allowedMentions || { parse: [] } });
+    const allowedMentions = payload.allowedMentions || { parse: [] };
+    if (!Array.isArray(payload.embeds) || !payload.embeds.length) {
+      await ch.send({ ...payload, allowedMentions });
+      return true;
+    }
+
+    const batches = routeEmbedBatches(payload.embeds);
+    for (let index = 0; index < batches.length; index++) {
+      // ส่งข้อมูลประกอบอื่น (content/components/files) กับข้อความแรกเท่านั้น เพื่อไม่ให้ซ้ำ
+      const outgoing = index === 0
+        ? { ...payload, embeds: batches[index], allowedMentions }
+        : { embeds: batches[index], allowedMentions };
+      await ch.send(outgoing);
+    }
     return true;
   } catch (e) { console.error(`routeMessage(${routeKey}):`, e.message); return false; }
 }

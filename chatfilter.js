@@ -137,6 +137,10 @@ export function mergeIssues(list, limit = 40) {
       hit.credibility = Math.max(num(hit.credibility), num(x.credibility));
       hit.relevance = Math.max(num(hit.relevance), num(x.relevance));
       if (String(x.detail || "").length > String(hit.detail || "").length) hit.detail = x.detail;
+      if (String(x.news || "").length > String(hit.news || "").length) hit.news = x.news;
+      const rank = v => ({ in_force: 3, enacted: 2, proposed: 1, repealed: 4 }[String(v)] || 0);
+      if (rank(x.policy_status) > rank(hit.policy_status)) hit.policy_status = x.policy_status;
+      if (!hit.policy_type || hit.policy_type === "none") hit.policy_type = x.policy_type;
       hit.related = [...new Set([...(hit.related || []), ...(x.related || [])])];
       continue;
     }

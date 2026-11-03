@@ -1,6 +1,7 @@
 // ระบบทะเบียน ช่องทาง Discord คำร้อง ศูนย์ช่วยเหลือ และข้อเสนอแนะของ AWB
 import { SlashCommandBuilder, EmbedBuilder, ChannelType } from "discord.js";
 import { ctx, q, sq, ADMIN, COL, foot, fmt, routeMessage, dm } from "./lib.js";
+import { openTicketFromCommand, closeTicketChannel } from "./panels.js";
 
 export const ROUTES = [
   { key: "announcements", name: "ประกาศจากธนาคาร", aliases: ["ประกาศจากธนาคาร"] },
@@ -8,6 +9,7 @@ export const ROUTES = [
   { key: "rules", name: "กฎระเบียบ", aliases: ["กฎระเบียบ"] },
   { key: "rates", name: "อัตราแลกเปลี่ยน", aliases: ["อัตราแลกเปลี่ยน"] },
   { key: "market", name: "ภาพรวมตลาด", aliases: ["ภาพรวมตลาด"] },
+  { key: "analysis", name: "บทวิเคราะห์ตลาด", aliases: ["บทวิเคราะห์ตลาด", "บทวิเคราะห์", "วิเคราะห์ตลาด"] },
   { key: "converter", name: "แปลงสกุลเงิน", aliases: ["แปลงสกุลเงิน"] },
   { key: "gold", name: "ราคาทองคำ", aliases: ["ราคาทองคำ"] },
   { key: "history", name: "ประวัติตลาด", aliases: ["ประวัติตลาด"] },
@@ -171,8 +173,14 @@ export async function handle(i, say) {
     }
     if (sub === "decide") {
       const id = i.options.getInteger("id"), decision = i.options.getString("decision"), note = clean(i.options.getString("note") || "");
-      const [r] = await q("update bank_requests set status=?,staff_id=?,staff_note=?,updated_at=datetime('now') where id=? and status='pending' returning user_id,subject,request_type", [decision, uid, note, id]);
+      const [r] = await q("update bank_requests set status=?,staff_id=?,staff_note=?,updated_at=datetime('now') where id=? and status='pending' returning user_id,subject,request_type,body", [decision, uid, note, id]);
       if (!r) return say("ไม่พบคำร้องที่รอพิจารณาด้วยเลขดังกล่าว หรือคำร้องนี้ได้รับการดำเนินการแล้ว");
+      // ข้อเสนอเชิงนโยบายที่ธนาคารอนุมัติเป็นข้อมูลทางการ: ส่งเข้าคิววิเคราะห์ (ผ่านตัวกรองแชท) เหมือนบันทึกสถานการณ์
+      if (decision === "accepted" && r.request_type === "policy") {
+        const author = (await ctx.bot?.users?.fetch(r.user_id).catch(() => null))?.username || String(r.user_id);
+        await q("insert into events (channel,author,content,author_id) values ('บันทึกสถานการณ์',?,?,?)",
+          [author, `[นโยบายที่ธนาคารอนุมัติ #${id}] ${r.subject}\n${r.body || ""}${note ? `\nหมายเหตุของธนาคาร: ${note}` : ""}`.slice(0, 3000), r.user_id]);
+      }
       const msg = `คำร้อง #${id} (${r.subject}) ได้รับผลการพิจารณา: ${reqStatus[decision]}${note ? `\nคำชี้แจง: ${note}` : ""}`;
       await dm(r.user_id, { content: msg });
       await routeMessage("logs", { content: `ผู้ดูแล ${uid} เปลี่ยนสถานะคำร้อง #${id} เป็น ${decision}${note ? ` · ${note}` : ""}` });
@@ -185,6 +193,12 @@ export async function handle(i, say) {
       if (opened.length >= 3) return say("ท่านมีเรื่องที่ยังเปิดอยู่ 3 เรื่องแล้ว กรุณารอผลหรือปิดเรื่องเดิมก่อนเปิดเรื่องใหม่");
       const subject = clean(i.options.getString("subject")), body = clean(i.options.getString("details"));
       const [r] = await q("insert into support_tickets (user_id,subject,body,guild_id,channel_id) values (?,?,?,?,?) returning id", [uid, subject, body, i.guildId, i.channelId]);
+      // เปิดเป็นช่องส่วนตัวจริง (แท็กยศเจ้าหน้าที่ที่ตั้งไว้) ถ้าสร้างไม่ได้ใช้ข้อความในช่องศูนย์ช่วยเหลือแบบเดิม
+      const privateChannel = r?.id ? await openTicketFromCommand({ guildId: i.guildId, route: "support", id: r.id, userId: uid, subject, body }) : null;
+      if (privateChannel) {
+        await routeMessage("logs", { content: `เปิดเรื่องแจ้งปัญหา #${r.id} โดย ${uid} · ช่อง ${privateChannel.id}` });
+        return say(`เปิดเรื่องแจ้งปัญหา #${r.id} แล้ว · เข้าสู่ช่องส่วนตัว <#${privateChannel.id}>`);
+      }
       await routeMessage("support", { embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`แจ้งปัญหา #${r?.id}`)
         .setDescription(`ผู้แจ้ง: <@${uid}>\nหัวข้อ: **${subject}**\n\n${body}\n\nเจ้าหน้าที่สามารถดูและปิดรายการด้วย /support-admin`).setFooter(foot()).setTimestamp()] });
       await routeMessage("logs", { content: `เปิดเรื่องแจ้งปัญหา #${r?.id} โดย ${uid}` });
@@ -197,10 +211,7 @@ export async function handle(i, say) {
     if (sub === "close") {
       const id = i.options.getInteger("id");
       const [r] = await q("update support_tickets set status='closed',closed_by=?,updated_at=datetime('now') where id=? and user_id=? and status='open' and (guild_id=? or guild_id is null) returning subject,thread_id", [uid, id, uid, i.guildId]);
-      if (r?.thread_id) {
-        const thread = await ctx.bot?.channels?.fetch(r.thread_id).catch(() => null);
-        if (thread?.isThread?.()) await thread.setArchived(true, `Closed by ${uid}`).catch(() => {});
-      }
+      if (r?.thread_id) await closeTicketChannel(r.thread_id, { reason: `Closed by ${uid}`, ownerId: uid, route: "support", id });
       return say(r ? `ปิดเรื่อง #${id} (${r.subject}) เรียบร้อยแล้ว` : "ไม่พบเรื่องที่เปิดอยู่ของท่านตามเลขที่ระบุ");
     }
   }
@@ -213,10 +224,7 @@ export async function handle(i, say) {
       const id = i.options.getInteger("id"), note = clean(i.options.getString("note") || "");
       const [r] = await q("update support_tickets set status='closed',closed_by=?,updated_at=datetime('now') where id=? and status='open' and (guild_id=? or guild_id is null) returning user_id,subject,thread_id", [uid, id, i.guildId]);
       if (!r) return say("ไม่พบเรื่องที่ยังเปิดอยู่ตามเลขที่ระบุ");
-      if (r.thread_id) {
-        const thread = await ctx.bot?.channels?.fetch(r.thread_id).catch(() => null);
-        if (thread?.isThread?.()) await thread.setArchived(true, `Closed by ${uid}`).catch(() => {});
-      }
+      if (r.thread_id) await closeTicketChannel(r.thread_id, { reason: `Closed by ${uid}`, ownerId: r.user_id, route: "support", id });
       await dm(r.user_id, { content: `เรื่องแจ้งปัญหา #${id} (${r.subject}) ถูกปิดโดยเจ้าหน้าที่${note ? `\nผลการดำเนินการ: ${note}` : ""}` });
       await routeMessage("logs", { content: `ผู้ดูแล ${uid} ปิดเรื่องแจ้งปัญหา #${id}${note ? ` · ${note}` : ""}` });
       return say(`ปิดเรื่อง #${id} เรียบร้อยแล้ว`);

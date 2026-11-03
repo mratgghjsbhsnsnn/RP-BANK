@@ -1,6 +1,14 @@
-# RP-BANK Discord Bot v3.1.0 — Complete Chat Capture, Urgent Analysis & Fast AI
+# RP-BANK Discord Bot v3.3.0 — Policy-Aware Analysis, Clean Channels, Private Tickets
 
 โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
+
+## อัปเดต v3.3.0 (ดู CHANGELOG-3.3.0.md)
+- วิเคราะห์นโยบายจริง: นโยบายที่บังคับใช้แล้วมีน้ำหนักต่อค่าเงิน, ทะเบียนนโยบายข้ามรอบ (ตาราง country_policies สร้างอัตโนมัติ), ข้อเสนอเชิงนโยบายที่อนุมัติเข้าสู่การวิเคราะห์
+
+## อัปเดต v3.2.0 (ดู CHANGELOG-3.2.0.md)
+- ช่องอัตราแลกเปลี่ยน/ภาพรวมตลาด/ข่าว เป็นข้อมูลจริงล้วน ๆ; รายงานวิเคราะห์ไปช่อง "บทวิเคราะห์ตลาด" (ผูกด้วย /channels set route:บทวิเคราะห์ตลาด)
+- Ticket เป็นช่องส่วนตัวจริง แท็กยศเจ้าหน้าที่ (/service-panel staff-add) · แผงตรวจสอบค่าเงินเป็นรายการเลือก
+- ยศเป็นรหัสสกุลเงิน + ยศสมาชิกธนาคารอัตโนมัติ + ชื่อเล่นตามประเทศ (/roles nickname) · บอทต้องมีสิทธิ์ Manage Channels, Manage Roles, Manage Nicknames
 
 ## อัปเดต v3.1.0 (ดู CHANGELOG-3.1.0.md)
 - อ่านข้อความแชทครบขึ้น: ข้อความยาว 4,000 ตัวอักษร, ข้อความที่แก้ไข, embed/forward, เพดานต่อรอบ 40/400
