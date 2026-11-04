@@ -210,47 +210,6 @@ export async function handle(i, say, deps) {
       .setFooter(foot()).setTimestamp()] });
   }
 
-  if (n === "reanalyze") {
-    if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
-    const started = await deps.startFullHistoryReview?.(uid, i.guildId);
-    if (!started?.job) return say("ไม่สามารถเริ่มงานวิเคราะห์ย้อนหลังได้ กรุณาตรวจสอบการเชื่อมต่อฐานข้อมูลและช่องที่ติดตาม");
-    const job = started.job;
-    const title = started.resumed ? "ดำเนินการวิเคราะห์ย้อนหลังต่อจากเดิม" : started.existing ? "มีงานวิเคราะห์ย้อนหลังทำงานอยู่แล้ว" : "เริ่มวิเคราะห์ย้อนหลังทั้งระบบแล้ว";
-    return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(title)
-      .setDescription(`งานหมายเลข **${job.id}**
-
-AI จะไล่อ่านข้อความตั้งแต่เก่าสุดที่ Discord ยังอนุญาตให้บอตเข้าถึงได้ในทุกห้อง/หมวดหมู่ที่ตั้งค่า `/watch` ไว้ รวมถึงกระทู้ที่อ่านได้ แล้ววิเคราะห์เรียงตามเวลาเป็นรายงานเดียว ไม่จำกัดเฉพาะรอบล่าสุด
-
-**ขอบเขต:** ทุกข้อความในห้องที่ติดตาม พร้อมเหตุการณ์ นโยบาย ปฏิกิริยา และบัญชีประวัติเศรษฐกิจของระบบ
-**ข้อจำกัด:** กู้คืนข้อความที่ถูกลบ ช่องที่ไม่ได้ตั้ง watch หรือข้อมูลที่ Discord ไม่อนุญาตให้บอตอ่านไม่ได้; บอตทั่วไปเป็นไปตามค่า READ_BOTS
-**ความปลอดภัย:** อ่านและวิเคราะห์ย้อนหลังเท่านั้น ไม่ปรับค่าเงินและไม่ replay ผลทางการเงินเดิม
-
-ตรวจความคืบหน้าด้วย `/reanalyze-status``).setFooter(foot()).setTimestamp()] });
-  }
-
-  if (n === "reanalyze-status") {
-    if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
-    const status = await deps.getFullHistoryReviewStatus?.();
-    if (!status) return say("ยังไม่มีประวัติการวิเคราะห์ย้อนหลัง ใช้ /reanalyze เพื่อเริ่มงาน");
-    const phaseName = ({ scanning: "กำลังรวบรวมประวัติ Discord", analyzing: "AI กำลังอ่านและวิเคราะห์ข้อความตามลำดับเวลา", finalizing: "กำลังสังเคราะห์ภาพรวมทั้งระบบ", completed: "เสร็จสมบูรณ์" })[status.phase] || status.phase;
-    const progress = status.phase === "scanning"
-      ? `${Number(status.channelState?.done) || 0}/${Number(status.channelState?.total) || 0} ห้อง`
-      : `${Number(status.analyzed_messages) || 0}/${Number(status.messages_total) || 0} ข้อความ`;
-    const desc = `งานหมายเลข **${status.id}** · สถานะ **${status.status}**
-ขั้นตอน: ${phaseName}
-ความคืบหน้า: **${progress}**
-ห้องที่อ่านไม่ได้: **${Number(status.channels_failed) || 0}**
-ชุดข้อมูลที่ AI วิเคราะห์แล้ว: **${status.chunks}**
-ช่วงประวัติที่เก็บได้: ${status.archive?.oldest || "-"} ถึง ${status.archive?.newest || "-"}${status.error ? `
-
-ข้อผิดพลาด: ${String(status.error).slice(0, 700)}` : ""}`;
-    const embeds = [new EmbedBuilder().setColor(status.status === "done" ? COL.up : status.status === "paused" ? COL.gold : COL.blue)
-      .setTitle("สถานะการวิเคราะห์ย้อนหลังทั้งระบบ").setDescription(desc).setFooter(foot()).setTimestamp()];
-    const files = status.status === "done" && status.final_report
-      ? [new AttachmentBuilder(Buffer.from(status.final_report, "utf8"), { name: `RP-BANK-history-review-${status.id}.md` })] : [];
-    return say({ embeds, files });
-  }
-
   if (n === "reanalyze-impact") {
     if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
     const since = i.options.getString("since") || undefined;

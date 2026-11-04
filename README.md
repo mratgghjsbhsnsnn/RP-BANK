@@ -1,10 +1,17 @@
-# RP-BANK Discord Bot v3.4.1 — Full-History AI Retrospective Analysis
+# RP-BANK Discord Bot v3.4.2 — Full-History AI Retrospective Analysis
 
 > v3.0.0: `/analyze` เป็นวิเคราะห์ด่วนจริง (ข้ามช่วงเว้นระยะ 2 ชั่วโมง แทรกคิว ไม่ตายเมื่อรอเกิน 15 นาที) และ AI เร็ว/แม่นขึ้น (ขนาน, Hedged Race, Repair Round, Partial-credit, Prompt สอบเทียบขนาด) ดู CHANGELOG-3.0.0.md
 
 
 รุ่นนี้รวมระบบเดิมของ RP-BANK, AI Failover, D1 Read Optimization, ระบบเหตุการณ์ระดับโลก 270 รายการ และเพิ่มการวิเคราะห์ย้อนหลังด้วย AI ที่ไล่อ่านข้อความตั้งแต่เก่าสุดที่กู้คืนได้ในทุกห้อง/หมวดที่ผู้ดูแลตั้งค่า watch รวมทั้งกระทู้ที่บอตเข้าถึงได้ พร้อมสังเคราะห์รายงานภาพรวมทั้งระบบ โดยไม่ replay ผลปรับอัตราแลกเปลี่ยนเดิม
 
+
+## แก้คำสั่งวิเคราะห์ย้อนหลัง (v3.4.2)
+
+- `/reanalyze` และ `/reanalyze-status` ถูกจัดการโดย core command router โดยตรง ไม่ผ่าน feature handlers อื่น
+- `/reanalyze`, `/reanalyze-status`, `/reanalyze-impact` ถูก route ไปยังห้องผู้ดูแลเมื่อมีการตั้งค่าช่อง admin
+- ปรับชื่อ state ของห้องติดตาม/ยกเว้นให้ชัดเจนและ normalize channel ID ก่อนตรวจสอบ
+- เพิ่ม regression test สำหรับลำดับ dispatch และเส้นทางห้องผู้ดูแล
 
 ## วิเคราะห์ย้อนหลังด้วย AI ทั้งระบบ (v3.4.1)
 

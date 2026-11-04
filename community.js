@@ -38,6 +38,7 @@ const commandRoute = {
   "request-admin": "admin", "support-admin": "admin", "feedback-admin": "admin",
   "market-panel": "admin", "service-panel": "admin", auto: "admin", channels: "admin", reconcile: "admin", resetall: "admin", resetrate: "admin", setrate: "admin",
   delcurrency: "admin", addreal: "admin", analyze: "admin", watch: "admin", rep: "admin",
+  reanalyze: "admin", "reanalyze-status": "admin", "reanalyze-impact": "admin",
   roles: "admin", goldadmin: "admin", announce: "admin", event: "admin", contract: "admin", test: "testing",
 };
 const normName = s => String(s || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");

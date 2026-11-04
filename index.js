@@ -3,7 +3,7 @@ import crypto from "crypto";
 import { createSerialQueue } from "./analysis-queue.js";
 import { ANALYSIS_BATCH_SIZE, MAX_ACCEPTED_EVENTS_PER_CURRENCY, MAX_ACCEPTED_EVENTS_PER_RUN, MAX_MESSAGES_PER_SOURCE, MAX_MESSAGES_PER_RUN, MAX_GLOBAL_EVENT_OFFERS_PER_TICK, analysisSlotKey, chunkCurrencies, takePerKey, MAX_MESSAGE_CHARS, ISSUE_CHUNK_CHARS, ANALYSIS_AI_CONCURRENCY, URGENT_AI_CONCURRENCY, isUrgentKey, urgentKey } from "./analysis-policy.js";
 import cron from "node-cron";
-import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
+import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder, AttachmentBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
 import { ctx, E, ADMIN, eph, FX, TZN, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askAI, promptIssues, promptBatch, decide, rowSQL, dm, announce, routeMessage, broadcastRoute, withGuildContext } from "./lib.js";
 import { AI_OPTS_NORMAL, AI_OPTS_URGENT, setAIMode } from "./lib.js";
@@ -81,17 +81,17 @@ async function rateEmbed(c) {
 }
 
 // ================= ห้องที่ระบบอ่านข้อมูล =================
-let watch = new Set(), ignore = new Set();
+let watchedChannelIds = new Set(), ignoredChannelIds = new Set();
 async function loadWatch() {
   const rs = await q("select id,mode from watch_channels");
-  watch = new Set(rs.filter(r => r.mode === "watch").map(r => r.id));
-  ignore = new Set(rs.filter(r => r.mode === "ignore").map(r => r.id));
+  watchedChannelIds = new Set(rs.filter(r => r.mode === "watch").map(r => String(r.id)));
+  ignoredChannelIds = new Set(rs.filter(r => r.mode === "ignore").map(r => String(r.id)));
 }
 function isWatched(m) {
   const ch = m.channel, th = ch.isThread(), base = th ? ch.parent : ch;
   const ids = [m.channelId, th ? ch.parentId : null, base?.parentId].filter(Boolean);
-  if (ids.some(id => ignore.has(id))) return false;
-  return ids.some(id => watch.has(id));
+  if (ids.some(id => ignoredChannelIds.has(String(id)))) return false;
+  return ids.some(id => watchedChannelIds.has(String(id)));
 }
 
 // ================= สมาชิก ผู้แทน และบัฟเฟอร์ =================
@@ -1728,6 +1728,33 @@ async function onCommand(i) {
     ? { content: c.slice(0, 1990), allowedMentions: { parse: [] } }
     : { content: null, ...c, allowedMentions: { parse: [] } });
   try {
+    // Keep full-history commands in the core command router. This avoids accidental
+    // interception by unrelated feature handlers and makes their dependencies explicit.
+    if (n === "reanalyze") {
+      if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
+      const started = await startFullHistoryReview(i.user.id, i.guildId);
+      if (!started?.job) return say("ไม่สามารถเริ่มงานวิเคราะห์ย้อนหลังได้ กรุณาตรวจสอบฐานข้อมูลและรายการ /watch");
+      const job = started.job;
+      const title = started.resumed ? "ดำเนินการวิเคราะห์ย้อนหลังต่อจากเดิม" : started.existing ? "มีงานวิเคราะห์ย้อนหลังทำงานอยู่แล้ว" : "เริ่มวิเคราะห์ย้อนหลังทั้งระบบแล้ว";
+      return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(title)
+        .setDescription(`งานหมายเลข **${job.id}**\n\nAI จะไล่อ่านข้อความตั้งแต่เก่าสุดที่ Discord ยังอนุญาตให้บอตเข้าถึงได้ในทุกห้อง/หมวดหมู่ที่ตั้งค่า \`/watch\` ไว้ รวมถึงกระทู้ที่อ่านได้ แล้ววิเคราะห์เรียงตามเวลาเป็นรายงานเดียว ไม่จำกัดเฉพาะรอบล่าสุด\n\n**ขอบเขต:** ทุกข้อความในห้องที่ติดตาม พร้อมเหตุการณ์ นโยบาย ปฏิกิริยา และบัญชีประวัติเศรษฐกิจของระบบ\n**ข้อจำกัด:** กู้คืนข้อความที่ถูกลบ ช่องที่ไม่ได้ตั้ง watch หรือข้อมูลที่ Discord ไม่อนุญาตสิทธิ์ให้บอตอ่านไม่ได้; บอตทั่วไปเป็นไปตามค่า READ_BOTS\n**ความปลอดภัย:** อ่านและวิเคราะห์ย้อนหลังเท่านั้น ไม่ปรับค่าเงินและไม่ replay ผลทางการเงินเดิม\n\nตรวจความคืบหน้าด้วย \`/reanalyze-status\``).setFooter(foot()).setTimestamp()] });
+    }
+    if (n === "reanalyze-status") {
+      if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
+      const status = await getFullHistoryReviewStatus();
+      if (!status) return say("ยังไม่มีประวัติการวิเคราะห์ย้อนหลัง ใช้ /reanalyze เพื่อเริ่มงาน");
+      const phaseName = ({ scanning: "กำลังรวบรวมประวัติ Discord", analyzing: "AI กำลังอ่านและวิเคราะห์ข้อความตามลำดับเวลา", finalizing: "กำลังสังเคราะห์ภาพรวมทั้งระบบ", completed: "เสร็จสมบูรณ์" })[status.phase] || status.phase;
+      const progress = status.phase === "scanning"
+        ? `${Number(status.channelState?.done) || 0}/${Number(status.channelState?.total) || 0} ห้อง`
+        : `${Number(status.analyzed_messages) || 0}/${Number(status.messages_total) || 0} ข้อความ`;
+      const desc = `งานหมายเลข **${status.id}** · สถานะ **${status.status}**\nขั้นตอน: ${phaseName}\nความคืบหน้า: **${progress}**\nห้องที่อ่านไม่ได้: **${Number(status.channels_failed) || 0}**\nชุดข้อมูลที่ AI วิเคราะห์แล้ว: **${status.chunks}**\nช่วงประวัติที่เก็บได้: ${status.archive?.oldest || "-"} ถึง ${status.archive?.newest || "-"}${status.error ? `\n\nข้อผิดพลาด: ${String(status.error).slice(0, 700)}` : ""}`;
+      const embeds = [new EmbedBuilder().setColor(status.status === "done" ? COL.up : status.status === "paused" ? COL.gold : COL.blue)
+        .setTitle("สถานะการวิเคราะห์ย้อนหลังทั้งระบบ").setDescription(desc).setFooter(foot()).setTimestamp()];
+      const files = status.status === "done" && status.final_report
+        ? [new AttachmentBuilder(Buffer.from(status.final_report, "utf8"), { name: `RP-BANK-history-review-${status.id}.md` })] : [];
+      return say({ embeds, files });
+    }
+
     const deps = { sendContract, noteMember, flush, rateEmbed, createOffer,
       startFullHistoryReview, getFullHistoryReviewStatus,
       refreshMarket: () => autos.publishLiveRoutes(["rates", "market", "history"]) };
@@ -2115,8 +2142,9 @@ async function onCommand(i) {
       return say(`${mode === "watch" ? "กำหนดให้ระบบอ่านข้อมูล" : "กำหนดให้ยกเว้น"}${kind === "category" ? "ทั้งหมวดหมู่ " : " "}<#${ch.id}> เรียบร้อยแล้ว${warn}`);
     }
   } catch (e) {
-    console.error(e);
-    say("ระบบไม่สามารถดำเนินการได้ในขณะนี้: " + String(e.message).slice(0, 150)).catch(() => {});
+    console.error(`[slash-command /${n}]`, e?.stack || e);
+    const detail = String(e?.message || e).slice(0, 150);
+    say("ระบบไม่สามารถดำเนินการได้ในขณะนี้: " + detail).catch(() => {});
   }
 }
 
@@ -2260,7 +2288,7 @@ bot.once(Events.ClientReady, async () => {
   } catch (e) { console.error("ตรวจบัญชีอัตราไม่สำเร็จ:", e.message); }
   try {
     await loadWatch();
-    console.log(`พร้อมใช้งาน: ${bot.user.tag} | Server ${bot.guilds.cache.size} แห่ง | ห้องที่อ่าน ${watch.size} | ยกเว้น ${ignore.size}`);
+    console.log(`พร้อมใช้งาน: ${bot.user.tag} | Server ${bot.guilds.cache.size} แห่ง | ห้องที่อ่าน ${watchedChannelIds.size} | ยกเว้น ${ignoredChannelIds.size}`);
   } catch (e) { console.error("เชื่อมฐานข้อมูลไม่สำเร็จ:", e.message); }
   // Do not run analysis immediately at startup; wait for the next two-hour clock slot.
   await q("delete from fx_forecast_ticks where applied_at is null").catch(e => console.warn("disable pending five-minute forecasts:", e.message));

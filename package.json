@@ -1,6 +1,6 @@
 {
   "name": "rp-bank-bot",
-  "version": "3.4.1",
+  "version": "3.4.2",
   "type": "module",
   "scripts": {
     "start": "node index.js",
@@ -19,7 +19,8 @@
     "test:urgent": "node test-urgent-analysis.js",
     "test:chat": "node test-chat-capture.js",
     "test:auto": "node test-auto-channels.js",
-    "test:history": "node test-full-history-review.js"
+    "test:history": "node test-full-history-review.js",
+    "test:reanalyze-dispatch": "node test-reanalyze-dispatch.js"
   },
   "dependencies": {
     "discord.js": "^14.22.1",
