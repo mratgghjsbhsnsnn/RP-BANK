@@ -40,6 +40,27 @@ assert.equal(getAIProviderOrder({ OPENROUTER_MODEL: "thinkingmachines/inkling:fr
   assert.match(calls[1], /openrouter/);
 }
 
+// Groq TPM/413 failure must hand off to OpenRouter, and a backup timeout must then hand off to Gemini.
+{
+  const calls = [];
+  const request = createAIFallback({
+    env: { GROQ_API_KEY: "g", OPENROUTER_API_KEY: "o", GEMINI_API_KEY: "m" },
+    logger: quietLogger,
+    fetchImpl: async url => {
+      calls.push(url);
+      if (url.includes("groq")) return fail(413, "Request too large for tokens per minute; Requested 8435, limit 8000");
+      if (url.includes("openrouter")) throw new DOMException("simulated backup timeout", "TimeoutError");
+      return gemini('{"ok":true,"provider":"gemini"}');
+    },
+  });
+  const result = await request("historical review", { validate: value => value.ok === true, task: "history failover" });
+  assert.equal(result.provider, "gemini");
+  assert.equal(calls.length, 3, "all backup providers must be attempted in configured order");
+  assert.match(calls[0], /groq/);
+  assert.match(calls[1], /openrouter/);
+  assert.match(calls[2], /generativelanguage/);
+}
+
 // A syntactically valid but task-invalid response is a failure and advances to Gemini.
 {
   const calls = [];
@@ -195,6 +216,31 @@ assert.equal(getAIProviderOrder({ OPENROUTER_MODEL: "thinkingmachines/inkling:fr
   assert.equal(captured[0].model, "openai/gpt-oss-20b");
 }
 
+// A 413 cooldown is prompt-size-specific: one smaller adaptive-depth request may retry the same provider.
+{
+  let calls = 0;
+  let clock = 1_000;
+  const request = createAIFallback({
+    env: { GROQ_API_KEY: "g" }, logger: quietLogger, now: () => clock,
+    fetchImpl: async () => {
+      calls++;
+      return calls === 1 ? fail(413, "Request too large for tokens per minute") : openAI('{"ok":true}');
+    },
+  });
+  await assert.rejects(() => request("large history piece", { task: "adaptive-depth-0", adaptiveDepth: 0 }), /AI ทุกระบบ/);
+  assert.equal((await request("smaller history piece", { task: "adaptive-depth-1", adaptiveDepth: 1 })).ok, true);
+  assert.equal(calls, 2, "smaller adaptive prompts must be allowed past their prompt-specific cooldown once per depth");
+
+  let normalCalls = 0;
+  const normalRequest = createAIFallback({
+    env: { GROQ_API_KEY: "g" }, logger: quietLogger, now: () => clock,
+    fetchImpl: async () => { normalCalls++; return fail(413, "Request too large for tokens per minute"); },
+  });
+  await assert.rejects(() => normalRequest("large request", { task: "normal-0" }), /AI ทุกระบบ/);
+  await assert.rejects(() => normalRequest("ordinary request", { task: "normal cooldown" }), /AI ทุกระบบ/);
+  assert.equal(normalCalls, 1, "ordinary requests must not bypass the provider cooldown");
+}
+
 // When every configured provider fails, the caller receives one consolidated error.
 {
   const request = createAIFallback({
@@ -205,4 +251,4 @@ assert.equal(getAIProviderOrder({ OPENROUTER_MODEL: "thinkingmachines/inkling:fr
   await assert.rejects(() => request("test", { task: "all-failure" }), /AI ทุกระบบไม่สามารถประมวลผลงานall-failureได้/);
 }
 
-console.log("AI failover tests passed: supported models, free router, JSON/schema validation, Retry-After cooldown, configurable models, and all-provider failure.");
+console.log("AI failover tests passed: provider handoff, 413/TPM adaptive cooldown, JSON/schema validation, Retry-After cooldown, configurable models, and all-provider failure.");

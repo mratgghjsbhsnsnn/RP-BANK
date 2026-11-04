@@ -1,0 +1,30 @@
+RP-BANK v3.4.4 test results
+
+Passed:
+- JavaScript syntax check for all root *.js files
+- test-ai-fallback.js (Groq HTTP 413 -> OpenRouter timeout -> Gemini handoff; smaller adaptive-depth retries can bypass only the matching prompt-specific cooldown)
+- test-history-ai-adaptive.js (bounded chronological prompts, adaptive subdivision after provider failures, message-ID preservation, long-message segmentation without source truncation, complete synthesis-document expansion)
+- test-d1-batching.js
+- test-full-history-review.js
+- test-reanalyze-dispatch.js
+- test-reanalyze.js
+- test-analysis-queue.js
+- test-auto-channels.js
+- test-d1-read-optimization.js
+- test-economic-scoring.js
+- test-global-events.js
+- test-hourly-policy.js
+- test-phasing.js
+- test-policy-impact.js
+- test-urgent-analysis.js
+
+Result: 15 of 18 test-*.js files passed.
+
+Blocked in this isolated build environment because the discord.js dependency is not installed:
+- test-chart-url.js
+- test-chat-capture.js
+- test-policy.js
+
+The dependency is declared in package.json and package-lock.json. No attempt was made to alter production dependencies or access external package registries during these tests.
+
+No live Discord Server, production D1 credentials, or provider API keys were available. Production integration, real provider latency, actual token quotas, and resumption against the existing paused job must be verified after deployment.

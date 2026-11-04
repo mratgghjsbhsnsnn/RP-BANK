@@ -254,6 +254,10 @@ export function createAIFallback({ env = process.env, fetchImpl = globalThis.fet
   if (typeof fetchImpl !== "function") throw new TypeError("fetch implementation is required");
   const providers = PROVIDERS(env);
   const cooldowns = new Map();
+  // A 413/TPM rejection or timeout can be caused by a single oversized prompt.
+  // Permit one retry at each strictly smaller adaptive depth without disabling the normal
+  // cooldown for ordinary repeated requests or rate-limit failures.
+  const adaptiveCooldowns = new Map();
   const stats = new Map(providers.map(p => [p.id, { ok: 0, fail: 0, emaMs: 0, lastError: "" }]));
 
   const note = (id, ok, ms, error = "") => {
@@ -299,32 +303,51 @@ export function createAIFallback({ env = process.env, fetchImpl = globalThis.fet
     }
   }
 
-  function trip(provider, error, failures, task) {
+  function trip(provider, error, failures, task, adaptiveDepth = 0) {
     if (error?.aborted) return;
     const reason = formatError(error);
     const pause = cooldownFor(error);
     cooldowns.set(provider.id, now() + pause);
+    const promptSpecific = Number(error?.status) === 413 ||
+      /tokens per minute|request too large|prompt too large|context length|timed?\s*out|timeout|aborterror/i.test(`${error?.name || ""} ${reason}`);
+    if (promptSpecific) {
+      const previous = adaptiveCooldowns.get(provider.id);
+      adaptiveCooldowns.set(provider.id, { eligible: true,
+        lastDepth: Math.max(Number(previous?.lastDepth ?? -1), Number(adaptiveDepth) || 0) });
+    } else adaptiveCooldowns.delete(provider.id);
     note(provider.id, false, 0, reason);
     failures.push(`${provider.id}: ${reason}`);
     logger.error?.(`[RP-BANK][AI] ${task}: ${provider.id}/${provider.model} failed; cooldown ${Math.ceil(pause / 1000)}s: ${reason}`);
   }
 
-  function usableProviders(failures) {
+  function usableProviders(failures, adaptiveDepth = 0) {
     const list = [];
     for (const provider of providers) {
       const apiKey = provider.key(env);
       if (!apiKey) { failures.push(`${provider.id}: not_configured`); continue; }
       const until = cooldowns.get(provider.id) || 0;
-      if (until > now()) { failures.push(`${provider.id}: cooldown ${Math.ceil((until - now()) / 1000)}s`); continue; }
+      if (until > now()) {
+        const adaptive = adaptiveCooldowns.get(provider.id);
+        if (adaptive?.eligible && Number(adaptiveDepth) > Number(adaptive.lastDepth ?? -1)) {
+          adaptive.lastDepth = Number(adaptiveDepth);
+          logger.warn?.(`[RP-BANK][AI] ${provider.id}: retrying once at smaller adaptive prompt depth ${adaptiveDepth}`);
+        } else {
+          failures.push(`${provider.id}: cooldown ${Math.ceil((until - now()) / 1000)}s`);
+          continue;
+        }
+      } else if (adaptiveCooldowns.has(provider.id)) {
+        adaptiveCooldowns.delete(provider.id);
+      }
       list.push({ provider, apiKey });
     }
     return list;
   }
 
   async function requestAI(prompt, { json = true, validate = null, task = "general", repair = false, race = false,
-    hedgeMs = 12_000, effort = "medium", maxTokens = DEFAULT_MAX_TOKENS, timeoutMs = 0, signal = null } = {}) {
+    hedgeMs = 12_000, effort = "medium", maxTokens = DEFAULT_MAX_TOKENS, timeoutMs = 0, signal = null,
+    adaptiveDepth = 0 } = {}) {
     const failures = [];
-    const usable = usableProviders(failures);
+    const usable = usableProviders(failures, adaptiveDepth);
     const baseOpts = { effort, maxTokens, timeoutMs, signal };
 
     if (race && usable.length > 1) {
@@ -343,12 +366,13 @@ export function createAIFallback({ env = process.env, fetchImpl = globalThis.fet
             .then(result => {
               if (settled) return;
               cooldowns.delete(provider.id);
+              adaptiveCooldowns.delete(provider.id);
               if (failures.length) logger.warn?.(`[RP-BANK][AI] ${task}: race winner ${provider.id}/${provider.model}; previous: ${failures.join(" | ")}`);
               stop(); resolve(result);
             })
             .catch(error => {
               if (settled) return;
-              trip(provider, error, failures, task);
+              trip(provider, error, failures, task, adaptiveDepth);
               finished++;
               if (started < usable.length) startNext();
               else if (finished >= started) { stop(); reject(new Error(`AI ทุกระบบไม่สามารถประมวลผลงาน${task}ได้: ${failures.join(" | ")}`)); }
@@ -363,12 +387,13 @@ export function createAIFallback({ env = process.env, fetchImpl = globalThis.fet
       try {
         const result = await attempt(provider, apiKey, prompt, { json, validate, repair, opts: baseOpts });
         cooldowns.delete(provider.id);
+        adaptiveCooldowns.delete(provider.id);
         if (failures.length) {
           logger.warn?.(`[RP-BANK][AI] ${task}: fallback selected ${provider.id}/${provider.model}; previous: ${failures.join(" | ")}`);
         }
         return result;
       } catch (error) {
-        trip(provider, error, failures, task);
+        trip(provider, error, failures, task, adaptiveDepth);
       }
     }
     throw new Error(`AI ทุกระบบไม่สามารถประมวลผลงาน${task}ได้: ${failures.join(" | ")}`);

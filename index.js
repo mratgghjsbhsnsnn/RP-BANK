@@ -9,6 +9,7 @@ import { ctx, E, ADMIN, eph, FX, TZN, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CO
 import { AI_OPTS_NORMAL, AI_OPTS_URGENT, setAIMode } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild, chunkInput, mergeIssues, cleanIssue } from "./chatfilter.js";
+import { chunkHistoricalItems, requestHistoryAIPieceAdaptive, expandHistoryReviewDocuments } from "./history-ai.js";
 import { newsStories, formatNewsStories, formatWorldEvents } from "./news-format.js";
 import * as economy from "./economy.js";
 import { assessRemedies, applyRemedies } from "./remedy.js";
@@ -2366,6 +2367,10 @@ bot.on(Events.MessageCreate, m => {
 let historyReviewTickRunning = false;
 const HISTORY_SCAN_PAGES_PER_TICK = 3;
 const HISTORY_ANALYSIS_BATCH_SIZE = 80;
+const HISTORY_ISSUE_CHUNK_CHARS = 3200;
+const HISTORY_AI_OPTIONS = Object.freeze({ ...AI_OPTS_NORMAL, maxTokens: 1800 });
+const HISTORY_SYNTHESIS_OPTIONS = Object.freeze({ ...AI_OPTS_NORMAL, maxTokens: 1800 });
+const HISTORY_FINAL_OPTIONS = Object.freeze({ ...AI_OPTS_NORMAL, maxTokens: 2600 });
 const HISTORY_REVIEW_INTERVAL_MS = 15_000;
 
 function historyMessageText(m) {
@@ -2644,34 +2649,46 @@ async function analyzeHistoricalBatch(job, lockToken) {
   const filtered = await filterInput({ items, rlItems: [], consumedEventIds: [], count: { messages: rows.length } });
   const extracted = [];
   const batchSummaries = [];
-  const aiChunks = chunkInput(filtered, new Set(), ISSUE_CHUNK_CHARS);
+  // Use smaller, chronological prompts for free-tier TPM limits. If every configured
+  // provider (Groq -> OpenRouter -> Gemini) fails the same piece, split that piece and
+  // dispatch the smaller work through the full provider chain again. No source text is dropped.
+  const aiChunks = chunkHistoricalItems(filtered.kept, HISTORY_ISSUE_CHUNK_CHARS);
   if (aiChunks.length) {
     const currencies = await q("select code,country from currencies order by code");
-    const catalog = currencies.map(c => `${c.country || c.code}=${c.code}`).join(", ");
+    const catalog = currencies.map(c => `${c.country || c.code}=${c.code}`).join(", ").slice(0, 2500);
     const reps = await q("select r.user_id,r.code,r.role,country from representatives r left join currencies c on c.code=r.code order by r.code").catch(() => []);
-    const roster = reps.map(r => `${r.user_id}:${r.role} ${r.code}`).join("; ");
+    const roster = reps.map(r => `${r.user_id}:${r.role} ${r.code}`).join("; ").slice(0, 1800);
     const prevRows = await q("select issues_json from history_review_chunks where review_id=? order by chunk_no desc limit 1", [job.id]);
     let prev = [];
-    try { prev = JSON.parse(prevRows[0]?.issues_json || "[]").slice(0, 8).map(x => ({ headline: x.headline })); } catch {}
-    const world = (await getMeta("world").catch(() => "")) || "(ตรวจสอบจากประวัติข้อความทั้งหมด ไม่มีบริบทโลกเดิม)";
+    try { prev = JSON.parse(prevRows[0]?.issues_json || "[]").slice(0, 8).map(x => ({ headline: String(x.headline || "").slice(0, 180) })); } catch {}
+    const world = String((await getMeta("world").catch(() => "")) || "(ตรวจสอบจากประวัติข้อความทั้งหมด ไม่มีบริบทโลกเดิม)").slice(0, 1800);
     for (const chunk of aiChunks) {
-      const result = await askAI(promptIssues(world, prev, catalog, roster, chunk.story, chunk.react), true,
-        value => !!value && typeof value === "object" && Array.isArray(value.issues) && typeof value.summary === "string",
-        "สกัดประเด็นย้อนหลังทั้งระบบ", AI_OPTS_NORMAL);
-      if (lockToken) await renewSystemLock("historical-review", lockToken, 10);
-      if (result.summary) batchSummaries.push(String(result.summary).trim());
-      const valid = chunk.valid;
-      for (const issue of (Array.isArray(result.issues) ? result.issues : [])) {
-        if (!cleanIssue(issue)) continue;
-        const msgs = issue.msgs.map(Number).filter(n => valid.has(n));
-        if (msgs.length) extracted.push({ ...issue, msgs });
+      const completedPieces = await requestHistoryAIPieceAdaptive(chunk, async (piece, retry) => {
+        const result = await askAI(promptIssues(world, prev, catalog, roster, piece.story, piece.react), true,
+          value => !!value && typeof value === "object" && Array.isArray(value.issues) && typeof value.summary === "string",
+          "สกัดประเด็นย้อนหลังทั้งระบบ", { ...HISTORY_AI_OPTIONS, adaptiveDepth: retry.depth });
+        if (lockToken) await renewSystemLock("historical-review", lockToken, 10);
+        return result;
+      }, { minChars: 850, maxDepth: 6, onSplit: event => {
+        console.warn(`[RP-BANK][history-review] AI failover exhausted for ${event.beforeChars} chars/${event.beforeMessages} messages; retrying smaller pieces: ${event.afterChars.join("+")}`);
+      } });
+      for (const completedPiece of completedPieces) {
+        const result = completedPiece.result;
+        if (result.summary) batchSummaries.push(String(result.summary).trim());
+        const valid = completedPiece.chunk.valid;
+        for (const issue of (Array.isArray(result.issues) ? result.issues : [])) {
+          if (!cleanIssue(issue)) continue;
+          const msgs = issue.msgs.map(Number).filter(n => valid.has(n));
+          if (msgs.length) extracted.push({ ...issue, msgs });
+        }
       }
     }
   }
   const merged = mergeIssues(extracted, 60);
-  const issueSummary = merged.map(x => `- ${x.headline}: ${String(x.detail || x.news || "").slice(0, 260)} (ประเภท ${x.kind || "อื่น ๆ"}; ประเทศ ${(x.affected || []).join(",") || "ไม่ระบุ"})`).join("\n");
-  const summary = [batchSummaries.join(" "), issueSummary].filter(Boolean).join("\n\n").slice(0, 6000)
-    || "ไม่พบประเด็นเศรษฐกิจ/การเมือง/เหตุการณ์ที่ผ่านเกณฑ์ในชุดข้อความนี้";
+  // Persist every sub-piece summary as structured data. Final synthesis expands all of them
+  // alongside the extracted issue records; it must not keep only the first part of a long batch.
+  const summary = JSON.stringify({ format: "rpbank-history-batch-v1",
+    batch_summaries: batchSummaries.map(x => String(x || "").trim()).filter(Boolean) });
   const [lastChunk] = await q("select coalesce(max(chunk_no),0) as n from history_review_chunks where review_id=?", [job.id]);
   const last = rows.at(-1);
   await q(`insert into history_review_chunks (review_id,chunk_no,message_count,from_created_at,to_created_at,cursor_message_id,summary,issues_json)
@@ -2687,33 +2704,58 @@ async function analyzeHistoricalBatch(job, lockToken) {
 async function finalizeHistoricalReview(job, lockToken) {
   const chunks = await q("select chunk_no,message_count,from_created_at,to_created_at,summary,issues_json from history_review_chunks where review_id=? order by chunk_no", [job.id]);
   const context = await historicalSystemContext();
-  let documents = chunks.map(c => `ช่วง ${c.from_created_at || "?"} ถึง ${c.to_created_at || "?"} (${c.message_count} ข้อความ): ${String(c.summary || "").slice(0, 650)}`);
-  if (!documents.length) documents = ["ไม่พบข้อความที่สามารถอ่านได้จากแหล่งประวัติที่เข้าถึงได้"];
-  // Hierarchical synthesis prevents the final AI request from dropping the oldest portions.
-  while (documents.length > 8) {
+  // Include every saved sub-summary and every extracted issue, not just the first 900 chars
+  // of a whole 80-message batch. The helper keeps each document small enough for synthesis.
+  let documents = expandHistoryReviewDocuments(chunks);
+  // Hierarchical synthesis uses small groups so backup models receive bounded prompts too.
+  // The process repeats until every chronological document is represented in <=2 final inputs.
+  while (documents.length > 2) {
     const next = [];
-    for (let k = 0; k < documents.length; k += 8) {
-      const group = documents.slice(k, k + 8);
-      const result = await askAI(`คุณเป็นนักวิเคราะห์ประวัติศาสตร์เศรษฐกิจและการเมืองของโลกโรลเพลย์ ให้สังเคราะห์เอกสารย่อยทุกชิ้นด้านล่างโดยไม่ทิ้งเหตุการณ์สำคัญ นโยบาย การตอบโต้ ความเชื่อมโยงข้ามประเทศ ลำดับเวลา หรือความขัดแย้งของข้อมูล ห้ามแต่งข้อมูลเพิ่ม ตอบ JSON: {"summary":"สรุปสาระทั้งหมดอย่างเป็นระบบ ภาษาไทย ไม่เกิน 1800 ตัวอักษร"}\n\n${group.join("\n\n")}`,
+    for (let k = 0; k < documents.length; k += 4) {
+      const group = documents.slice(k, k + 4);
+      const result = await askAI(`คุณเป็นนักวิเคราะห์ประวัติศาสตร์เศรษฐกิจและการเมืองของโลกโรลเพลย์ ให้สังเคราะห์เอกสารทุกชิ้นตามลำดับเวลา ห้ามทิ้งเหตุการณ์สำคัญ นโยบาย การตอบโต้ ความเชื่อมโยงข้ามประเทศ หรือข้อขัดแย้ง ห้ามแต่งข้อมูลเพิ่ม ตอบ JSON: {"summary":"สรุปสาระทั้งหมดเป็นภาษาไทย ไม่เกิน 1200 ตัวอักษร"}\n\n${group.join("\n\n")}`,
         true, value => !!value && typeof value.summary === "string" && value.summary.trim().length >= 20,
-        "สังเคราะห์ประวัติย้อนหลัง", AI_OPTS_NORMAL);
+        "สังเคราะห์ประวัติย้อนหลัง", HISTORY_SYNTHESIS_OPTIONS);
       if (lockToken) await renewSystemLock("historical-review", lockToken, 10);
-      next.push(String(result.summary).slice(0, 1800));
+      next.push(String(result.summary).slice(0, 1200));
     }
     documents = next;
   }
+  const promptContext = {
+    coverage: {
+      analysis_runs: context.coverage?.analysis_runs,
+      run_kinds: (context.coverage?.run_kinds || []).slice(0, 20),
+      analysis_log: context.coverage?.analysis_log,
+      analysis_by_currency: (context.coverage?.analysis_by_currency || []).slice(0, 50),
+      rate_history: context.coverage?.rate_history,
+      rates_by_currency: (context.coverage?.rates_by_currency || []).slice(0, 50),
+      policy_history: (context.coverage?.policy_history || []).slice(0, 30),
+      shock_history: context.coverage?.shock_history,
+      remedy_history: context.coverage?.remedy_history,
+      gold_history: context.coverage?.gold_history,
+    },
+    currencies: (context.currencies || []).slice(0, 60),
+    accepted_events: (context.accepted_events || []).slice(0, 20),
+    recent_events: (context.recent_events || []).slice(0, 20),
+    active_policies: (context.active_policies || []).slice(0, 25),
+    policy_history: (context.policy_history || []).slice(0, 30),
+    active_economic_pressures: (context.active_economic_pressures || []).slice(0, 20),
+    recent_analysis: (context.recent_analysis || []).slice(0, 20),
+    recent_rate_history: (context.recent_rate_history || []).slice(0, 20),
+    current_world: String(context.current_world || "").slice(0, 1200),
+  };
   const prompt = `คุณคือคณะนักวิเคราะห์ภาพรวมของระบบ RP-BANK ให้ทำรายงานวิเคราะห์ย้อนหลังจากข้อความทุกชุดตั้งแต่ข้อความเก่าสุดที่ระบบกู้คืนได้จนถึงล่าสุด ครอบคลุมทุกห้อง/หมวดที่ผู้ดูแลตั้งค่า watch ไว้ รวมถึงกระทู้ที่บอตเข้าถึงได้ และบัญชีประวัติทางเศรษฐกิจ/นโยบายทุกชุดที่แนบมา ข้อความทุกช่วงผ่านการอ่าน/คัดกรองด้วย AI และสกัดประเด็นตามลำดับเวลาแล้ว ส่วนเอกสารสังเคราะห์ต้องครอบคลุมทุกช่วง ห้ามเลือกเฉพาะเหตุการณ์ใหม่หรือเฉพาะรอบล่าสุด ห้ามอ้างว่าข้อมูลที่กู้คืนไม่ได้มีอยู่จริง ห้ามนำผลย้อนหลังไปปรับอัตราซ้ำ และห้ามแต่งข้อเท็จจริง
 
 รายงานต้องครอบคลุม: (1) พัฒนาการตั้งแต่ข้อความแรก (2) ลำดับเหตุการณ์ตลอดช่วงเวลา ไม่ละเว้นช่วงต้น (3) นโยบาย/กฎหมาย/ประกาศและการเปลี่ยนสถานะ (4) เศรษฐกิจ การค้า การเงิน อัตราแลกเปลี่ยน ทองคำ และผลกระทบทุกประเทศ/สกุลเงิน (5) ความเชื่อมโยงระหว่างข้อความ เหตุการณ์ นโยบาย และบัญชีการเงิน (6) เหตุการณ์ซ้ำ/ข้อความขัดแย้ง/ช่องว่างหลักฐาน (7) สถานการณ์ที่ยังดำเนินอยู่ (8) ข้อเสนอแนะเพื่อการวิเคราะห์รอบถัดไป
 
-สถานะระบบปัจจุบัน (ข้อมูลประกอบ ไม่ใช่เหตุการณ์ใหม่):\n${JSON.stringify(context).slice(0, 22000)}
+สถานะระบบปัจจุบัน (ข้อมูลประกอบ ไม่ใช่เหตุการณ์ใหม่):\n${JSON.stringify(promptContext).slice(0, 7000)}
 
 สังเคราะห์จากประวัติทุกช่วง:\n${documents.join("\n\n")}
 
 ตอบ JSON: {"overview":"ภาพรวมทั้งหมด", "timeline":["เหตุการณ์ตามลำดับเวลา"], "policies":["นโยบายและสถานะ"], "countries":["ประเทศ/สกุลเงินและผลกระทบ"], "cross_system":["ความเชื่อมโยงข้ามระบบ/ประเทศ"], "ongoing":["ประเด็นที่ยังดำเนินอยู่"], "data_gaps":["ข้อจำกัดหรือข้อมูลที่ขัดแย้ง"], "recommendations":["ข้อเสนอแนะ"]}`;
   const result = await askAI(prompt, true,
     value => !!value && typeof value.overview === "string" && Array.isArray(value.timeline) && Array.isArray(value.policies) && Array.isArray(value.countries),
-    "รายงานวิเคราะห์ย้อนหลังทั้งระบบ", AI_OPTS_NORMAL);
+    "รายงานวิเคราะห์ย้อนหลังทั้งระบบ", HISTORY_FINAL_OPTIONS);
   if (lockToken) await renewSystemLock("historical-review", lockToken, 10);
   const section = (title, rows) => `## ${title}\n${(Array.isArray(rows) ? rows : []).map(x => `- ${String(x)}`).join("\n") || "- ไม่มีข้อมูลเพียงพอ"}`;
   const report = [

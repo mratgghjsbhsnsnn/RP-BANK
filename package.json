@@ -1,6 +1,6 @@
 {
   "name": "rp-bank-bot",
-  "version": "3.4.3",
+  "version": "3.4.4",
   "type": "module",
   "scripts": {
     "start": "node index.js",
@@ -19,7 +19,7 @@
     "test:urgent": "node test-urgent-analysis.js",
     "test:chat": "node test-chat-capture.js",
     "test:auto": "node test-auto-channels.js",
-    "test:history": "node test-d1-batching.js && node test-full-history-review.js",
+    "test:history": "node test-d1-batching.js && node test-full-history-review.js && node test-history-ai-adaptive.js",
     "test:d1-batching": "node test-d1-batching.js",
     "test:reanalyze-dispatch": "node test-reanalyze-dispatch.js"
   },
