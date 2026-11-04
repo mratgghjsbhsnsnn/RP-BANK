@@ -35,7 +35,7 @@
 - ประเทศต้องกดยอมรับแยกกัน; ผลโดยตรงปรับเฉพาะสกุลเงินของผู้ยอมรับ และผลข้ามประเทศจะเข้ารอบวิเคราะห์ 2 ชั่วโมงถัดไป
 - AI รวมการยอมรับที่มี Global Event ID เดียวกันเป็นเหตุการณ์เดียว ป้องกันการนับซ้ำและไม่นำผลตรงไปปรับสกุลต้นทางซ้ำ พร้อมพิจารณาผลทางอ้อมตามความเชื่อมโยงทางเศรษฐกิจ
 - เพิ่มตาราง `global_event_library`, `global_event_catalog_usage`, `global_event_occurrences` และคอลัมน์ `awb_events.global_event_id` โดย migration แบบเพิ่มคอลัมน์/ตาราง ไม่ลบประวัติเดิม
-- Seed คลังด้วย batch 16 รายการ (96 bindings/statement) ต่ำกว่าขีดจำกัด Cloudflare D1 100 bound parameters/query
+- Seed คลังด้วย batch 15 รายการ (90 bindings/statement) โดยเว้นระยะจากขีดจำกัด Cloudflare D1 100 bound parameters/query
 - ไม่ต้องเพิ่ม Environment Variable หรือเปลี่ยน API Key
 
 ## อัปเดต v2.8.6: คิว 2 ชั่วโมงแบบจำกัดขนาด

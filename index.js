@@ -24,6 +24,7 @@ import * as insights from "./insights.js";
 import { autocomplete as acHandler, multiOpt } from "./targets.js";
 import { reserveGeneratedEvent, releaseGeneratedEvent, ensureGlobalEventOccurrence, seedGlobalEventLibrary } from "./event-catalog.js";
 import { groupAcceptedGlobalEvents, sourceEventIdsForCurrency, selectGlobalEventRecipients } from "./global-event-library.js";
+import { chunkD1Rows } from "./d1-batching.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
 const CONTRACT_TEXT = `**สัญญารับรองอัตราแลกเปลี่ยนสำหรับการโรลเพลย์ · ธนาคารโลกอนิจิน (AWB)**
 คู่สัญญา: เจ้าของสกุลเงิน และ AWB
@@ -108,8 +109,7 @@ function noteMember(u, dn) {
 async function flush() {
   const rs = buf.splice(0), ms = mbuf.splice(0), rr = rbuf.splice(0);
   try {
-    for (let k = 0; k < rs.length; k += 16) {
-      const part = rs.slice(k, k + 16);
+    for (const part of chunkD1Rows(rs, 7)) {
       await q(`insert into events (channel,author,content,author_id,msg_id,ref_id,created_at) values ${part.map(() => "(?,?,?,?,?,?,?)").join(",")}`,
         part.flatMap(r => r.slice(0, 6).concat(r[8] || null)));
     }
@@ -118,16 +118,14 @@ async function flush() {
   // This archive is the source for complete retrospective AI review.
   try {
     const archiveRows = rs.filter(r => r[4] && r[8]).map(r => [r[4], r[6] || null, r[7] || null, r[0], r[1], r[3] || null, r[2], r[5] || null, r[9] || "", r[8], "live"]);
-    for (let k = 0; k < archiveRows.length; k += 35) {
-      const part = archiveRows.slice(k, k + 35);
+    for (const part of chunkD1Rows(archiveRows, 11)) {
       await q(`insert into historical_messages (message_id,guild_id,channel_id,channel,author,author_id,content,ref_id,reaction_summary,created_at,source)
         values ${part.map(() => "(?,?,?,?,?,?,?,?,?,?,?)").join(",")}
         on conflict(message_id) do update set content=excluded.content,ref_id=excluded.ref_id,reaction_summary=excluded.reaction_summary`, part.flat());
     }
   } catch (e) { console.error("archive live messages:", e.message); }
   try {
-    for (let k = 0; k < ms.length; k += 25) {
-      const part = ms.slice(k, k + 25);
+    for (const part of chunkD1Rows(ms, 4)) {
       await q(`insert into members (user_id,username,display_name,mention) values ${part.map(() => "(?,?,?,?)").join(",")} on conflict(user_id) do update set username=excluded.username, display_name=excluded.display_name, updated_at=datetime('now')`, part.flat());
     }
   } catch (e) { console.error("flush members:", e.message); }
@@ -136,9 +134,12 @@ async function flush() {
     while (k < rr.length) {
       const t = rr[k][0]; let j = k;
       while (j < rr.length && rr[j][0] === t && j - k < 30) j++;
-      const part = rr.slice(k, j);
-      if (t === 1) await q(`insert or ignore into reactions (msg_id,user_id,emoji) values ${part.map(() => "(?,?,?)").join(",")}`, part.flatMap(x => x.slice(1)));
-      else await q(part.map(x => `delete from reactions where msg_id=${sq(x[1])} and user_id=${sq(x[2])} and emoji=${sq(x[3])};`).join("\n"));
+      const group = rr.slice(k, j);
+      if (t === 1) {
+        for (const part of chunkD1Rows(group, 3)) {
+          await q(`insert or ignore into reactions (msg_id,user_id,emoji) values ${part.map(() => "(?,?,?)").join(",")}`, part.flatMap(x => x.slice(1)));
+        }
+      } else await q(group.map(x => `delete from reactions where msg_id=${sq(x[1])} and user_id=${sq(x[2])} and emoji=${sq(x[3])};`).join("\n"));
       k = j;
     }
   } catch (e) { console.error("flush reactions:", e.message); rbuf = rr.concat(rbuf).slice(-2000); }
@@ -2269,6 +2270,16 @@ bot.once(Events.ClientReady, async () => {
     const seededEvents = await seedGlobalEventLibrary();
     console.log(`คลังเหตุการณ์โลกพร้อมใช้งาน ${seededEvents} รายการ`);
     await migrateLegacyGuildSettings();
+    // A prior scan may have paused on the old oversized INSERT. Resume it once after deploy;
+    // the per-channel cursor is only advanced after all idempotent message batches are stored.
+    const [activeReview] = await q("select id from history_reviews where status='running' order by id desc limit 1");
+    if (!activeReview) {
+      const [pausedReview] = await q("select id from history_reviews where status='paused' order by id desc limit 1");
+      if (pausedReview?.id) {
+        await q("update history_reviews set status='running',error=null,updated_at=datetime('now') where id=?", [pausedReview.id]);
+        console.log(`[RP-BANK] Resuming paused full-history review #${pausedReview.id}`);
+      }
+    }
   } catch (e) { console.error("เตรียมฐานข้อมูล/ย้ายค่าตั้งค่า Server ไม่สำเร็จ:", e.message); }
 
   for (const guild of bot.guilds.cache.values()) await setupGuild(guild);
@@ -2380,8 +2391,7 @@ function historyMessageText(m) {
 
 async function insertHistoricalMessages(records, source = "backfill") {
   const filtered = records.filter(r => r?.message_id && r?.created_at && String(r.content || "").trim());
-  for (let k = 0; k < filtered.length; k += 35) {
-    const part = filtered.slice(k, k + 35);
+  for (const part of chunkD1Rows(filtered, 11)) {
     const values = part.map(() => "(?,?,?,?,?,?,?,?,?,?,?)").join(",");
     const params = part.flatMap(r => [r.message_id, r.guild_id || null, r.channel_id || null,
       r.channel || "?", r.author || "?", r.author_id || null, r.content, r.ref_id || null,
@@ -2470,8 +2480,7 @@ export async function startFullHistoryReview(requestedBy, guildId) {
   await q("insert into history_reviews (status,phase,requested_by,guild_id,channels_total,messages_total) values ('running','scanning',?,?,?,(select count(*) from historical_messages))",
     [String(requestedBy || ""), String(guildId || ""), channels.length]);
   const [job] = await q("select * from history_reviews order by id desc limit 1");
-  for (let k = 0; k < channels.length; k += 35) {
-    const part = channels.slice(k, k + 35);
+  for (const part of chunkD1Rows(channels, 4)) {
     await q(`insert or ignore into history_review_channels (review_id,channel_id,guild_id,channel_name)
       values ${part.map(() => "(?,?,?,?)").join(",")}`,
       part.flatMap(c => [job.id, c.id, c.guild_id, c.name]));

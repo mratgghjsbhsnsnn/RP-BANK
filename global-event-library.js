@@ -45,8 +45,8 @@ export const GLOBAL_EVENT_LIBRARY = FAMILIES.flatMap(([category, prefix, directi
 });
 
 export const GLOBAL_EVENT_LIBRARY_SIZE = GLOBAL_EVENT_LIBRARY.length;
-// D1 allows at most 100 bound parameters per statement; each event seed row uses six.
-export const GLOBAL_EVENT_SEED_BATCH_SIZE = 16;
+// Reserve headroom under D1's 100 bound-parameter ceiling; each seed row uses six.
+export const GLOBAL_EVENT_SEED_BATCH_SIZE = 15;
 /**
  * Select a bounded, stable-but-rotating set of countries for one global event.
  * The occurrence ID changes every two-hour slot, so the same currencies are not

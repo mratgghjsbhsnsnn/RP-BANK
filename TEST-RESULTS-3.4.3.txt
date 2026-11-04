@@ -1,0 +1,10 @@
+RP-BANK v3.4.3 — Test results
+
+PASS: JavaScript syntax check for all root and scripts/*.js files (node --check)
+PASS: test-d1-batching.js — safe bind count, row order/count preservation, invalid input handling, and history call-site coverage
+PASS: test-full-history-review.js — full-history review behavior and D1-safe batching assertions
+PASS: test-reanalyze.js — historical financial correction calculations
+PASS: test-reanalyze-dispatch.js — command dispatch and admin routes
+PASS: test-global-events.js — 270 concepts and safe D1 seeding batch size
+
+The tests above are local regression/syntax tests. This package was not deployed against the user's live Cloudflare D1 database or Discord server in this environment.

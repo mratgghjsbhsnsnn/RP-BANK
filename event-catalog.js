@@ -19,7 +19,7 @@ export async function seedGlobalEventLibrary() {
       seedReady = true;
       return Number(count.n);
     }
-    // 16 rows x 6 fields = 96 bindings, below Cloudflare D1 limit 100; seeding is restart-safe.
+    // 15 rows x 6 fields = 90 bindings, below Cloudflare D1 limit 100 with headroom; seeding is restart-safe.
     for (let start = 0; start < GLOBAL_EVENT_LIBRARY.length; start += GLOBAL_EVENT_SEED_BATCH_SIZE) {
       const batch = GLOBAL_EVENT_LIBRARY.slice(start, start + GLOBAL_EVENT_SEED_BATCH_SIZE);
       const values = batch.map(() => "(?,?,?,?,?,?,1,datetime('now'))").join(",");
