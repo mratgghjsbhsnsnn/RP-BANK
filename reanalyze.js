@@ -59,9 +59,19 @@ export async function reanalyzeHistory(q, opts = {}) {
   const dryRun = opts.dryRun !== false;
 
   // Idempotency: skip run_ids already processed in a prior (non-dry) reanalysis.
-  const markerRow = await q("select v from meta where k=?", [REANALYZE_MARKER_KEY]).catch(() => []);
-  const marker = parseJSON(markerRow?.[0]?.v || "null", { processed_run_ids: [] });
-  const processed = new Set(Array.isArray(marker.processed_run_ids) ? marker.processed_run_ids : []);
+  // Do not swallow marker-read failures: this marker is the duplicate-apply
+  // guard. If D1 cannot be read, fail closed instead of risking a second apply.
+  const markerRow = await q("select v from meta where k=?", [REANALYZE_MARKER_KEY]);
+  // A missing row is represented as JSON `null`. JSON.parse("null") succeeds
+  // and returns null (it does not use parseJSON's fallback), so normalize the
+  // decoded value before reading any marker fields. Also tolerate old/corrupt
+  // marker values without losing the ability to run a fresh reanalysis.
+  const parsedMarker = parseJSON(markerRow?.[0]?.v ?? null, null);
+  const marker = parsedMarker && typeof parsedMarker === "object" && !Array.isArray(parsedMarker)
+    ? parsedMarker
+    : {};
+  const processedIds = Array.isArray(marker.processed_run_ids) ? marker.processed_run_ids : [];
+  const processed = new Set(processedIds.map(Number).filter(Number.isSafeInteger));
 
   const runs = await q(`select id, started_at, issues from analysis_runs
     where status in ('done','partial') and started_at >= ? order by id`, [since]);

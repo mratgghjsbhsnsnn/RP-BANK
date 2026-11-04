@@ -1,7 +1,7 @@
 // v3.4.0 Fix 3: retroactive reanalysis pure logic (no D1/network).
 // Run: node test-reanalyze.js
 import assert from "node:assert/strict";
-import { recomputeLogDelta } from "./reanalyze.js";
+import { recomputeLogDelta, reanalyzeHistory, REANALYZE_MARKER_KEY } from "./reanalyze.js";
 
 // A historical log row where a positive 6-phase recovery policy was scored ZERO
 // (old harsh caps) — economic_score=0, effect_pct=0, but proposed_effect_pct=+4.2.
@@ -46,4 +46,44 @@ assert.ok(Math.abs(evR.deltaPct) < 0.01, `non-policy event must not be corrected
 const posR2 = recomputeLogDelta(posLog, new Map([[1, positivePolicyIssue]]));
 assert.equal(posR2.deltaPct, posR.deltaPct, "recompute must be deterministic/idempotent");
 
+// Missing / null / malformed marker metadata must not crash the command.
+// This specifically covers the production failure:
+// Cannot read properties of null (reading 'processed_run_ids').
+async function runWithMarker(markerValue, markerExists = true) {
+  const calls = [];
+  const mockQ = async (sql, params = []) => {
+    calls.push({ sql, params });
+    if (sql.startsWith("select v from meta")) {
+      return markerExists ? [{ v: markerValue }] : [];
+    }
+    if (sql.includes("from analysis_runs")) {
+      return [{ id: 101, started_at: "2026-01-01 00:00:00", issues: "[]" }];
+    }
+    if (sql.includes("from analysis_log")) return [];
+    throw new Error(`Unexpected SQL in test: ${sql}`);
+  };
+  const result = await reanalyzeHistory(mockQ, { dryRun: true });
+  return { result, calls };
+}
+
+const missingMarker = await runWithMarker(undefined, false);
+assert.equal(missingMarker.result.scannedRuns, 1, "missing marker should process unmarked runs");
+assert.equal(missingMarker.result.dryRun, true);
+
+for (const value of [null, "null", "[]", "\"not-an-object\"", "{broken-json"]) {
+  const { result } = await runWithMarker(value);
+  assert.equal(result.scannedRuns, 1, `invalid marker value ${String(value)} should safely default to empty`);
+}
+
+const existingMarker = await runWithMarker(JSON.stringify({ processed_run_ids: [101, "102"] }));
+assert.equal(existingMarker.result.scannedRuns, 0, "valid marker should still skip previously processed runs");
+assert.ok(existingMarker.calls[0].params.includes(REANALYZE_MARKER_KEY));
+
+await assert.rejects(
+  reanalyzeHistory(async () => { throw new Error("D1 marker read failed"); }, { dryRun: false }),
+  /D1 marker read failed/,
+  "marker read failure must stop processing rather than risk duplicate application",
+);
+
 console.log(`PASS reanalyze: positive delta=${posR.deltaPct.toFixed(3)}% negative=${negR.deltaPct.toFixed(3)}% event-correction=${evR.deltaPct.toFixed(3)}%`);
+console.log("PASS reanalyze marker: missing, null, malformed, legacy values, and fail-closed D1 reads handled safely");
