@@ -6,6 +6,7 @@ import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, anno
 import { ROUTES } from "./community.js";
 import { queueSync, deleteCurrencyRoles } from "./roles.js";
 import * as economy from "./economy.js";
+import { reanalyzeHistory } from "./reanalyze.js";
 
 const RESERVED = new Set(["USD", "XAU"]);
 const EDITABLE = new Set(["rp", "union"]);
@@ -113,6 +114,10 @@ export const commands = [
     .addSubcommand(s => s.setName("test").setDescription("ทดสอบการส่งข้อความไปยังช่องที่ผูกไว้")
       .addStringOption(o => o.setName("route").setDescription("หมวดระบบ").setRequired(true).addChoices(...ROUTES.map(r => ({ name: r.name, value: r.key }))))),
   new SlashCommandBuilder().setName("reconcile").setDescription("ประมวลผลบัญชีอัตราแลกเปลี่ยนจากประวัติทั้งหมดและซ่อมค่าปัจจุบัน (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
+  new SlashCommandBuilder().setName("reanalyze").setDescription("ย้อนวิเคราะห์นโยบาย/เหตุการณ์เก่าให้มีผลต่อค่าเงิน (v3.4.0) (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
+    .addStringOption(o => o.setName("since").setDescription("ย้อนหลังตั้งแต่วันที่ YYYY-MM-DD (เว้นว่าง = ทั้งหมด)").setRequired(false))
+    .addStringOption(o => o.setName("currency").setDescription("เฉพาะรหัสสกุลเงิน เช่น SPR (เว้นว่าง = ทุกสกุล)").setRequired(false))
+    .addBooleanOption(o => o.setName("dry_run").setDescription("แสดงตัวอย่างก่อนปรับจริง (ค่าเริ่มต้น true)").setRequired(false)),
   new SlashCommandBuilder().setName("resetrate").setDescription("รีเซ็ตอัตราเป็นค่าเริ่มต้นเมื่อสร้างสกุลเงิน (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
     .addStringOption(multiOpt(false, "สกุลเงินที่จะรีเซ็ต หลายสกุลได้ หรือ ALL (เว้นว่าง = ทุกสกุลเงิน)"))
     .addBooleanOption(o => o.setName("clear_history").setDescription("ลบประวัติหลังจุดเริ่มต้นของสกุลเงินด้วย (ค่าเริ่มต้น ไม่ลบ)"))
@@ -200,6 +205,23 @@ export async function handle(i, say, deps) {
     await routeMessage("logs", { content: `ผู้ดูแล ${uid} เรียกตรวจสอบบัญชีเศรษฐกิจ: ตรวจ ${result.checked} สกุล · ปรับ ${result.corrected} สกุล · กู้รายการ ${result.recoveredUnlogged} · shock คงค้าง ${result.activeShocks}/${result.totalShocks}` });
     return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("ตรวจสอบและปรับยอดบัญชีอัตราแลกเปลี่ยน")
       .setDescription(`ตรวจสอบสกุลเงินโรลเพลย์และสกุลเงินรวมทั้งหมด **${result.checked}** สกุล\nปรับอัตราที่ไม่ตรงกับรายการล่าสุดในประวัติ **${result.corrected}** สกุล\nไม่มีประวัติยืนยัน **${result.missingHistory}** สกุล (คงค่าปัจจุบันไว้ ไม่เดาค่าเริ่มต้น)\n\nประมวลผลประวัติ ${result.historyRowsRead} รายการ · ใช้ผลวิเคราะห์เป็นฐานสำรอง ${result.analysisAnchors || 0} สกุล · กู้คืนการเปลี่ยนแปลงที่ไม่มี snapshot ${result.recoveredUnlogged} รายการ · สร้างแรงกระทบจากเหตุการณ์ AWB ${result.eventsBackfilled} รายการ · จากผลวิเคราะห์ ${result.analysesBackfilled} รายการ\nแรงกระทบที่ยังทำงาน ${result.activeShocks}/${result.totalShocks} รายการ\n\nการซ่อมนี้ไม่เรียก AI ซ้ำ ไม่หักผลกระทบเดิมซ้ำ ไม่ลบประวัติ และไม่คืนค่าเงินสู่ค่าเริ่มต้น`)
+      .setFooter(foot()).setTimestamp()] });
+  }
+
+  if (n === "reanalyze") {
+    if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
+    const since = i.options.getString("since") || undefined;
+    const currency = i.options.getString("currency") || undefined;
+    const dryRun = i.options.getBoolean("dry_run") !== false; // default true = preview
+    await say(`กำลังย้อนวิเคราะห์${dryRun ? " (แบบแสดงตัวอย่าง ไม่ปรับจริง)" : ""}${since ? ` ตั้งแต่ ${since}` : " ทั้งหมด"}${currency ? ` · ${currency}` : ""} …`);
+    const result = await reanalyzeHistory(q, { since, currency, dryRun });
+    if (result.applied) await deps.refreshMarket?.();
+    const corrLines = Object.keys(result.corrections).length
+      ? Object.entries(result.corrections).map(([c, p]) => `**${c}** · ${p >= 0 ? "+" : ""}${p.toFixed(2)}%`).join("\n")
+      : "ไม่พบความแตกต่างที่มีนัยสำคัญ (นโยบายเก่าได้รับผลกระทบครบถ้วนอยู่แล้ว หรือไม่มีปัจจัยนโยบายในช่วงนั้น)";
+    await routeMessage("logs", { content: `ผู้ดูแล ${uid} เรียก /reanalyze: สแกน ${result.scannedRuns} รอบ / ${result.scannedLogs} รายการ (มีนโยบาย ${result.policyLogs || 0}) · แก้ไข ${Object.keys(result.corrections).length} สกุล · ${result.applied ? "ปรับจริงแล้ว (แบบค่อยเป็นค่อยไป)" : "dry-run"}` });
+    return say({ embeds: [new EmbedBuilder().setColor(dryRun ? COL.gold : COL.up).setTitle(dryRun ? "ตัวอย่างผลย้อนวิเคราะห์ (ยังไม่ปรับจริง)" : "ย้อนวิเคราะห์นโยบายเก่าแล้ว (ปรับแบบค่อยเป็นค่อยไป)")
+      .setDescription(`สแกนรอบวิเคราะห์ **${result.scannedRuns}** รอบ · รายการสกุลเงิน **${result.scannedLogs}** รายการ · พบรายการที่มีปัจจัยนโยบาย/ประกาศ **${result.policyLogs || 0}** รายการ\n\n**ค่าปรับสะสมที่คำนวณได้:**\n${corrLines}\n\n${result.applied ? "เฟสแรกถูกปรับทันที ส่วนที่เหลือถูกเก็บในคิวและจะปรับทีละเฟสทุกรอบวิเคราะห์ (restart ไม่หาย)" : dryRun ? "เรียกอีกครั้งด้วย `dry_run: false` เพื่อปรับจริง" : ""}\n\nไม่เรียก AI ไม่ลบประวัติ ไม่หักผลซ้ำ (มี marker ป้องกันการนับซ้ำ)`)
       .setFooter(foot()).setTimestamp()] });
   }
 

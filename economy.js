@@ -1,7 +1,8 @@
 // เครื่องยนต์บัญชีเศรษฐกิจต่อเนื่องของ AWB
 // แยกอัตรา spot ที่เกิดขึ้นแล้วออกจากแรงกดดันที่ยังค้าง และทำ migration แบบ idempotent
 import crypto from "crypto";
-import { q, pct, clamp } from "./lib.js";
+import { q, pct, clamp, sq } from "./lib.js";
+import { phaseCount } from "./phasing.js";
 
 export const SHOCK_DECAY = 0.84;
 export const SHOCK_HORIZON = 20;
@@ -24,7 +25,10 @@ function ageState(elapsed) {
 async function addShock({ code, title, detail = "", kind = "other", carryPct, initialPct = carryPct, sourceEventId = null,
   sourceRunId = null, issueId = null, originAt = null, elapsed = 0, key, refreshActive = false, lastRefreshRunId = sourceRunId }) {
   const carry = clampPct(carryPct);
-  if (!code || Math.abs(carry) < 0.035) return false;
+  // v3.4.0 Fix 1: floor lowered from 0.035 to 0.008 so policy/roll-driven shocks with
+  // moderate materiality are persisted instead of silently dropped. captureRunShocks
+  // still gates on persistence/weight/effect so tiny noise is not recorded.
+  if (!code || Math.abs(carry) < 0.008) return false;
   const state = ageState(elapsed);
   const inserted = await q(`insert into economic_shocks
     (fingerprint,code,issue_id,source_event_id,title,detail,kind,initial_pct,carry_pct,intensity,decay,rounds_left,active,source_run_id,origin_at,last_refresh_run_id)
@@ -83,7 +87,10 @@ export async function captureRunShocks(runId, issues = []) {
       const persistence = clamp(Number(f.persistence) || 0, 0, 1);
       const weight = clamp(Number(f.weight) || 0, 0, 1);
       const effect = Number(f.effect_pct) || 0;
-      if (persistence <= 0 || weight < 0.15 || Math.abs(effect) < 0.5) continue;
+      // v3.4.0 Fix 1: effect floor lowered from 0.5 to 0.15 so accepted policy/roll
+      // factors (whose materiality-scaled effect is moderate) still create carryover
+      // pressure. weight/persistence gates unchanged.
+      if (persistence <= 0 || weight < 0.15 || Math.abs(effect) < 0.15) continue;
       if (!affects(issue, row.code, row.kind)) continue;
       const title = String(issue.headline || issue.title || `ประเด็น #${id}`);
       const carryPct = effect * 0.10 * persistence * weight;
@@ -253,6 +260,40 @@ export async function reconcileEconomicState() {
   return { checked: currencies.length, corrected, missingHistory, recoveredUnlogged, analysisAnchors,
     eventsBackfilled, analysesBackfilled, activeShocks: Number(active?.n) || 0,
     totalShocks: Number(allShocks?.n) || 0, historyRowsRead: logs.length + events.length };
+}
+
+// v3.4.0 Fix 2: apply exactly one sub-phase of each pending phased rate adjustment
+// per analysis/cron tick. The per-tick step is recomputed from remaining_pct so
+// concurrent adjustments (which accumulate in the queue) are always split evenly.
+// Restart-safe: state lives in rate_phase_queue. Locked currencies are skipped.
+export async function applyPendingRatePhases() {
+  const pending = await q(`select q.code,q.remaining_pct,q.source_run_id,q.reason,coalesce(c.locked,0) as locked
+    from rate_phase_queue q left join currencies c on c.code=q.code`);
+  if (!pending.length) return { applied: 0, completed: 0, skipped: 0 };
+  const stmts = [];
+  let applied = 0, completed = 0, skipped = 0;
+  for (const row of pending) {
+    const remaining = Number(row.remaining_pct) || 0;
+    const code = sq(String(row.code));
+    if (Math.abs(remaining) < 0.001) { stmts.push(`delete from rate_phase_queue where code=${code};`); completed++; continue; }
+    if (Number(row.locked)) { skipped++; continue; }   // ผู้ดูแลระบบล็อกอัตราไว้: ค้างเฟสไว้ ไม่ลบ ไม่หัก
+    const n = phaseCount(remaining);                   // >= 2 (PHASE_MIN_DELTA_PCT floor ensures this)
+    const step = +(remaining / n).toFixed(4);
+    const newRemaining = +(remaining - step).toFixed(4);
+    const reason = sq(`ปรับอัตราแบบค่อยเป็นค่อยไป ${step >= 0 ? "+" : ""}${step.toFixed(2)}% (เหลืออีก ${Math.abs(newRemaining).toFixed(2)}% จากเป้าหมาย)${row.reason ? " · " + String(row.reason).slice(0, 120) : ""}`);
+    const detail = sq(JSON.stringify({ sev: "phased", phased: true, phase_step_pct: step,
+      phase_remaining_before: remaining, phase_remaining_after: newRemaining, phases_total: n,
+      source_run_id: Number(row.source_run_id) || null }));
+    stmts.push(
+      `update currencies set rate=cast(printf('%.8g', max(0.0, rate*(1+${step}/100.0))) as real) where code=${code} and locked=0 and rate>0;`,
+      `insert into rate_history (code,rate,forecast,reason,detail) select code,rate,rate,${reason},${detail} from currencies where code=${code};`
+    );
+    if (Math.abs(newRemaining) < 0.001) { stmts.push(`delete from rate_phase_queue where code=${code};`); completed++; }
+    else { stmts.push(`update rate_phase_queue set remaining_pct=${newRemaining}, updated_at=datetime('now') where code=${code};`); }
+    applied++;
+  }
+  if (stmts.length) await q(stmts.join("\n"));
+  return { applied, completed, skipped, pending: pending.length };
 }
 
 export async function getActiveShocks(code = null, limit = 100) {

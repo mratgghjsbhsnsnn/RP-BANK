@@ -667,6 +667,9 @@ async function processRun(run) {
     snapshotToId: Number(run.to_id) || 0, snapshotStartedAt: run.started_at || null, consumedEventIds: [],
     note: `กำลังจับภาพข้อมูลถึงรายการ #${Number(run.to_id) || 0}; ข้อมูลใหม่กว่านี้จะอยู่ในช่องรอรอบ #2` });
   await assertAnalysisLease();
+  // v3.4.0 Fix 2: advance any pending phased rate adjustment by one sub-phase this tick.
+  // Idempotent + restart-safe (state in rate_phase_queue). Locked currencies are skipped.
+  try { await economy.applyPendingRatePhases(); } catch (e) { console.warn("apply phased rate:", e?.message || e); }
   const all = await q("select code,name,country,rate,locked,coalesce(kind,'rp') as kind from currencies order by code");
   // Accepted owner events are separate from chat messages: the source rate is already changed,
   // but the event still needs one AI pass for its indirect effects on other countries.
@@ -932,6 +935,9 @@ async function processRun(run) {
           analysis: [Math.abs(base.ch) < 0.005 ? "การประเมินปัจจัยใหม่รอบนี้ไม่พบเหตุการณ์ใหม่ที่สร้างแรงเปลี่ยนแปลงโดยตรง อย่างไรก็ตาม อัตราเป้าหมายของสกุลเงินยังเปลี่ยนจากผลตกค้างของสถานการณ์ที่เกิดขึ้นก่อนหน้า จึงไม่ควรตีความว่าเป็นข่าวใหม่หรือผลโดยตรงที่เกิดซ้ำ" : base.analysis, carryNarrative].filter(Boolean).join("\n\n").slice(0, 900),
           factors: [...(base.factors || []), ...carryFactors]
         } : base;
+        // v3.4.0 Fix 2: large news-driven moves (base.ch) are phased over several ticks;
+        // carryover pressure and this-tick remedy recovery apply immediately.
+        if (!d.zero && Math.abs(Number(base.ch)) >= 0.5) d.phaseNewsPct = Number(base.ch);
         const ap = applyRemedies(run.id, d, remedies);
         stmts.push(...rowSQL(run.id, c, ap.d), ...ap.sql, ...carryoverSQL(run.id, shocks, remedies));
       }

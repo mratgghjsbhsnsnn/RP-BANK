@@ -156,6 +156,19 @@ export const SCHEMA = [
      created_at text default (datetime('now')),
      primary key(run_id, shock_id)
    );`,
+  // v3.4.0 Fix 2: pending phased rate adjustments. One row per currency; a restart
+  // resumes from here so a large target delta is never lost. Applied one phase per
+  // analysis/cron tick by economy.applyPendingRatePhases() (which recomputes the
+  // per-tick step from remaining_pct, so concurrent adjustments simply accumulate).
+  `create table if not exists rate_phase_queue (
+     code text primary key,
+     remaining_pct real not null,
+     target_pct real default 0,
+     source_run_id integer,
+     reason text,
+     created_at text default (datetime('now')),
+     updated_at text default (datetime('now'))
+   );`,
   // ช่องทาง Discord ที่ผูกกับหมวดการทำงานของธนาคาร
   `create table if not exists channel_routes (
      route_key text primary key,

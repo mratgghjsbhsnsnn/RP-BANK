@@ -1,6 +1,7 @@
 // ตัวช่วยที่ใช้ร่วมกันระหว่าง index.js และโมดูลอื่น (ฐานข้อมูล D1 กราฟ AI และการคำนวณอัตรา)
 import { AsyncLocalStorage } from "node:async_hooks";
 import { applyEconomicMateriality } from "./economic-scoring.js";
+import { planPhase } from "./phasing.js";
 import { createAIFallback, getAIProviderOrder } from "./ai-fallback.js";
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, PermissionFlagsBits } from "discord.js";
 
@@ -421,12 +422,23 @@ function decide(c, x, issues = [], acceptedEvents = []) {
 // เขียน log ก่อนและใช้ค่า new_rate จาก analysis_log เป็นแหล่งเดียวสำหรับการปรับจริง/กู้คืน
 function rowSQL(runId, c, d) {
   const C = sq(c.code), R = runId;
-  const nr = d.zero ? "0.0" : `cast(printf('%.8g', max(0.0, rate*(1+${d.ch}/100.0))) as real)`;
-  const detail = sq(JSON.stringify({ sev: d.sev, conf: d.conf, ch: d.ch, owner: !!d.owner,
-    economic_score: d.economic_score ?? null, analysis: String(d.analysis || "").slice(0, 900),
+  // v3.4.0 Fix 2: large news-driven deltas are phased. Carryover pressure and remedy
+  // recovery (= d.ch - phaseNewsPct) apply immediately this tick; the news component
+  // is split into uniform sub-phases whose remainder is persisted in rate_phase_queue
+  // so a restart never loses it. d.phaseNewsPct is optional (union/older callers omit
+  // it -> behaviour unchanged, full delta applied in one tick).
+  const phase = !d.zero && Number.isFinite(Number(d.phaseNewsPct)) ? planPhase(Number(d.phaseNewsPct)) : null;
+  const chImmediate = phase
+    ? +(Number(d.ch) - Number(d.phaseNewsPct) + phase.immediatePct).toFixed(4)
+    : Number(d.ch);
+  const nr = d.zero ? "0.0" : `cast(printf('%.8g', max(0.0, rate*(1+${chImmediate}/100.0))) as real)`;
+  const detail = sq(JSON.stringify({ sev: d.sev, conf: d.conf, ch: d.ch, ch_immediate: chImmediate,
+    owner: !!d.owner, economic_score: d.economic_score ?? null,
+    phased: !!phase, phases_total: phase ? phase.phasesTotal : null, phase_remaining_pct: phase ? phase.remainingPct : null,
+    analysis: String(d.analysis || "").slice(0, 900),
     outlook: String(d.outlook || "").slice(0, 220), factors: d.factors }));
-  const logSQL = `insert or ignore into analysis_log (run_id,code,old_rate,change_pct,new_rate,severity,confidence,reason,factors) select ${R},code,rate,${d.ch},${nr},${sq(d.sev)},${d.conf},${sq(d.reason)},${detail} from currencies where code=${C} and locked=0 and rate>0;`;
-  return [
+  const logSQL = `insert or ignore into analysis_log (run_id,code,old_rate,change_pct,new_rate,severity,confidence,reason,factors) select ${R},code,rate,${chImmediate},${nr},${sq(d.sev)},${d.conf},${sq(d.reason)},${detail} from currencies where code=${C} and locked=0 and rate>0;`;
+  const stmts = [
     logSQL,
     `update currencies set rate=(select new_rate from analysis_log where run_id=${R} and code=${C})
       where code=${C} and locked=0 and exists (select 1 from analysis_log where run_id=${R} and code=${C});`,
@@ -435,6 +447,15 @@ function rowSQL(runId, c, d) {
       where run_id=${R} and code=${C}
       and not exists (select 1 from rate_history h where h.run_id=${R} and h.code=${C});`
   ];
+  if (phase && Math.abs(phase.remainingPct) >= 0.001) {
+    stmts.push(`insert into rate_phase_queue (code,remaining_pct,target_pct,source_run_id,reason)
+      values (${C},${phase.remainingPct},${phase.targetPct},${R},${sq(String(d.reason || "").slice(0, 200))})
+      on conflict(code) do update set
+        remaining_pct=rate_phase_queue.remaining_pct+excluded.remaining_pct,
+        target_pct=rate_phase_queue.target_pct+excluded.target_pct,
+        source_run_id=excluded.source_run_id, reason=excluded.reason, updated_at=datetime('now');`);
+  }
+  return stmts;
 }
 
 

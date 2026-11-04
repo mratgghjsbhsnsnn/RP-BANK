@@ -153,6 +153,23 @@ function inferChannel(issue, factor, text) {
   return 'none';
 }
 
+// v3.4.0 (Fix 1): every ACCEPTED policy announcement / proclamation / dice-roll result
+// must produce a NONZERO exchange-rate impact (sign preserved from the AI factor,
+// magnitude moderate — proportional to the economic score, never zero, never huge).
+// Generic aspirational "promotion" prose is still discounted in scoreEconomicMateriality
+// (test-policy / test-economic-scoring constraints), but once an issue is accepted into
+// the run and the AI attributes a signed effect to it, the floor below guarantees it
+// moves the spot rate instead of being multiplied down to ~0 by the old harsh caps.
+export const POLICY_IMPACT_FLOOR = 0.10;
+const POLICY_ROLL_KINDS = new Set(["policy", "roll", "proclamation", "announcement", "decree", "edict"]);
+export function isPolicyRollIssue(issue = {}) {
+  if (!issue || typeof issue !== "object") return false;
+  if (POLICY_ROLL_KINDS.has(String(issue.kind || "").toLowerCase())) return true;
+  if (String(issue.policy_type || "").trim() && String(issue.policy_type || "").toLowerCase() !== "none") return true;
+  if (issue.roll_result != null || issue.dice_roll != null || issue.roll_value != null) return true;
+  return false;
+}
+
 /** Returns a 0..1 score for the amount of an AI-proposed FX move justified by real economic transmission. */
 export function scoreEconomicMateriality(issue = {}, factor = {}) {
   // Only source material counts as evidence; model-generated factor labels are not evidence.
@@ -233,11 +250,19 @@ export function applyEconomicMateriality(changePct, factors = [], issues = [], a
     const issue = byId.get(Number(f.issue_id)) || byEventId.get(Number(f.source_event_id)) || {};
     const materiality = scoreEconomicMateriality(issue, f);
     const proposedEffect = Number(f.effect_pct) || 0;
+    // v3.4.0 Fix 1: accepted policy/roll/proclamation items get a nonzero effective
+    // materiality floor so their signed AI proposal always moves the spot rate.
+    // Raw materiality (economic_score) is kept for audit; the floor only scales impact.
+    const policyRoll = isPolicyRollIssue(issue);
+    const effScore = policyRoll ? Math.max(materiality.score, POLICY_IMPACT_FLOOR) : materiality.score;
     return { ...f, proposed_effect_pct: Number(proposedEffect.toFixed(4)),
-      effect_pct: Number((proposedEffect * materiality.score).toFixed(4)),
-      economic_score: Number((materiality.score * 100).toFixed(1)), economic_stage: materiality.stage,
+      effect_pct: Number((proposedEffect * effScore).toFixed(4)),
+      economic_score: Number((materiality.score * 100).toFixed(1)),
+      economic_effective_score: Number((effScore * 100).toFixed(1)),
+      economic_policy_roll: policyRoll,
+      economic_stage: materiality.stage,
       economic_scale: materiality.scale, economic_flow: materiality.flow, economic_channel: materiality.channel,
-      economic_scope: materiality.scope, economic_basis: materiality.reason, _score: materiality.score };
+      economic_scope: materiality.scope, economic_basis: materiality.reason, _score: effScore };
   });
   const weighted = scored.map(f => ({ weight: Math.max(0.05, Math.abs(Number(f.proposed_effect_pct) || 0) * Math.max(0.05, Number(f.weight) || 0.05)), score: f._score }));
   const denominator = weighted.reduce((n, x) => n + x.weight, 0) || 1;
