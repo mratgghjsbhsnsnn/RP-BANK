@@ -1,0 +1,16 @@
+RP-BANK v3.4.1 — Full-History AI Retrospective Analysis
+
+Verification performed in the build environment:
+- JavaScript syntax check: all project *.js and scripts/*.js passed.
+- 12 targeted/related test files passed, including the new full-history review and the earlier reanalyze-marker regression tests.
+- SQLite smoke checks passed for new historical-review tables/indexes, chronological cursor selection, and idempotent chunk insertion.
+
+Environment limitation:
+- test-chart-url.js, test-chat-capture.js, and test-policy.js were not run because the build environment has an incomplete local discord.js installation. Install dependencies with `npm ci` before deployment/testing.
+
+Scope and recovery limitations:
+- Backfill starts at the oldest message Discord still makes accessible in channels/categories configured under /watch across connected servers, plus accessible active/archived threads.
+- Deleted messages/channels, channels not watched, and private/archive threads the bot cannot access cannot be recovered.
+- Ordinary bot-authored messages are included only when READ_BOTS=true; RP-BANK's own messages are excluded to avoid feedback/replay.
+- Attachment names are recorded; attachment file contents are not extracted.
+- The historical report is read-only and does not re-apply FX changes.

@@ -397,6 +397,73 @@ export const SCHEMA = [
      primary key(event_key,country_key)
    );`,
   `create index if not exists ix_event_catalog_usage_country on event_catalog_usage(country_key,use_count);`,
+  // Permanent message archive used by full AI retrospective analysis. Unlike `events`,
+  // rows here are never purged after the ordinary analysis queue consumes them.
+  `create table if not exists historical_messages (
+     message_id text primary key,
+     guild_id text,
+     channel_id text,
+     channel text,
+     author text,
+     author_id text,
+     content text not null,
+     ref_id text,
+     reaction_summary text,
+     created_at text not null,
+     source text not null default 'live',
+     archived_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_historical_messages_time on historical_messages(created_at,message_id);`,
+  `create index if not exists ix_historical_messages_channel on historical_messages(channel_id,created_at,message_id);`,
+  // Durable, resumable whole-history AI review. Channel cursors and analysis cursors
+  // are persisted so large Discord histories continue after process restarts.
+  `create table if not exists history_reviews (
+     id integer primary key autoincrement,
+     status text not null default 'running',
+     phase text not null default 'scanning',
+     requested_by text,
+     guild_id text,
+     channels_total integer not null default 0,
+     channels_done integer not null default 0,
+     channels_failed integer not null default 0,
+     messages_total integer not null default 0,
+     analyzed_messages integer not null default 0,
+     cursor_created_at text,
+     cursor_message_id text,
+     final_report text,
+     error text,
+     started_at text default (datetime('now')),
+     updated_at text default (datetime('now')),
+     finished_at text
+   );`,
+  `create index if not exists ix_history_reviews_status on history_reviews(status,id);`,
+  `create table if not exists history_review_channels (
+     review_id integer not null,
+     channel_id text not null,
+     guild_id text,
+     channel_name text,
+     before_id text,
+     done integer not null default 0,
+     failed integer not null default 0,
+     scanned_messages integer not null default 0,
+     error text,
+     updated_at text default (datetime('now')),
+     primary key(review_id,channel_id)
+   );`,
+  `create index if not exists ix_history_review_channels_pending on history_review_channels(review_id,done,failed);`,
+  `create table if not exists history_review_chunks (
+     review_id integer not null,
+     chunk_no integer not null,
+     message_count integer not null default 0,
+     from_created_at text,
+     to_created_at text,
+     cursor_message_id text,
+     summary text,
+     issues_json text not null default '[]',
+     created_at text default (datetime('now')),
+     primary key(review_id,chunk_no)
+   );`,
+  `create unique index if not exists ux_history_review_chunks_cursor on history_review_chunks(review_id,cursor_message_id);`,
   // Shared world incidents: one canonical occurrence per two-hour slot, reused by country offers.
   `create table if not exists global_event_library (
      event_key text primary key,

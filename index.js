@@ -110,9 +110,21 @@ async function flush() {
   try {
     for (let k = 0; k < rs.length; k += 16) {
       const part = rs.slice(k, k + 16);
-      await q(`insert into events (channel,author,content,author_id,msg_id,ref_id) values ${part.map(() => "(?,?,?,?,?,?)").join(",")}`, part.flat());
+      await q(`insert into events (channel,author,content,author_id,msg_id,ref_id,created_at) values ${part.map(() => "(?,?,?,?,?,?,?)").join(",")}`,
+        part.flatMap(r => r.slice(0, 6).concat(r[8] || null)));
     }
   } catch (e) { console.error("flush events:", e.message); buf = rs.concat(buf).slice(-2000); }
+  // Persist every live watched message independently of the short-lived analysis queue.
+  // This archive is the source for complete retrospective AI review.
+  try {
+    const archiveRows = rs.filter(r => r[4] && r[8]).map(r => [r[4], r[6] || null, r[7] || null, r[0], r[1], r[3] || null, r[2], r[5] || null, r[9] || "", r[8], "live"]);
+    for (let k = 0; k < archiveRows.length; k += 35) {
+      const part = archiveRows.slice(k, k + 35);
+      await q(`insert into historical_messages (message_id,guild_id,channel_id,channel,author,author_id,content,ref_id,reaction_summary,created_at,source)
+        values ${part.map(() => "(?,?,?,?,?,?,?,?,?,?,?)").join(",")}
+        on conflict(message_id) do update set content=excluded.content,ref_id=excluded.ref_id,reaction_summary=excluded.reaction_summary`, part.flat());
+    }
+  } catch (e) { console.error("archive live messages:", e.message); }
   try {
     for (let k = 0; k < ms.length; k += 25) {
       const part = ms.slice(k, k + 25);
@@ -1668,7 +1680,7 @@ const commands = [
   ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands, ...community.commands, ...autos.commands, ...panels.commands, ...insights.commands,
 ].map(c => c.setDMPermission(false));
 
-const ADMIN_CMDS = new Set(["roles", "channels", "request-admin", "support-admin", "feedback-admin", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "event", "watch", "rep", "contract", "auto", "broadcast", "market-panel", "service-panel"]);
+const ADMIN_CMDS = new Set(["roles", "channels", "request-admin", "support-admin", "feedback-admin", "reconcile", "reanalyze", "reanalyze-status", "reanalyze-impact", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "event", "watch", "rep", "contract", "auto", "broadcast", "market-panel", "service-panel"]);
 // คำสั่งที่ควรตอบกลับแบบส่วนตัว: ข้อมูลบัญชี/คำร้อง/การตั้งค่าส่วนบุคคล
 // และคำสั่งผู้ดูแลที่เปลี่ยนข้อมูลหรือการตั้งค่าร่วมของระบบ/Server
 // คำสั่งอ่านข้อมูลทั่วไป (เช่น help, rules, rate, market, registry, history) ให้ตอบในช่องตามปกติ
@@ -1676,7 +1688,7 @@ const PRIVATE_CMDS = new Set([
   "mycurrency", "createcurrency", "editcurrency", "transfer", "alert", "notify", "situation",
   "request", "request-admin", "support", "support-admin", "feedback", "feedback-admin",
   "roles", "channels", "watch", "announce", "event", "rep", "contract", "auto", "broadcast",
-  "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal",
+  "reconcile", "reanalyze", "reanalyze-status", "reanalyze-impact", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal",
   "market-panel", "service-panel",
 ]);
 function isPrivateCommand(i) {
@@ -1717,6 +1729,7 @@ async function onCommand(i) {
     : { content: null, ...c, allowedMentions: { parse: [] } });
   try {
     const deps = { sendContract, noteMember, flush, rateEmbed, createOffer,
+      startFullHistoryReview, getFullHistoryReviewStatus,
       refreshMarket: () => autos.publishLiveRoutes(["rates", "market", "history"]) };
     for (const m of [panels, multi, gold, union, admin, roles, community, autos, insights]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "rules") {
@@ -2234,6 +2247,8 @@ bot.once(Events.ClientReady, async () => {
   for (const guild of pendingGuildSetup.values()) await setupGuild(guild);
   pendingGuildSetup.clear();
   guildSetupReady = true;
+  setTimeout(historyReviewWorkerTick, 3000).unref?.();
+  setInterval(historyReviewWorkerTick, HISTORY_REVIEW_INTERVAL_MS).unref?.();
 
   try {
     if ((await getMeta("economic_engine_reconciled_v6")) !== "1") {
@@ -2283,7 +2298,7 @@ function captureText(m) {
   const snaps = m.messageSnapshots?.values ? [...m.messageSnapshots.values()] : [];
   for (const snap of snaps) { const c = String(snap?.content || "").trim(); if (c) parts.push(`[ข้อความที่ส่งต่อ] ${c}`); }
   const files = m.attachments?.values ? [...m.attachments.values()].map(a => a.name).filter(Boolean) : [];
-  if (files.length && parts.length) parts.push(`[แนบไฟล์: ${files.slice(0, 5).join(", ")}]`);
+  if (files.length) parts.push(`[แนบไฟล์: ${files.slice(0, 8).join(", ")}]`);
   return parts.join("\n").slice(0, MAX_MESSAGE_CHARS);
 }
 bot.on(Events.MessageCreate, m => {
@@ -2298,11 +2313,408 @@ bot.on(Events.MessageCreate, m => {
   tracked.set(m.id, true);
   if (!m.webhookId) noteMember(m.author, m.member?.displayName);
   const authorLabel = m.member?.displayName || (m.webhookId ? `Webhook: ${m.author.username}` : m.author.username);
+  const reactionSummary = [...(m.reactions?.cache?.values?.() || [])]
+    .map(r => `${r.emoji?.name || r.emoji?.id || "reaction"}:${Number(r.count) || 0}`).join(", ");
   buf.push([(th ? m.channel.parent?.name : m.channel.name) || "?", authorLabel,
-    text, m.webhookId ? null : m.author.id, m.id, m.reference?.messageId || null]);
+    text, m.webhookId ? null : m.author.id, m.id, m.reference?.messageId || null,
+    m.guildId, m.channelId, m.createdAt?.toISOString?.() || new Date().toISOString(), reactionSummary]);
 });
 // Edited roleplay posts used to be lost: the stored text stayed as the first draft. An edit replaces the text
 // while the message is still unanalysed (queued in memory or already in D1); analysed rows are never replayed.
+// ================= การวิเคราะห์ย้อนหลังแบบเต็มตั้งแต่ข้อความแรก =================
+// This is a read-only AI review: it archives every message from watched Discord channels,
+// scans the full timeline in chronological batches, and never re-applies historical FX moves.
+let historyReviewTickRunning = false;
+const HISTORY_SCAN_PAGES_PER_TICK = 3;
+const HISTORY_ANALYSIS_BATCH_SIZE = 80;
+const HISTORY_REVIEW_INTERVAL_MS = 15_000;
+
+function historyMessageText(m) {
+  const parts = [];
+  const body = m.cleanContent?.trim();
+  if (body) parts.push(body);
+  if (m.webhookId || m.author?.bot) {
+    for (const e of m.embeds || []) {
+      const bits = [e.title, e.description, ...(e.fields || []).map(f => `${f.name}: ${f.value}`), e.footer?.text]
+        .map(x => String(x || "").trim()).filter(Boolean);
+      if (bits.length) parts.push(`[embed] ${bits.join(" | ")}`);
+    }
+  }
+  const snaps = m.messageSnapshots?.values ? [...m.messageSnapshots.values()] : [];
+  for (const snap of snaps) {
+    const content = String(snap?.content || "").trim();
+    if (content) parts.push(`[ข้อความที่ส่งต่อ] ${content}`);
+  }
+  const files = m.attachments?.values ? [...m.attachments.values()].map(a => a.name).filter(Boolean) : [];
+  if (files.length) parts.push(`[แนบไฟล์: ${files.slice(0, 8).join(", ")}]`);
+  return parts.join("\n").slice(0, MAX_MESSAGE_CHARS);
+}
+
+async function insertHistoricalMessages(records, source = "backfill") {
+  const filtered = records.filter(r => r?.message_id && r?.created_at && String(r.content || "").trim());
+  for (let k = 0; k < filtered.length; k += 35) {
+    const part = filtered.slice(k, k + 35);
+    const values = part.map(() => "(?,?,?,?,?,?,?,?,?,?,?)").join(",");
+    const params = part.flatMap(r => [r.message_id, r.guild_id || null, r.channel_id || null,
+      r.channel || "?", r.author || "?", r.author_id || null, r.content, r.ref_id || null,
+      r.reaction_summary || "", r.created_at, source]);
+    await q(`insert into historical_messages
+      (message_id,guild_id,channel_id,channel,author,author_id,content,ref_id,reaction_summary,created_at,source)
+      values ${values} on conflict(message_id) do update set guild_id=coalesce(excluded.guild_id,historical_messages.guild_id),
+        channel_id=coalesce(excluded.channel_id,historical_messages.channel_id),channel=excluded.channel,
+        author=excluded.author,author_id=coalesce(excluded.author_id,historical_messages.author_id),
+        content=excluded.content,ref_id=excluded.ref_id,reaction_summary=excluded.reaction_summary,
+        created_at=excluded.created_at,source=excluded.source`, params);
+  }
+  return filtered.length;
+}
+
+async function discoverHistoricalReviewChannels() {
+  const rules = await q("select id,kind,guild_id,mode from watch_channels order by guild_id,id");
+  const watched = rules.filter(r => r.mode === "watch");
+  const ignored = new Set(rules.filter(r => r.mode === "ignore").map(r => r.id));
+  const channels = new Map();
+  const excluded = channel => {
+    const ids = [channel?.id, channel?.parentId, channel?.parent?.id,
+      channel?.parent?.parentId].filter(Boolean);
+    return ids.some(id => ignored.has(id));
+  };
+  const add = channel => {
+    if (!channel?.id || !channel.guildId || excluded(channel) || typeof channel.messages?.fetch !== "function") return;
+    channels.set(channel.id, { id: channel.id, guild_id: channel.guildId,
+      name: channel.name || channel.id });
+  };
+  for (const item of watched) {
+    const selected = await bot.channels.fetch(item.id).catch(() => null);
+    if (!selected) {
+      // Keep inaccessible configured channels in the job so they are reported, not silently omitted.
+      channels.set(item.id, { id: item.id, guild_id: item.guild_id || null, name: item.id, inaccessible: true });
+      continue;
+    }
+    if (item.kind === "category" || selected.type === ChannelType.GuildCategory) {
+      const members = await selected.guild.channels.fetch().catch(() => selected.guild.channels.cache);
+      for (const ch of members.values()) if (ch.parentId === selected.id) add(ch);
+    } else add(selected);
+  }
+  // Read active and accessible archived threads under every watched parent. Discord permissions
+  // decide which private threads are visible; ignored channels/categories remain excluded.
+  for (const parent of [...channels.values()]) {
+    const channel = await bot.channels.fetch(parent.id).catch(() => null);
+    if (!channel?.threads) continue;
+    const active = await channel.threads.fetchActive?.().catch(() => null);
+    for (const thread of active?.threads?.values?.() || []) add(thread);
+    for (const type of ["public", "private"]) {
+      let before;
+      for (let page = 0; page < 20; page++) {
+        const options = { type, limit: 100 };
+        if (before) options.before = before;
+        const archived = await channel.threads.fetchArchived?.(options).catch(() => null);
+        const list = [...(archived?.threads?.values?.() || [])];
+        for (const thread of list) add(thread);
+        if (!archived?.hasMore || list.length < 100) break;
+        const oldest = list.reduce((a, b) => (a.archiveTimestamp || Infinity) < (b.archiveTimestamp || Infinity) ? a : b);
+        if (!oldest?.archiveTimestamp) break;
+        before = new Date(oldest.archiveTimestamp).toISOString();
+      }
+    }
+  }
+  return [...channels.values()];
+}
+
+export async function startFullHistoryReview(requestedBy, guildId) {
+  const active = (await q("select * from history_reviews where status='running' order by id desc limit 1"))[0];
+  if (active) return { job: active, existing: true };
+  const paused = (await q("select * from history_reviews where status='paused' order by id desc limit 1"))[0];
+  if (paused) {
+    await q("update history_reviews set status='running',error=null,updated_at=datetime('now') where id=?", [paused.id]);
+    setTimeout(historyReviewWorkerTick, 1000).unref?.();
+    return { job: { ...paused, status: "running" }, resumed: true };
+  }
+
+  await flush();
+  // Recover anything still present in the ordinary queue before it can be purged there.
+  await q(`insert into historical_messages
+    (message_id,channel,author,author_id,content,ref_id,created_at,source)
+    select msg_id,channel,author,author_id,content,ref_id,coalesce(strftime('%Y-%m-%dT%H:%M:%fZ',created_at),strftime('%Y-%m-%dT%H:%M:%fZ','now')),'existing_events'
+    from events where msg_id is not null and trim(coalesce(content,''))<>''
+    on conflict(message_id) do nothing`);
+  const channels = await discoverHistoricalReviewChannels();
+  await q("insert into history_reviews (status,phase,requested_by,guild_id,channels_total,messages_total) values ('running','scanning',?,?,?,(select count(*) from historical_messages))",
+    [String(requestedBy || ""), String(guildId || ""), channels.length]);
+  const [job] = await q("select * from history_reviews order by id desc limit 1");
+  for (let k = 0; k < channels.length; k += 35) {
+    const part = channels.slice(k, k + 35);
+    await q(`insert or ignore into history_review_channels (review_id,channel_id,guild_id,channel_name)
+      values ${part.map(() => "(?,?,?,?)").join(",")}`,
+      part.flatMap(c => [job.id, c.id, c.guild_id, c.name]));
+  }
+  setTimeout(historyReviewWorkerTick, 1000).unref?.();
+  return { job, channels: channels.length, resumed: false };
+}
+
+export async function getFullHistoryReviewStatus() {
+  const [job] = await q("select * from history_reviews order by id desc limit 1");
+  if (!job) return null;
+  const [channelState] = await q(`select count(*) as total,
+    sum(case when done=1 then 1 else 0 end) as done,
+    sum(case when failed=1 then 1 else 0 end) as failed
+    from history_review_channels where review_id=?`, [job.id]);
+  const [archive] = await q(`select count(*) as n,min(h.created_at) as oldest,max(h.created_at) as newest
+    from historical_messages h where h.channel_id is null or exists (
+      select 1 from history_review_channels c where c.review_id=? and c.channel_id=h.channel_id)`, [job.id]);
+  const [chunks] = await q("select count(*) as n from history_review_chunks where review_id=?", [job.id]);
+  return { ...job, channelState: channelState || {}, archive: archive || {}, chunks: Number(chunks?.n) || 0 };
+}
+
+async function scanHistoricalReviewPage(job) {
+  const [channelState] = await q(`select * from history_review_channels
+    where review_id=? and done=0 and failed=0 order by channel_id limit 1`, [job.id]);
+  if (!channelState) {
+    const [remaining] = await q("select count(*) as n from history_review_channels where review_id=? and done=0 and failed=0", [job.id]);
+    if (!Number(remaining?.n)) {
+      await q(`update history_reviews set phase='analyzing',messages_total=(
+      select count(*) from historical_messages h where h.channel_id is null or exists (
+        select 1 from history_review_channels c where c.review_id=? and c.channel_id=h.channel_id)
+      ),updated_at=datetime('now') where id=?`, [job.id, job.id]);
+    }
+    return;
+  }
+  const channel = await bot.channels.fetch(channelState.channel_id).catch(() => null);
+  if (!channel || typeof channel.messages?.fetch !== "function") {
+    await q("update history_review_channels set done=1,failed=1,error=?,updated_at=datetime('now') where review_id=? and channel_id=?",
+      ["ไม่พบช่องหรือบอตไม่มีสิทธิ์อ่านประวัติข้อความ", job.id, channelState.channel_id]);
+    await q("update history_reviews set channels_done=channels_done+1,channels_failed=channels_failed+1,updated_at=datetime('now') where id=?", [job.id]);
+    return;
+  }
+  let pages = 0;
+  while (pages < HISTORY_SCAN_PAGES_PER_TICK) {
+    const options = { limit: 100 };
+    if (channelState.before_id) options.before = channelState.before_id;
+    let batch;
+    try {
+      batch = await channel.messages.fetch(options);
+    } catch (error) {
+      const reason = String(error?.message || error).slice(0, 300);
+      await q("update history_review_channels set done=1,failed=1,error=?,updated_at=datetime('now') where review_id=? and channel_id=?",
+        [reason, job.id, channelState.channel_id]);
+      await q("update history_reviews set channels_done=channels_done+1,channels_failed=channels_failed+1,updated_at=datetime('now') where id=?", [job.id]);
+      return;
+    }
+    pages++;
+    if (!batch.size) {
+      await q("update history_review_channels set done=1,updated_at=datetime('now') where review_id=? and channel_id=?", [job.id, channel.id]);
+      await q("update history_reviews set channels_done=channels_done+1,updated_at=datetime('now') where id=?", [job.id]);
+      break;
+    }
+    const messages = [...batch.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+    const records = [];
+    for (const m of messages) {
+      if (!m.guildId || !m.author || m.author.id === bot.user.id) continue;
+      if (m.author.bot && !m.webhookId && E.READ_BOTS !== "true") continue;
+      const content = historyMessageText(m);
+      if (!content) continue;
+      const reactions = [...(m.reactions?.cache?.values?.() || [])]
+        .map(r => `${r.emoji?.name || r.emoji?.id || "reaction"}:${Number(r.count) || 0}`).join(", ");
+      records.push({ message_id: m.id, guild_id: m.guildId, channel_id: m.channelId,
+        channel: channelState.channel_name || channel.name || "?",
+        author: m.member?.displayName || (m.webhookId ? `Webhook: ${m.author.username}` : m.author.username),
+        author_id: m.webhookId ? null : m.author.id, content,
+        ref_id: m.reference?.messageId || null, reaction_summary: reactions,
+        created_at: m.createdAt?.toISOString?.() || new Date(m.createdTimestamp).toISOString() });
+    }
+    await insertHistoricalMessages(records, "discord_backfill");
+    const oldestId = messages[0].id;
+    const complete = batch.size < 100;
+    await q(`update history_review_channels set before_id=?,scanned_messages=scanned_messages+?,
+      done=?,updated_at=datetime('now') where review_id=? and channel_id=?`,
+      [oldestId, records.length, complete ? 1 : 0, job.id, channel.id]);
+    await q(`update history_reviews set messages_total=(
+      select count(*) from historical_messages h where h.channel_id is null or exists (
+        select 1 from history_review_channels c where c.review_id=? and c.channel_id=h.channel_id)
+      ),updated_at=datetime('now') where id=?`, [job.id, job.id]);
+    if (complete) {
+      await q("update history_reviews set channels_done=channels_done+1,updated_at=datetime('now') where id=?", [job.id]);
+      break;
+    }
+    channelState.before_id = oldestId;
+  }
+}
+
+async function historicalSystemContext() {
+  const [currencies, events, activePolicies, activeShocks, runStats, runKinds,
+    logStats, logByCurrency, rateStats, rateByCurrency, policyStats, policyHistory,
+    shockStats, remedyStats, goldStats, recentAnalysis, recentRates, recentEvents] = await Promise.all([
+    q("select code,name,country,rate,coalesce(kind,'rp') as kind from currencies order by code").catch(() => []),
+    q("select code,title,body,impact,decided_at from awb_events where status='accepted' order by id desc limit 100").catch(() => []),
+    q("select code,policy_type,status,headline,detail from country_policies where active=1 order by code,last_run_id").catch(() => []),
+    q("select code,title,detail,initial_pct,carry_pct,intensity,rounds_left,active from economic_shocks where active=1 order by code,id").catch(() => []),
+    q("select count(*) as total,min(started_at) as first_at,max(started_at) as last_at from analysis_runs").catch(() => []),
+    q("select kind,status,count(*) as total from analysis_runs group by kind,status order by kind,status").catch(() => []),
+    q("select count(*) as total,count(distinct l.code) as currencies,min(r.started_at) as first_at,max(r.started_at) as last_at from analysis_log l left join analysis_runs r on r.id=l.run_id").catch(() => []),
+    q("select l.code,count(*) as total,round(avg(l.change_pct),4) as average_change_pct,min(r.started_at) as first_at,max(r.started_at) as last_at from analysis_log l left join analysis_runs r on r.id=l.run_id group by l.code order by l.code").catch(() => []),
+    q("select count(*) as total,min(created_at) as first_at,max(created_at) as last_at from rate_history").catch(() => []),
+    q("select code,count(*) as total,min(rate) as low_rate,max(rate) as high_rate,min(created_at) as first_at,max(created_at) as last_at from rate_history group by code order by code").catch(() => []),
+    q("select code,policy_type,status,active,count(*) as total,min(created_at) as first_at,max(updated_at) as last_at from country_policies group by code,policy_type,status,active order by code,policy_type,status").catch(() => []),
+    q("select id,code,policy_type,headline,status,active,first_run_id,last_run_id,created_at,updated_at from country_policies order by id desc limit 100").catch(() => []),
+    q("select count(*) as total,count(distinct code) as currencies,min(created_at) as first_at,max(created_at) as last_at from economic_shock_log").catch(() => []),
+    q("select count(*) as total,count(distinct code) as currencies,min(created_at) as first_at,max(created_at) as last_at from event_remedy_log").catch(() => []),
+    q("select count(*) as total,count(distinct code) as currencies,min(created_at) as first_at,max(created_at) as last_at from gold_log").catch(() => []),
+    q("select l.run_id,l.code,l.old_rate,l.change_pct,l.new_rate,l.severity,l.confidence,l.reason,r.started_at as created_at from analysis_log l left join analysis_runs r on r.id=l.run_id order by l.run_id desc,l.code limit 100").catch(() => []),
+    q("select id,code,rate,forecast,reason,run_id,created_at from rate_history order by id desc limit 150").catch(() => []),
+    q("select code,title,impact,decided_at,status from awb_events order by id desc limit 100").catch(() => []),
+  ]);
+  return {
+    coverage: {
+      analysis_runs: runStats[0] || { total: 0 }, run_kinds: runKinds,
+      analysis_log: logStats[0] || { total: 0 }, analysis_by_currency: logByCurrency,
+      rate_history: rateStats[0] || { total: 0 }, rates_by_currency: rateByCurrency,
+      policy_history: policyStats, shock_history: shockStats[0] || { total: 0 },
+      remedy_history: remedyStats[0] || { total: 0 }, gold_history: goldStats[0] || { total: 0 },
+    },
+    currencies: currencies.map(c => ({ code: c.code, name: c.name, country: c.country, current_rate: c.rate, type: c.kind })),
+    accepted_events: events.map(e => ({ code: e.code, title: e.title, impact: e.impact, at: e.decided_at, detail: String(e.body || "").slice(0, 300) })),
+    recent_events: recentEvents,
+    active_policies: activePolicies.map(p => ({ code: p.code, type: p.policy_type, status: p.status, title: p.headline, detail: String(p.detail || "").slice(0, 300) })),
+    policy_history: policyHistory,
+    active_economic_pressures: activeShocks.map(x => ({ code: x.code, title: x.title, initial_pct: x.initial_pct, carry_pct: x.carry_pct, intensity: x.intensity, rounds_left: x.rounds_left, detail: String(x.detail || "").slice(0, 300) })),
+    recent_analysis: recentAnalysis.map(x => ({ ...x, reason: String(x.reason || "").slice(0, 300) })),
+    recent_rate_history: recentRates.map(x => ({ ...x, reason: String(x.reason || "").slice(0, 220) })),
+    current_world: (await getMeta("world").catch(() => "")) || ""
+  };
+}
+
+async function analyzeHistoricalBatch(job, lockToken) {
+  const rows = await q(`select h.message_id,h.guild_id,h.channel_id,h.channel,h.author,h.author_id,h.content,h.ref_id,h.reaction_summary,h.created_at
+    from historical_messages h
+    where (h.channel_id is null or exists (
+      select 1 from history_review_channels c where c.review_id=? and c.channel_id=h.channel_id))
+      and (h.created_at>coalesce(?, '1970-01-01T00:00:00.000Z')
+      or (h.created_at=coalesce(?, '1970-01-01T00:00:00.000Z') and h.message_id>coalesce(?,'') ))
+    order by h.created_at,h.message_id limit ?`,
+    [job.id, job.cursor_created_at, job.cursor_created_at, job.cursor_message_id, HISTORY_ANALYSIS_BATCH_SIZE]);
+  if (!rows.length) {
+    await q("update history_reviews set phase='finalizing',updated_at=datetime('now') where id=?", [job.id]);
+    return;
+  }
+  const base = Number(job.analyzed_messages) || 0;
+  const items = rows.map((r, i) => {
+    const n = base + i + 1;
+    const reaction = r.reaction_summary ? ` · ปฏิกิริยา ${r.reaction_summary}` : "";
+    return { n, content: String(r.content || ""), author_id: r.author_id, author: r.author,
+      channel: r.channel, ref_id: r.ref_id, msg_id: r.message_id, created_at: r.created_at,
+      text: `#${n} [${String(r.created_at || "").slice(0, 16)}] [${r.channel || "?"}] ${r.author || "?"}: ${String(r.content || "")}${reaction}` };
+  });
+  const filtered = await filterInput({ items, rlItems: [], consumedEventIds: [], count: { messages: rows.length } });
+  const extracted = [];
+  const batchSummaries = [];
+  const aiChunks = chunkInput(filtered, new Set(), ISSUE_CHUNK_CHARS);
+  if (aiChunks.length) {
+    const currencies = await q("select code,country from currencies order by code");
+    const catalog = currencies.map(c => `${c.country || c.code}=${c.code}`).join(", ");
+    const reps = await q("select r.user_id,r.code,r.role,country from representatives r left join currencies c on c.code=r.code order by r.code").catch(() => []);
+    const roster = reps.map(r => `${r.user_id}:${r.role} ${r.code}`).join("; ");
+    const prevRows = await q("select issues_json from history_review_chunks where review_id=? order by chunk_no desc limit 1", [job.id]);
+    let prev = [];
+    try { prev = JSON.parse(prevRows[0]?.issues_json || "[]").slice(0, 8).map(x => ({ headline: x.headline })); } catch {}
+    const world = (await getMeta("world").catch(() => "")) || "(ตรวจสอบจากประวัติข้อความทั้งหมด ไม่มีบริบทโลกเดิม)";
+    for (const chunk of aiChunks) {
+      const result = await askAI(promptIssues(world, prev, catalog, roster, chunk.story, chunk.react), true,
+        value => !!value && typeof value === "object" && Array.isArray(value.issues) && typeof value.summary === "string",
+        "สกัดประเด็นย้อนหลังทั้งระบบ", AI_OPTS_NORMAL);
+      if (lockToken) await renewSystemLock("historical-review", lockToken, 10);
+      if (result.summary) batchSummaries.push(String(result.summary).trim());
+      const valid = chunk.valid;
+      for (const issue of (Array.isArray(result.issues) ? result.issues : [])) {
+        if (!cleanIssue(issue)) continue;
+        const msgs = issue.msgs.map(Number).filter(n => valid.has(n));
+        if (msgs.length) extracted.push({ ...issue, msgs });
+      }
+    }
+  }
+  const merged = mergeIssues(extracted, 60);
+  const issueSummary = merged.map(x => `- ${x.headline}: ${String(x.detail || x.news || "").slice(0, 260)} (ประเภท ${x.kind || "อื่น ๆ"}; ประเทศ ${(x.affected || []).join(",") || "ไม่ระบุ"})`).join("\n");
+  const summary = [batchSummaries.join(" "), issueSummary].filter(Boolean).join("\n\n").slice(0, 6000)
+    || "ไม่พบประเด็นเศรษฐกิจ/การเมือง/เหตุการณ์ที่ผ่านเกณฑ์ในชุดข้อความนี้";
+  const [lastChunk] = await q("select coalesce(max(chunk_no),0) as n from history_review_chunks where review_id=?", [job.id]);
+  const last = rows.at(-1);
+  await q(`insert into history_review_chunks (review_id,chunk_no,message_count,from_created_at,to_created_at,cursor_message_id,summary,issues_json)
+    values (?,?,?,?,?,?,?,?) on conflict(review_id,cursor_message_id) do nothing`, [job.id, Number(lastChunk?.n || 0) + 1, rows.length,
+    rows[0].created_at, last.created_at, last.message_id, summary, JSON.stringify(merged)]);
+  await q(`update history_reviews set analyzed_messages=analyzed_messages+?,cursor_created_at=?,cursor_message_id=?,
+    messages_total=(select count(*) from historical_messages h where h.channel_id is null or exists (
+      select 1 from history_review_channels c where c.review_id=? and c.channel_id=h.channel_id)),
+    updated_at=datetime('now') where id=?`,
+    [rows.length, last.created_at, last.message_id, job.id, job.id]);
+}
+
+async function finalizeHistoricalReview(job, lockToken) {
+  const chunks = await q("select chunk_no,message_count,from_created_at,to_created_at,summary,issues_json from history_review_chunks where review_id=? order by chunk_no", [job.id]);
+  const context = await historicalSystemContext();
+  let documents = chunks.map(c => `ช่วง ${c.from_created_at || "?"} ถึง ${c.to_created_at || "?"} (${c.message_count} ข้อความ): ${String(c.summary || "").slice(0, 650)}`);
+  if (!documents.length) documents = ["ไม่พบข้อความที่สามารถอ่านได้จากแหล่งประวัติที่เข้าถึงได้"];
+  // Hierarchical synthesis prevents the final AI request from dropping the oldest portions.
+  while (documents.length > 8) {
+    const next = [];
+    for (let k = 0; k < documents.length; k += 8) {
+      const group = documents.slice(k, k + 8);
+      const result = await askAI(`คุณเป็นนักวิเคราะห์ประวัติศาสตร์เศรษฐกิจและการเมืองของโลกโรลเพลย์ ให้สังเคราะห์เอกสารย่อยทุกชิ้นด้านล่างโดยไม่ทิ้งเหตุการณ์สำคัญ นโยบาย การตอบโต้ ความเชื่อมโยงข้ามประเทศ ลำดับเวลา หรือความขัดแย้งของข้อมูล ห้ามแต่งข้อมูลเพิ่ม ตอบ JSON: {"summary":"สรุปสาระทั้งหมดอย่างเป็นระบบ ภาษาไทย ไม่เกิน 1800 ตัวอักษร"}\n\n${group.join("\n\n")}`,
+        true, value => !!value && typeof value.summary === "string" && value.summary.trim().length >= 20,
+        "สังเคราะห์ประวัติย้อนหลัง", AI_OPTS_NORMAL);
+      if (lockToken) await renewSystemLock("historical-review", lockToken, 10);
+      next.push(String(result.summary).slice(0, 1800));
+    }
+    documents = next;
+  }
+  const prompt = `คุณคือคณะนักวิเคราะห์ภาพรวมของระบบ RP-BANK ให้ทำรายงานวิเคราะห์ย้อนหลังจากข้อความทุกชุดตั้งแต่ข้อความเก่าสุดที่ระบบกู้คืนได้จนถึงล่าสุด ครอบคลุมทุกห้อง/หมวดที่ผู้ดูแลตั้งค่า watch ไว้ รวมถึงกระทู้ที่บอตเข้าถึงได้ และบัญชีประวัติทางเศรษฐกิจ/นโยบายทุกชุดที่แนบมา ข้อความทุกช่วงผ่านการอ่าน/คัดกรองด้วย AI และสกัดประเด็นตามลำดับเวลาแล้ว ส่วนเอกสารสังเคราะห์ต้องครอบคลุมทุกช่วง ห้ามเลือกเฉพาะเหตุการณ์ใหม่หรือเฉพาะรอบล่าสุด ห้ามอ้างว่าข้อมูลที่กู้คืนไม่ได้มีอยู่จริง ห้ามนำผลย้อนหลังไปปรับอัตราซ้ำ และห้ามแต่งข้อเท็จจริง
+
+รายงานต้องครอบคลุม: (1) พัฒนาการตั้งแต่ข้อความแรก (2) ลำดับเหตุการณ์ตลอดช่วงเวลา ไม่ละเว้นช่วงต้น (3) นโยบาย/กฎหมาย/ประกาศและการเปลี่ยนสถานะ (4) เศรษฐกิจ การค้า การเงิน อัตราแลกเปลี่ยน ทองคำ และผลกระทบทุกประเทศ/สกุลเงิน (5) ความเชื่อมโยงระหว่างข้อความ เหตุการณ์ นโยบาย และบัญชีการเงิน (6) เหตุการณ์ซ้ำ/ข้อความขัดแย้ง/ช่องว่างหลักฐาน (7) สถานการณ์ที่ยังดำเนินอยู่ (8) ข้อเสนอแนะเพื่อการวิเคราะห์รอบถัดไป
+
+สถานะระบบปัจจุบัน (ข้อมูลประกอบ ไม่ใช่เหตุการณ์ใหม่):\n${JSON.stringify(context).slice(0, 22000)}
+
+สังเคราะห์จากประวัติทุกช่วง:\n${documents.join("\n\n")}
+
+ตอบ JSON: {"overview":"ภาพรวมทั้งหมด", "timeline":["เหตุการณ์ตามลำดับเวลา"], "policies":["นโยบายและสถานะ"], "countries":["ประเทศ/สกุลเงินและผลกระทบ"], "cross_system":["ความเชื่อมโยงข้ามระบบ/ประเทศ"], "ongoing":["ประเด็นที่ยังดำเนินอยู่"], "data_gaps":["ข้อจำกัดหรือข้อมูลที่ขัดแย้ง"], "recommendations":["ข้อเสนอแนะ"]}`;
+  const result = await askAI(prompt, true,
+    value => !!value && typeof value.overview === "string" && Array.isArray(value.timeline) && Array.isArray(value.policies) && Array.isArray(value.countries),
+    "รายงานวิเคราะห์ย้อนหลังทั้งระบบ", AI_OPTS_NORMAL);
+  if (lockToken) await renewSystemLock("historical-review", lockToken, 10);
+  const section = (title, rows) => `## ${title}\n${(Array.isArray(rows) ? rows : []).map(x => `- ${String(x)}`).join("\n") || "- ไม่มีข้อมูลเพียงพอ"}`;
+  const report = [
+    `# รายงานวิเคราะห์ย้อนหลัง RP-BANK · งานที่ ${job.id}`,
+    `ช่วงข้อมูล: ${chunks[0]?.from_created_at || "ไม่ทราบ"} ถึง ${chunks.at(-1)?.to_created_at || "ไม่ทราบ"}`,
+    `ตรวจวิเคราะห์ ${job.analyzed_messages} ข้อความ · ${chunks.length} ชุด · ${job.channels_failed} ช่องที่เข้าถึงไม่ได้`,
+    "ขอบเขตข้อมูล: ทุกห้อง/หมวดที่อยู่ในรายการ watch ของระบบทุก Server และประวัติกระทู้ที่ Discord อนุญาตให้บอตอ่านได้ โดยเรียงตั้งแต่เก่าสุดถึงล่าสุด",
+    `ข้อจำกัดการกู้คืน: ข้อความที่ถูกลบก่อนเก็บ ช่องที่ไม่ได้ตั้ง watch ช่องที่ถูกลบ และกระทู้ private/archive ที่ Discord ไม่อนุญาตสิทธิ์ให้บอตเข้าถึงจะกู้คืนไม่ได้; บอตทั่วไปอ่านตามค่า READ_BOTS=${E.READ_BOTS === "true" ? "true" : "false"} และไม่นำข้อความที่ RP-BANK ส่งเองกลับมาวิเคราะห์เพื่อป้องกันการนับผลซ้ำ`,
+    String(result.overview || ""), section("ลำดับเหตุการณ์สำคัญ", result.timeline),
+    section("นโยบายและสถานะ", result.policies), section("ประเทศและสกุลเงิน", result.countries),
+    section("ความเชื่อมโยงข้ามระบบ", result.cross_system), section("ประเด็นที่ยังดำเนินอยู่", result.ongoing),
+    section("ข้อจำกัดและช่องว่างข้อมูล", result.data_gaps), section("ข้อเสนอแนะ", result.recommendations),
+    "หมายเหตุ: รายงานนี้เป็นการประเมินย้อนหลังแบบอ่านอย่างเดียว ไม่ได้ปรับอัตราแลกเปลี่ยนหรือ replay ผลทางการเงินเดิม"
+  ].join("\n\n");
+  await q("update history_reviews set status='done',phase='completed',final_report=?,error=null,finished_at=datetime('now'),updated_at=datetime('now') where id=?", [report.slice(0, 24000), job.id]);
+}
+
+async function historyReviewWorkerTick() {
+  if (historyReviewTickRunning || !bot?.isReady?.()) return;
+  historyReviewTickRunning = true;
+  const token = crypto.randomUUID();
+  try {
+    if (!(await acquireSystemLock("historical-review", token, 10))) return;
+    const [job] = await q("select * from history_reviews where status='running' order by id desc limit 1");
+    if (!job) return;
+    if (job.phase === "scanning") await scanHistoricalReviewPage(job);
+    else if (job.phase === "analyzing") await analyzeHistoricalBatch(job, token);
+    else if (job.phase === "finalizing") await finalizeHistoricalReview(job, token);
+  } catch (error) {
+    const [job] = await q("select id from history_reviews where status='running' order by id desc limit 1").catch(() => []);
+    if (job?.id) await q("update history_reviews set status='paused',error=?,updated_at=datetime('now') where id=?", [String(error?.message || error).slice(0, 800), job.id]).catch(() => {});
+    console.error("historical AI review:", error?.stack || error);
+  } finally {
+    await releaseSystemLock("historical-review", token).catch(() => {});
+    historyReviewTickRunning = false;
+  }
+}
+
 bot.on(Events.MessageUpdate, async (_old, next) => {
   try {
     const m = next.partial ? await next.fetch() : next;
@@ -2314,6 +2726,7 @@ bot.on(Events.MessageUpdate, async (_old, next) => {
     const queued = buf.find(r => r[4] === m.id);
     if (queued) { queued[2] = text; return; }
     if (await isTracked(m.id)) await q("update events set content=? where msg_id=? and analyzed=0", [text, m.id]);
+    await q("update historical_messages set content=? where message_id=?", [text, m.id]).catch(() => {});
   } catch (e) { console.error("message edit:", e.message); }
 });
 for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRemove, -1]]) {
