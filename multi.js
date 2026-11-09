@@ -52,11 +52,11 @@ export async function handle(i, say, deps) {
     const r = await resolveTargets(input, { all: ["rp", "union", "real", "gold"], userId: uid, emptyMeansAll: true });
     if (!r.rows.length) return say(problems(r) || "ไม่พบสกุลเงินที่ระบุในระบบ");
     const whole = r.keyword && !input, where = [`status ${st === "all" ? "!= 'zzz'" : "=" + sq(st)}`, whole ? "1=1" : `code in (${inList(r.rows)})`].join(" and ");
-    const rs = await q(`select code,title,impact,decided_at,created_at,status,global_event_id from awb_events where ${where} order by id desc limit 12`);
+    const rs = await q(`select code,title,impact,decided_at,created_at,status from awb_events where ${where} order by id desc limit 12`);
     const TH = { accepted: "ที่ได้รับการยอมรับ", declined: "ที่ถูกปฏิเสธ", expired: "ที่สิ้นสุดระยะเวลา", pending: "ที่รอการตอบรับ", all: "ทั้งหมด" };
     if (!rs.length) return say(`ยังไม่มีเหตุการณ์${TH[st]}${whole ? "" : ` ของ ${labelOf(r, input)}`}`);
     return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`เหตุการณ์ล่าสุด${TH[st]}${whole ? "" : ` · ${labelOf(r, input)}`}`)
-      .setDescription(rs.map(x => `${x.global_event_id ? `🌐 #${x.global_event_id} · ` : ""}${x.code} · ${x.title} (${dir(x.impact)} ${sgn(x.impact)})${st === "all" ? ` [${x.status}]` : ""} <t:${unix(x.decided_at || x.created_at)}:R>`).join("\n"))
+      .setDescription(rs.map(x => `${x.code} · ${x.title} (${dir(x.impact)} ${sgn(x.impact)})${st === "all" ? ` [${x.status}]` : ""} <t:${unix(x.decided_at || x.created_at)}:R>`).join("\n"))
       .setImage(barURL(rs.map(x => x.code), rs.map(x => x.impact))).setFooter(foot()).setTimestamp()] });
   }
 
@@ -86,7 +86,7 @@ export async function handle(i, say, deps) {
       from currencies c where c.code in (${inList(r.rows)})`);
     const owners = [...new Set(r.rows.map(x => x.owner_id).filter(Boolean))];
     const off = new Set(owners.length ? (await q(`select k from meta where v='0' and k in (${owners.map(o => sq("dm:" + o)).join(",")})`)).map(x => x.k) : []);
-    const inf = new Map(info.map(x => [x.code, x])), skip = {}, sent = { dm: [], channel: [], none: [], pending: [] };
+    const inf = new Map(info.map(x => [x.code, x])), skip = {}, sent = { dm: [], channel: [], none: [] };
     const why = (k, c) => (skip[k] ||= []).push(c);
     for (const c of r.rows) {
       const x = inf.get(c.code);
@@ -101,7 +101,7 @@ export async function handle(i, say, deps) {
     const total = sent.dm.length + sent.channel.length;
     const lines = [`จัดส่งข้อเสนอเหตุการณ์สำเร็จ **${total}** จาก ${r.rows.length} สกุลเงิน`,
       sent.dm.length ? `ทางข้อความส่วนตัว (${sent.dm.length}): ${sent.dm.join(", ")}` : "", sent.channel.length ? `ในช่องประกาศ (${sent.channel.length}): ${sent.channel.join(", ")}` : "",
-      sent.none.length ? `ส่งไม่ได้ (${sent.none.length}): ${sent.none.join(", ")}` : "", sent.pending.length ? `ข้าม (มีข้อเสนอหรือ Global Event เดียวกันแล้ว ${sent.pending.length}): ${sent.pending.join(", ")}` : "", ...Object.entries(skip).map(([k, v]) => `ข้าม · ${k} (${v.length}): ${v.join(", ")}`), pb].filter(Boolean);
+      sent.none.length ? `ส่งไม่ได้ (${sent.none.length}): ${sent.none.join(", ")}` : "", ...Object.entries(skip).map(([k, v]) => `ข้าม · ${k} (${v.length}): ${v.join(", ")}`), pb].filter(Boolean);
     return say(lines.join("\n").slice(0, 1900));
   }
 
