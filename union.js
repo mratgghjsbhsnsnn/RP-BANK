@@ -12,8 +12,8 @@ import { E, q, sq, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, MAX_R
 
 const UNION_MAX = Number(E.UNION_MAX) || 3, MEMBER_MAX = Number(E.UNION_MEMBER_MAX) || 30;
 const PASS = 0.35;                     // สัดส่วนที่การเคลื่อนไหวของสกุลเงินสมาชิกส่งผ่านถึงสกุลเงินรวม
-const UP = { none: 0.5, minor: 8, moderate: 18, major: 35, severe: 65, collapse: 0 };
-const DOWN = { none: 0.5, minor: 8, moderate: 18, major: 35, severe: 65, collapse: 100 };
+const UP = { none: 0.5, minor: 3, moderate: 10, major: 25, severe: 50, collapse: 0 };
+const DOWN = { none: 0.5, minor: 3, moderate: 10, major: 25, severe: 50, collapse: 100 };
 const UTYPE = { union: "สหภาพ", continent: "ทวีป", shared: "ใช้ร่วมหลายประเทศ" };
 const SRC_OK = new Set(["owner", "rep", "public", "reaction", "system", "world", "member"]);
 const MANAGE_TH = "เฉพาะผู้สร้างสกุลเงินรวมหรือผู้ดูแลระบบเท่านั้นที่สามารถดำเนินการนี้ได้";
@@ -173,15 +173,12 @@ ${RULES}
 ข้อความที่เกี่ยวข้องกับสหภาพ:
 ${d.lines.join("\n") || "(ไม่มี)"}
 ${d.rlines.join("\n")}
-เกณฑ์ขนาดผล: นโยบายร่วมที่มีผลทางเศรษฐกิจจริง 1–3%; มาตรการสำคัญ 2–6%; ความเสี่ยงการเมือง/การเงินระดับประเทศ 4–10%; ผลทางอ้อมที่ไม่ซ้ำกับ basket 0.2–1.5% เท่านั้น
-ระดับคะแนน: none ≤0.5% | minor ≤8% | moderate ≤18% | major ≤35% | severe ≤65% | collapse ใช้เฉพาะเมื่อสหภาพล่มสลายจริง
 ตอบเป็น JSON object เดียว: {"change_pct":0.0,"severity":"none|minor|moderate|major|severe|collapse","confidence":0.0,"reason":"เหตุผลทางการ ไม่เกิน 160 ตัวอักษร","reply_net":0.0,"factors":[{"src":"owner|member|public|reaction|system|world","label":"สั้นๆ","effect_pct":0.0,"weight":0.0}]}
 reply_net = ท่าทีรวมของ "การตอบโต้ของสมาชิกที่มีป้าย" ต่อเรื่องของสหภาพ ถ่วงน้ำหนักตามประเทศ (−1 คัดค้าน ถึง +1 สนับสนุน; 0 หรือ null หากไม่มีการตอบโต้) · change_pct บวก = แข็งค่า · collapse ใช้เมื่อมีสมาชิกถอนตัวจำนวนมากหรือสหภาพล่มสลายจริงเท่านั้น`;
-const pCritic = (u, d, B) => `คุณคือผู้ตรวจสอบอิสระ ตรวจสอบผลประเมินสกุลเงินรวม ${u.code} (${u.name}) อย่างสมดุล ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
+const pCritic = (u, d, B) => `คุณคือผู้ตรวจสอบอิสระที่ระมัดระวังและสงสัยเป็นพื้นฐาน ตรวจสอบผลประเมินสกุลเงินรวม ${u.code} (${u.name}) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
 ผลประเมินที่ต้องตรวจ (JSON): ${J(B)}
 ข้อมูลประกอบ: การเคลื่อนไหวสกุลเงินสมาชิกถ่วงน้ำหนัก ${d.basket.toFixed(2)}% (ส่งผ่านแล้ว ${d.pass.toFixed(2)}%) · ความสามัคคี ${d.coh ?? "ไม่มีข้อมูล"} · องค์ประชุม ${d.quorumMet ? "ครบ" : "ไม่ครบ"} · จำนวนข้อความที่เกี่ยวข้อง ${d.nMsg} · ผลประเมินรายประเทศ ${J(d.members)}
-ตรวจ: (1) นับซ้ำกับการส่งผ่านสกุลเงินสมาชิกหรือไม่ (2) มีเหตุผลชัดเจนว่าตอบสนองเกินจริงหรือไม่ (3) ละเลยมติ/ความเห็นของสมาชิกที่ลงทะเบียนหรือไม่ (4) ความรุนแรงและเครื่องหมายสมเหตุสมผลหรือไม่
-อย่าลดคะแนนเพียงเพราะไม่มีปฏิกิริยาหรือไม่มีฉันทามติ หากเหตุการณ์และช่องทางผลกระทบมีหลักฐานรองรับ ให้คงค่าประเมินเดิม การลดคะแนนต้องระบุสาเหตุที่ชัดเจน เช่น นับซ้ำหรือใช้ข้อเท็จจริงผิด
+ตรวจ: (1) นับซ้ำกับการส่งผ่านสกุลเงินสมาชิกหรือไม่ (2) ตอบสนองเกินจริงต่อข้อความที่ไม่ได้รับการยืนยันหรือจากผู้เล่นทั่วไปหรือไม่ (3) ละเลยมติ/ความเห็นของสมาชิกที่ลงทะเบียนหรือไม่ (4) ความรุนแรงและเครื่องหมายสมเหตุสมผลหรือไม่
 ตอบเป็น JSON object เดียว: {"verdict":"agree|reduce|increase|reverse","adjusted_change_pct":0.0,"confidence":0.0,"objections":["ไม่เกิน 100 ตัวอักษรต่อข้อ"]}
 หากเห็นด้วย ให้ adjusted_change_pct เท่ากับค่าเดิม`;
 
@@ -207,12 +204,8 @@ function mergeAI(B, C) {
   let ch = Number(B.change_pct); if (!isFinite(ch)) ch = 0;
   let conf = Number(B.confidence); conf = isFinite(conf) ? clamp(conf, 0, 1) : 0.6;
   if (C && C.verdict && C.verdict !== "agree") {
-    const adj = Number(C.adjusted_change_pct), prior = ch;
-    if (isFinite(adj)) {
-      if (Math.sign(adj) !== Math.sign(ch) && Math.abs(ch) > 2) ch = (ch + adj) / 2; // ผู้ตรวจพลิกทิศทางไม่ได้ทั้งหมด ถ่วงกลางแทน
-      else if (C.verdict === "reduce" && Math.abs(prior) > 0) ch = Math.sign(prior) * Math.max(Math.abs(adj), Math.abs(prior) * 0.7); // ลดได้ไม่เกิน 30% หากไม่มีข้อผิดพลาดเชิงข้อเท็จจริงชัดเจน
-      else ch = adj;
-    }
+    const adj = Number(C.adjusted_change_pct);
+    if (isFinite(adj)) ch = Math.sign(adj) !== Math.sign(ch) && Math.abs(ch) > 2 ? (ch + adj) / 2 : adj;   // ผู้ตรวจพลิกทิศทางไม่ได้ทั้งหมด ถ่วงกลางแทน
     conf *= 0.9;
   }
   if (C) { const cc = Number(C.confidence); if (isFinite(cc)) conf = Math.min(conf, clamp(cc, 0, 1)); }
@@ -228,23 +221,14 @@ export function decideUnion(x, m) {
     return { ch: tot, zero: false, sev: Math.abs(tot) <= 0.5 ? "none" : "minor", conf: 1, owner: false, factors,
       reason: m.members ? (Math.abs(tot) > 0.005 ? "เคลื่อนไหวตามสกุลเงินของประเทศสมาชิก ไม่พบเหตุการณ์ใหม่ที่เกี่ยวข้องกับสหภาพ" : "ไม่พบเหตุการณ์ใหม่ที่เกี่ยวข้อง") : "สหภาพยังไม่มีประเทศสมาชิกที่ลงทะเบียน" };
   }
-  let sev = typeof x.severity === "string" && x.severity in UP ? x.severity : "minor";
+  const sev = typeof x.severity === "string" && x.severity in UP ? x.severity : "minor";
   (Array.isArray(x.factors) ? x.factors : []).slice(0, 5).forEach(f => factors.push({ src: SRC_OK.has(f.src) ? String(f.src) : "world", label: String(f.label || "").slice(0, 80),
     effect_pct: +(Number(f.effect_pct) || 0).toFixed(2), weight: +clamp(Number(f.weight) || 0, 0, 1).toFixed(2) }));
   let conf = Number(x.confidence); conf = isFinite(conf) ? clamp(conf, 0, 1) : 0.6;
   let ch = Number(x.change_pct); if (!isFinite(ch)) ch = 0;
   const zero = sev === "collapse" && ch <= -99 && m.exitShare >= 0.5 && conf >= 0.7;     // ล่มสลายได้ต่อเมื่อสมาชิกเกินครึ่งตามน้ำหนักถอนตัวแล้ว
   if (zero) return { ch: -100, zero: true, sev, conf: +conf.toFixed(2), owner: false, factors, reason: String(x.reason || "").slice(0, 200) };
-  ch = clamp(ch, -DOWN[sev === "collapse" ? "severe" : sev], UP[sev === "collapse" ? "severe" : sev]) * (0.68 + 0.32 * conf); // ลดตามความเชื่อมั่นแบบนุ่มนวล ไม่คูณทอนทั้งก้อน
-  if (m.indirectOnly) {
-    const before = ch; ch = clamp(ch, -1.5, 1.5);
-    if (Math.abs(ch - before) > 0.0005) factors.push({ src: "world", label: "ผลทางอ้อมต่อสหภาพ (จำกัดขนาด ไม่ซ้ำกับ basket)", effect_pct: +(ch - before).toFixed(2), weight: 0.25 });
-    if (ch !== 0) sev = "minor";
-  } else if (Array.isArray(m.directIssues) && m.directIssues.length && Math.abs(ch) > 0 && Math.abs(ch) < 0.75) {
-    const before = ch; ch = Math.sign(ch) * 0.75;
-    if (sev === "none") sev = "minor";
-    factors.push({ src: "system", label: "ปรับฐานผลกระทบนโยบาย/เหตุการณ์ที่มีหลักฐานโดยตรง", effect_pct: +(ch - before).toFixed(2), weight: 1 });
-  }
+  ch = clamp(ch, -DOWN[sev === "collapse" ? "severe" : sev], UP[sev === "collapse" ? "severe" : sev]) * conf;     // สกุลเงินรวมไม่มีทางลัดของเจ้าของ ต้องผ่านความเชื่อมั่นเสมอ
   if (m.quorumMet && m.coh) {
     const f = clamp(1 + (ch >= 0 ? 1 : -1) * 0.4 * m.coh, 0.6, 1.4), adj = ch * f;     // สมาชิกสนับสนุนช่วยหนุนขาขึ้น/บรรเทาขาลง คัดค้านกลับกัน
     factors.push({ src: "cohesion", label: `ความสามัคคีของสมาชิกที่ลงทะเบียน ${m.coh > 0 ? "สนับสนุน" : "คัดค้าน"} ${Math.round(Math.abs(m.coh) * 100)}% (เข้าร่วม ${Math.round(m.part * 100)}% ของน้ำหนัก)`,
@@ -283,8 +267,7 @@ export async function analyzeUnions(run, { issues, world, done }) {
         const rn = Number(r.B.reply_net);
         const cohAll = sig.cohR != null && isFinite(rn) && sig.memberReplies ? (sig.cohR + clamp(rn, -1, 1)) / 2 : sig.cohR != null ? sig.cohR : isFinite(rn) && sig.memberReplies ? clamp(rn, -1, 1) : 0;
         if (r.contagion) x.reason = (x.reason + " · ความเสี่ยงลุกลาม: " + r.contagion).slice(0, 200);
-        const directIssues = rel.filter(issue => (Array.isArray(issue.affected) ? issue.affected : []).map(v => String(v).toUpperCase()).includes(c.code));
-        const d = decideUnion(x, { basket: bk.basket, coh: sig.quorumMet ? cohAll : 0, part: sig.part, quorumMet: sig.quorumMet, exitShare, members: members.length, directIssues, indirectOnly: rel.length > 0 && !directIssues.length });
+        const d = decideUnion(x, { basket: bk.basket, coh: sig.quorumMet ? cohAll : 0, part: sig.part, quorumMet: sig.quorumMet, exitShare, members: members.length });
         await q(rowSQL(run.id, c, d).join("\n"));
       } else {
         await q(rowSQL(run.id, c, decideUnion(null, { basket: bk.basket, coh, part: sig.part, quorumMet: sig.quorumMet, exitShare, members: members.length })).join("\n"));

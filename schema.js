@@ -108,8 +108,48 @@ export const SCHEMA = [
    );`,
   `create index if not exists ix_erl_event on event_remedy_log(event_id);`,
   `create index if not exists ix_erl_run on event_remedy_log(run_id);`,
+  // ระบบปรับค่าเงินเป็นเฟส: แต่ละการเปลี่ยนแปลงถูกแบ่งเป็นหลายเฟสทยอยปรับตามเวลา (src = r:<รอบ> | e:<เหตุการณ์>)
+  `create table if not exists rate_phases (
+     id integer primary key autoincrement,
+     src text not null,
+     code text not null,
+     n integer not null,
+     total integer not null,
+     mul real not null,                    -- ตัวคูณของเฟสนี้ (0 = ลดเหลือศูนย์)
+     reason text,
+     detail text,
+     due_at text not null,
+     status text default 'pending',        -- pending | applying | applied | cancelled
+     applied_at text,
+     applied_rate real,
+     run_id integer,
+     unique (src, code, n)
+   );`,
+  `create index if not exists ix_rp_due on rate_phases(status, due_at);`,
+  `create index if not exists ix_rp_code on rate_phases(code, status);`,
+  // เหตุการณ์ระดับโลก: หลายประเทศ (multi) / ทุกประเทศ (all)
+  `create table if not exists world_events (
+     id integer primary key autoincrement,
+     scope text not null,                  -- multi | all
+     type text,
+     title text not null,
+     body text,
+     n_targets integer default 0,
+     status text default 'open',           -- open | closed
+     summarized integer default 0,
+     created_at text default (datetime('now'))
+   );`,
+
+];
+
+// คอลัมน์ใหม่ของตารางเดิม (เพิ่มได้ครั้งเดียว: ถ้ามีอยู่แล้วให้ข้าม)
+const ALTERS = [
+  "alter table awb_events add column scope text default 'state'",      // state | multi | all
+  "alter table awb_events add column group_id integer",                // world_events.id (ถ้าเป็นเหตุการณ์ระดับโลก)
 ];
 
 export async function ensureSchema() {
   for (const s of SCHEMA) await q(s);
+  for (const a of ALTERS) { try { await q(a); } catch { /* มีคอลัมน์อยู่แล้ว */ } }
+  await q("create index if not exists ix_awb_group on awb_events(group_id)").catch(() => {});
 }

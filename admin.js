@@ -4,6 +4,7 @@ import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { resolveTargets, problems, multiOpt } from "./targets.js";
 import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, slotKey } from "./lib.js";
 import { queueSync, deleteCurrencyRoles } from "./roles.js";
+import * as phases from "./phases.js";
 
 const RESERVED = new Set(["USD", "XAU"]);
 const EDITABLE = new Set(["rp", "union"]);
@@ -15,7 +16,7 @@ export async function purgeCurrency(code) {
   await deleteCurrencyRoles(code);                         // ลบยศใน Discord และบันทึกยศก่อน
   const C = sq(code);
   await q([
-    `delete from currencies where code=${C};`, `delete from rate_history where code=${C};`, `delete from analysis_log where code=${C};`, `delete from event_remedy_log where code=${C};`,
+    `delete from currencies where code=${C};`, `delete from rate_history where code=${C};`, `delete from analysis_log where code=${C};`, `delete from event_remedy_log where code=${C};`, `delete from rate_phases where code=${C};`,
     `delete from representatives where code=${C};`, `delete from unions where code=${C};`, `delete from union_members where union_code=${C};`,
     `update union_members set member_code=null where member_code=${C};`, `delete from union_proposals where union_code=${C};`,
     `delete from gold_state where code=${C};`, `delete from gold_log where code=${C};`, `delete from alerts where code=${C};`,
@@ -30,21 +31,25 @@ export async function purgeCurrency(code) {
 export async function deleteRun(runId, reprocess = false) {
   const [run] = await q("select * from analysis_runs where id=?", [runId]);
   if (!run) return null;
+  await phases.cancelSrc("r:" + runId);                                      // หยุดเฟสของรอบนี้ที่ยังไม่ถึงเวลา
   const logs = await q("select code,old_rate,new_rate from analysis_log where run_id=?", [runId]);
   const ABS = /^(ผู้ดูแลระบบ|ข้อมูลจริง|ราคาทองคำ)/, st = [], skipped = [];
   let reverted = 0;
   for (const l of logs) {
     const C = sq(l.code), [h] = await q("select id from rate_history where run_id=? and code=? limit 1", [runId, l.code]);
-    const later = h ? await q("select id,reason from rate_history where code=? and id>? order by id", [l.code, h.id]) : [];
-    const abs = later.find(x => ABS.test(x.reason || "")), f = l.old_rate > 0 && l.new_rate > 0 ? l.new_rate / l.old_rate : 0;
+    const later = h ? await q("select id,reason from rate_history where code=? and id>? and coalesce(run_id,-1)!=? order by id", [l.code, h.id, runId]) : [];
+    // รอบที่ปรับเป็นเฟส: ใช้ผลคูณของเฟสที่ปรับไปแล้วจริง (รอบเก่าก่อนมีเฟสใช้เป้าหมายของรอบ)
+    const [ph] = await q("select count(*) as n from rate_phases where src=? and code=?", ["r:" + runId, l.code]);
+    const fAp = ph.n > 0 ? await phases.appliedFactor("r:" + runId, l.code) : null;
+    const abs = later.find(x => ABS.test(x.reason || "")), f = fAp != null ? fAp : l.old_rate > 0 && l.new_rate > 0 ? l.new_rate / l.old_rate : 0;
     if (f > 0) {
       if (Math.abs(f - 1) > 1e-12) {
-        if (h) st.push(`update rate_history set rate=cast(printf('%.8g', rate/${f}) as real), forecast=cast(printf('%.8g', forecast/${f}) as real) where code=${C} and id>${h.id}${abs ? ` and id<${abs.id}` : ""};`);
+        if (h) st.push(`update rate_history set rate=cast(printf('%.8g', rate/${f}) as real), forecast=cast(printf('%.8g', forecast/${f}) as real) where code=${C} and id>${h.id} and coalesce(run_id,-1)!=${runId}${abs ? ` and id<${abs.id}` : ""};`);
         if (!abs) st.push(`update currencies set rate=cast(printf('%.8g', rate/${f}) as real) where code=${C} and rate>0;`);
       }
     } else if (!later.length) st.push(`update currencies set rate=${l.old_rate} where code=${C};`);
     else { skipped.push(l.code); continue; }          // เคสสูญเสียมูลค่าแล้วมีการเปลี่ยนแปลงต่อ: ไม่ย้อนอัตโนมัติ
-    if (h) st.push(`delete from rate_history where id=${h.id};`);
+    if (h) st.push(`delete from rate_history where run_id=${runId} and code=${C};`, `delete from rate_phases where src=${sq("r:" + runId)} and code=${C};`);
     st.push(`delete from analysis_log where run_id=${runId} and code=${C};`, `delete from event_remedy_log where run_id=${runId} and code=${C};`);
     reverted++;
   }
@@ -184,7 +189,7 @@ export async function handle(i, say, deps) {
     for (const [f, o, v] of ch) st.push(`insert into edit_log (code,by_id,field,old_v,new_v) values (${T},${sq(uid)},${sq(f)},${sq(o ?? "")},${sq(v)});`);
     if (ch.some(x => x[0] === "code")) {
       const N = sq(nc);
-      st.unshift(...["currencies", "rate_history", "analysis_log", "representatives", "contracts", "awb_events", "gold_state", "gold_log", "alerts", "edit_log", "currency_roles", "role_grants", "event_remedy_log"].map(t => `update ${t} set code=${N} where code=${O};`),
+      st.unshift(...["currencies", "rate_history", "analysis_log", "representatives", "contracts", "awb_events", "gold_state", "gold_log", "alerts", "edit_log", "currency_roles", "role_grants", "event_remedy_log", "rate_phases"].map(t => `update ${t} set code=${N} where code=${O};`),
         `update unions set code=${N} where code=${O};`, `update union_proposals set union_code=${N} where union_code=${O};`,
         `update union_members set union_code=${N} where union_code=${O};`, `update union_members set member_code=${N} where member_code=${O};`,
         `update meta set v=replace(v, ${sq('"' + c.code + '"')}, ${sq('"' + nc + '"')}) where k='issues_ongoing';`);
@@ -254,6 +259,7 @@ export async function handle(i, say, deps) {
       const [f] = await q("select id,rate from rate_history where code=? order by id asc limit 1", [c.code]);
       if (!f || !(f.rate > 0)) continue;
       const C = sq(c.code);
+      st.push(`update rate_phases set status='cancelled' where code=${C} and status in ('pending','applying');`);     // เฟสที่ค้างต้องไม่ปรับค่าที่รีเซ็ตแล้วซ้ำ
       if (clear) st.push(`delete from rate_history where code=${C} and id>${f.id};`, `delete from analysis_log where code=${C};`, `delete from gold_log where code=${C};`, `update gold_state set premium=0 where code=${C};`);
       st.push(`update currencies set rate=${f.rate} where code=${C};`);
       if (!clear && Math.abs(f.rate - c.rate) > 1e-12) st.push(`insert into rate_history (code,rate,forecast,reason) values (${C},${f.rate},${f.rate},'ผู้ดูแลระบบรีเซ็ตอัตราเป็นค่าเริ่มต้น');`);
@@ -274,7 +280,7 @@ export async function handle(i, say, deps) {
       st.push(`update currencies set rate=${f.rate} where code=${sq(c.code)};`, `delete from rate_history where code=${sq(c.code)} and id>${f.id};`);
       restored++;
     }
-    st.push("delete from analysis_log;", "delete from event_remedy_log;", "delete from analysis_runs;", "delete from awb_events;", "delete from gold_log;", "update gold_state set premium=0;",
+    st.push("delete from rate_phases;", "delete from world_events;", "delete from analysis_log;", "delete from event_remedy_log;", "delete from analysis_runs;", "delete from awb_events;", "delete from gold_log;", "update gold_state set premium=0;",
       "delete from union_proposals;", "delete from snapshots;",
       "delete from meta where k in ('world','issues_ongoing','test_mode') or k like 'union\\_%\\_seen:%' escape '\\';");
     if (!i.options.getBoolean("keep_chat")) st.push("delete from events;", "delete from reactions;");
@@ -316,7 +322,7 @@ export async function handle(i, say, deps) {
       restored++;
     }
     if (!keep) st.push(`delete from rate_history where id>${snap.hist} and code in (select code from currencies where coalesce(kind,'rp') in ('rp','union'));`);
-    st.push(`delete from analysis_log where run_id>${snap.run};`, `delete from event_remedy_log where run_id>${snap.run};`, `delete from analysis_runs where id>${snap.run};`,
+    st.push("update rate_phases set status='cancelled' where status in ('pending','applying');", `delete from analysis_log where run_id>${snap.run};`, `delete from event_remedy_log where run_id>${snap.run};`, `delete from analysis_runs where id>${snap.run};`,
       `delete from awb_events where id>${snap.awb};`, `delete from events where author='AWB EVENT' and id>${snap.ev};`,
       `update events set analyzed=0 where id>${snap.to_id};`, `update reactions set analyzed=0 where created_at>${sq(snap.started)};`,
       `delete from gold_log where created_at>${sq(row.created_at)};`);

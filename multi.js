@@ -52,11 +52,11 @@ export async function handle(i, say, deps) {
     const r = await resolveTargets(input, { all: ["rp", "union", "real", "gold"], userId: uid, emptyMeansAll: true });
     if (!r.rows.length) return say(problems(r) || "ไม่พบสกุลเงินที่ระบุในระบบ");
     const whole = r.keyword && !input, where = [`status ${st === "all" ? "!= 'zzz'" : "=" + sq(st)}`, whole ? "1=1" : `code in (${inList(r.rows)})`].join(" and ");
-    const rs = await q(`select code,title,impact,decided_at,created_at,status from awb_events where ${where} order by id desc limit 12`);
+    const rs = await q(`select code,title,impact,decided_at,created_at,status,coalesce(scope,'state') as scope from awb_events where ${where} order by id desc limit 12`);
     const TH = { accepted: "ที่ได้รับการยอมรับ", declined: "ที่ถูกปฏิเสธ", expired: "ที่สิ้นสุดระยะเวลา", pending: "ที่รอการตอบรับ", all: "ทั้งหมด" };
     if (!rs.length) return say(`ยังไม่มีเหตุการณ์${TH[st]}${whole ? "" : ` ของ ${labelOf(r, input)}`}`);
     return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`เหตุการณ์ล่าสุด${TH[st]}${whole ? "" : ` · ${labelOf(r, input)}`}`)
-      .setDescription(rs.map(x => `${x.code} · ${x.title} (${dir(x.impact)} ${sgn(x.impact)})${st === "all" ? ` [${x.status}]` : ""} <t:${unix(x.decided_at || x.created_at)}:R>`).join("\n"))
+      .setDescription(rs.map(x => `${x.code} · ${x.title} (${dir(x.impact)} ${sgn(x.impact)})${x.scope === "multi" ? " [หลายประเทศ]" : x.scope === "all" ? " [ทุกประเทศ]" : ""}${st === "all" ? ` [${x.status}]` : ""} <t:${unix(x.decided_at || x.created_at)}:R>`).join("\n"))
       .setImage(barURL(rs.map(x => x.code), rs.map(x => x.impact))).setFooter(foot()).setTimestamp()] });
   }
 
@@ -75,8 +75,8 @@ export async function handle(i, say, deps) {
     return say({ embeds: [e], ...(deny.length || r.missing.length ? { content: [deny.length ? `ไม่ใช่สกุลเงินของท่าน: ${deny.join(", ")}` : "", problems(r)].filter(Boolean).join(" · ") } : {}) });
   }
 
-  // ---------- /event trigger : ส่งข้อเสนอเหตุการณ์ให้หลายสกุล/ทุกสกุล ----------
-  if (n === "event" && sub === "trigger") {
+  // ---------- /event state : ส่งข้อเสนอเหตุการณ์ระดับรัฐให้หลายสกุล/ทุกสกุล ----------
+  if (n === "event" && (sub === "state" || sub === "trigger")) {
     const input = i.options.getString("code"), r = await resolveTargets(input, { all: ["rp"], allow: ["rp"] }), pb = problems(r);
     if (!r.rows.length) return say(pb || "ไม่พบสกุลเงินที่ระบุ");
     if (r.rows.length > CONFIRM_OVER && !i.options.getBoolean("confirm")) return say(`จะส่งข้อเสนอเหตุการณ์ถึง ${r.rows.length} สกุลเงิน (${r.rows.slice(0, 12).map(x => x.code).join(", ")}${r.rows.length > 12 ? "…" : ""}) กรุณาระบุ confirm เป็น true เพื่อยืนยัน`);
@@ -125,6 +125,7 @@ export async function handle(i, say, deps) {
     }
     if (!done.length) return say(`ไม่มีสกุลเงินที่ปรับได้${skipped.length ? ` (สูญเสียมูลค่าแล้ว ต้องใช้ usd: ${skipped.join(", ")})` : ""}`);
     await chunk(st);
+    await q(`update rate_phases set status='cancelled' where status in ('pending','applying') and code in (${done.map(x => sq(x.code)).join(",")})`).catch(() => {});   // ผู้ดูแลกำหนดค่าตรง: ยกเลิกเฟสที่ค้าง
     if (done.length === 1 && r.rows.length === 1) return say({ embeds: [await deps.rateEmbed(done[0])] });
     return say({ ...(pb || skipped.length ? { content: [pb, skipped.length ? `ข้าม (สูญเสียมูลค่าแล้ว): ${skipped.join(", ")}` : ""].filter(Boolean).join(" · ") } : {}),
       embeds: [summaryEmbed(`ปรับอัตรา ${sgn(p)} · ${labelOf(r, input)}`, done, { limit: 30, note: `ปรับแล้ว ${done.length} สกุล` })] });

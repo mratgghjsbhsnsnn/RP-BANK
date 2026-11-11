@@ -1,0 +1,207 @@
+// ช่องอัตโนมัติแยกตามหัวข้อ: แต่ละช่องได้ "ข้อมูลจริงของหัวข้อนั้น" ไม่ใช่ข้อความเดียวกันส่งซ้ำทุกช่อง
+//   rates   กระดานอัตราแลกเปลี่ยน (ข้อความเดียว แก้ไขสดทุกครั้งที่ค่าเงินขยับ ไม่ท่วมช่อง)
+//   market  ภาพรวมตลาดหลังจบรอบวิเคราะห์ (ตัวเลขล้วน: แข็งค่า/อ่อนค่า/ทรงตัว อันดับขึ้น-ลง เฟสที่กำลังปรับ)
+//   news    ข่าวสถานการณ์โลก (เฉพาะประเด็นจริงที่ AI สกัดได้ในรอบนั้น ไม่มีประเด็น = ไม่โพสต์)
+//   events  เหตุการณ์ (ระดับรัฐ / หลายประเทศ / ทุกประเทศ) และผลสรุป
+//   gold    ราคาทองคำ
+// ช่องที่ไม่ได้ตั้งค่าจะไม่ถูกส่ง (ยกเว้นระบบเดิม /announce: ยังรับ ภาพรวมตลาด และ เหตุการณ์ เพื่อให้ผู้ใช้เดิมใช้งานต่อได้)
+import { SlashCommandBuilder, EmbedBuilder, ChannelType, PermissionFlagsBits } from "discord.js";
+import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, barURL, lineURL, histPts, SRC_TH, announce } from "./lib.js";
+import * as phases from "./phases.js";
+import { stressIndex } from "./gold.js";
+
+export const TOPICS = {
+  rates:  { th: "กระดานอัตราแลกเปลี่ยน", about: "ตารางอัตราของทุกสกุลเงิน อัปเดตสด (ข้อความเดียว แก้ไขตลอด)" },
+  market: { th: "ภาพรวมตลาด", about: "สรุปตัวเลขตลาดหลังจบรอบวิเคราะห์ทุกรอบ" },
+  news:   { th: "ข่าวสถานการณ์โลก", about: "ประเด็นและข่าวที่สกัดจากการโรลเพลย์ในแต่ละรอบ" },
+  events: { th: "เหตุการณ์", about: "เหตุการณ์ระดับรัฐ หลายประเทศ ทุกประเทศ และผลสรุป" },
+  gold:   { th: "ทองคำ", about: "ราคาทองคำตลาดโลกและแนวโน้ม" },
+};
+const LEGACY_TOPICS = new Set(["market", "events"]);        // หัวข้อที่ระบบเดิม (/announce) เคยรับ
+
+export const channelOf = async topic => (await getMeta("ch:" + topic)) || null;
+async function anyTopicConfigured() { return (await q("select 1 as x from meta where k like 'ch:%' and v is not null and v!='' limit 1")).length > 0; }
+
+async function send(chId, payload) {
+  const ch = await ctx.bot.channels.fetch(chId);
+  return ch.send({ ...payload, allowedMentions: payload.allowedMentions || { parse: [] } });
+}
+
+// ส่งข้อความตามหัวข้อ คืน true เมื่อส่งสำเร็จ
+export async function post(topic, payload) {
+  try {
+    const id = await channelOf(topic);
+    if (id) { await send(id, payload); return true; }
+    if (LEGACY_TOPICS.has(topic)) return await announce(payload);
+  } catch (e) { console.error(`feed.post(${topic}):`, e.message); }
+  return false;
+}
+
+// ================= กระดานอัตราแลกเปลี่ยน (แก้ไขสด) =================
+const KIND_TH = { rp: "สกุลเงินโลกโรลเพลย์", union: "สกุลเงินรวม", real: "สกุลเงินจริง", gold: "ทองคำ" };
+let boardTimer = null, boardBusy = false, boardAgain = false;
+
+async function boardData() {
+  const cs = await q(`select c.code,c.name,coalesce(c.kind,'rp') as kind,c.rate,c.locked,
+    coalesce((select h.rate from rate_history h where h.code=c.code and h.created_at<=datetime('now','-1 day') order by h.id desc limit 1),
+             (select h.rate from rate_history h where h.code=c.code order by h.id asc limit 1)) as d1
+    from currencies c where c.code!='USD' order by c.code`);
+  const pend = await phases.pendingMap();
+  return { cs, pend };
+}
+function lineOfRate(c, pend) {
+  const p = c.d1 > 0 ? pct(c.rate, c.d1) : 0, ph = pend.get(c.code);
+  const arrow = c.rate <= 0 ? "x" : p > 0.005 ? "▲" : p < -0.005 ? "▼" : "■";
+  const val = c.rate > 0 ? `${fmt(c.rate)}` : "สูญเสียมูลค่า";
+  return `${arrow} ${c.code.padEnd(4)} ${val.padStart(12)}  ${c.rate > 0 ? sgn(p).padStart(8) : "".padStart(8)}${ph ? `  ⏳${ph.total - ph.left + 1}/${ph.total}` : ""}${c.locked && c.kind === "rp" ? "  (ล็อก)" : ""}`;
+}
+async function buildBoard() {
+  const { cs, pend } = await boardData();
+  const msgs = [];
+  for (const kind of ["rp", "union", "real", "gold"]) {
+    const list = cs.filter(c => c.kind === kind);
+    if (!list.length) continue;
+    for (let k = 0; k < list.length; k += 30) {
+      const part = list.slice(k, k + 30), last = k + 30 >= list.length;
+      const e = new EmbedBuilder().setColor(COL.blue)
+        .setTitle(`${KIND_TH[kind]}${list.length > 30 ? ` (${k / 30 + 1}/${Math.ceil(list.length / 30)})` : ""}`)
+        .setDescription("```\n" + part.map(c => lineOfRate(c, pend)).join("\n") + "\n```");
+      if (last) e.setFooter({ text: "AWB · ราคาต่อ 1 หน่วย เป็น USD · % = เทียบ 24 ชั่วโมงก่อน · ⏳ = กำลังทยอยปรับเป็นเฟส" }).setTimestamp();
+      msgs.push({ embeds: [e] });
+    }
+  }
+  if (!msgs.length) msgs.push({ embeds: [new EmbedBuilder().setColor(COL.gray).setTitle("กระดานอัตราแลกเปลี่ยน").setDescription("ยังไม่มีสกุลเงินในระบบ")] });
+  return msgs;
+}
+async function renderBoard() {
+  const id = await channelOf("rates");
+  if (!id) return { skipped: true };
+  const ch = await ctx.bot.channels.fetch(id), msgs = await buildBoard();
+  let ids = []; try { ids = JSON.parse((await getMeta("board:rates")) || "[]"); } catch { ids = []; }
+  const out = [];
+  for (let k = 0; k < msgs.length; k++) {
+    let m = null;
+    if (ids[k]) { try { m = await (await ch.messages.fetch(ids[k])).edit({ ...msgs[k], content: null }); } catch { m = null; } }
+    if (!m) m = await ch.send({ ...msgs[k], allowedMentions: { parse: [] } });
+    out.push(m.id);
+  }
+  for (const extra of ids.slice(msgs.length)) { try { await (await ch.messages.fetch(extra)).delete(); } catch { /* ignore */ } }
+  await setMeta("board:rates", JSON.stringify(out));
+  return { n: out.length };
+}
+// เรียกได้บ่อย: รวมการเรียกที่ติดกันให้เหลือการแก้ไขครั้งเดียว (ไม่เกินราวหนึ่งครั้งต่อ 45 วินาที)
+export function refreshBoard(now = false) {
+  if (boardBusy) { boardAgain = true; return; }
+  if (boardTimer && !now) return;
+  clearTimeout(boardTimer);
+  boardTimer = setTimeout(async () => {
+    boardTimer = null; boardBusy = true;
+    try { await renderBoard(); } catch (e) { console.error("rates board:", e.message); }
+    boardBusy = false;
+    if (boardAgain) { boardAgain = false; refreshBoard(); }
+  }, now ? 0 : 45000);
+}
+export const refreshBoardNow = async () => { boardBusy = true; try { return await renderBoard(); } finally { boardBusy = false; } };
+
+// ================= ภาพรวมตลาด (ตัวเลขล้วน) =================
+export async function marketEmbed(r, title) {
+  const ch = r.changes.map(x => ({ ...x, p: x.n === 0 ? -100 : pct(x.n, x.o) }));
+  const up = ch.filter(x => x.p > 0.05), dn = ch.filter(x => x.p < -0.05 && x.n > 0), zero = ch.filter(x => x.n === 0), flat = ch.length - up.length - dn.length - zero.length;
+  const avg = ch.length ? ch.reduce((a, b) => a + Math.max(b.p, -100), 0) / ch.length : 0;
+  const pend = await phases.pendingMap();
+  const tot = await q("select coalesce(kind,'rp') as kind,count(*) as n from currencies where code!='USD' group by 1");
+  const e = new EmbedBuilder().setColor(avg >= 0 ? COL.up : COL.down).setTitle(`ภาพรวมตลาดสกุลเงิน · ${title}`)
+    .setDescription(`รอบวิเคราะห์ที่ **${r.run.id}** · ประเมิน **${r.n}** สกุลเงิน\nแข็งค่า **${up.length}** · อ่อนค่า **${dn.length}** · ทรงตัว **${flat}** · สูญเสียมูลค่า **${zero.length}**\nเปลี่ยนแปลงเฉลี่ยตามเป้าหมายของรอบ **${sgn(avg)}**`);
+  const line = x => `**${x.code}** ${sgn(x.p)} → เป้าหมาย ${x.n > 0 ? fmt(x.n) + " USD" : "0"}${pend.get(x.code) ? ` · กำลังปรับ ${pend.get(x.code).total - pend.get(x.code).left}/${pend.get(x.code).total} เฟส` : ""}`;
+  const gain = [...up].sort((a, b) => b.p - a.p).slice(0, 5), lose = [...dn, ...zero].sort((a, b) => a.p - b.p).slice(0, 5);
+  if (gain.length) e.addFields({ name: "แข็งค่าสูงสุด", value: gain.map(line).join("\n").slice(0, 1000) });
+  if (lose.length) e.addFields({ name: "อ่อนค่าสูงสุด", value: lose.map(line).join("\n").slice(0, 1000) });
+  e.addFields({ name: "เฟสที่กำลังทยอยปรับ", value: pend.size ? `${pend.size} สกุลเงิน (ค่าจะขยับต่อเนื่องภายในไม่กี่ชั่วโมง ดูสดได้ที่กระดานอัตรา)` : "ไม่มี", inline: true },
+    { name: "สกุลเงินในระบบ", value: tot.map(t => `${KIND_TH[t.kind] || t.kind} ${t.n}`).join("\n").slice(0, 300), inline: true });
+  const top = [...ch].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.05).slice(0, 12);
+  if (top.length) e.setImage(barURL(top.map(x => x.code), top.map(x => +Math.max(x.p, -100).toFixed(2))));
+  e.setFooter({ text: `AWB · ตรวจสอบละเอียดด้วย /audit run id:${r.run.id}` }).setTimestamp();
+  return e;
+}
+
+// ================= ข่าวสถานการณ์โลก =================
+const KIND_NEWS = { coup: "รัฐประหาร", war: "สงคราม", sanction: "คว่ำบาตร", trade: "การค้า", policy: "นโยบาย", crisis: "วิกฤต", disaster: "ภัยพิบัติ", finance: "การเงิน", politics: "การเมือง", other: "อื่นๆ" };
+const DIR_TH = { positive: "เป็นบวกต่อค่าเงิน", negative: "เป็นลบต่อค่าเงิน", neutral: "ทิศทางไม่ชัดเจน" };
+export function newsEmbed(r, title) {
+  const issues = (r.issues || []).filter(x => x.headline);
+  if (!issues.length && !(r.world && r.world.trim())) return null;                       // ไม่มีข่าวจริง = ไม่โพสต์
+  const e = new EmbedBuilder().setColor(COL.blue).setTitle(`ข่าวสถานการณ์โลก · ${title}`).setTimestamp().setFooter({ text: "AWB · สกัดจากข้อความโรลเพลย์ที่ระบบอ่านในรอบนี้" });
+  if (r.world) e.setDescription(String(r.world).slice(0, 1500));
+  for (const x of issues.slice(0, 8)) {
+    const aff = [...(x.affected || []), ...(x.related || [])].slice(0, 8).join(", ");
+    e.addFields({ name: `${KIND_NEWS[x.kind] || "ประเด็น"} · ${String(x.headline).slice(0, 80)}`.slice(0, 250),
+      value: `${String(x.detail || "").slice(0, 300)}\nผู้ให้ข้อมูล: ${SRC_TH[x.src] || x.src || "-"}${x.by ? ` (${String(x.by).slice(0, 30)})` : ""}${aff ? `\nสกุลเงินที่เกี่ยวข้อง: ${aff}` : ""}${DIR_TH[x.direction] ? `\nแนวโน้ม: ${DIR_TH[x.direction]}` : ""}`.slice(0, 1000) });
+  }
+  if (issues.length > 8) e.addFields({ name: "ประเด็นอื่น", value: issues.slice(8).map(x => String(x.headline).slice(0, 50)).join(" · ").slice(0, 900) });
+  return e;
+}
+
+// ================= ทองคำ =================
+export async function goldEmbed() {
+  const [g] = await q("select rate from currencies where code='XAU'");
+  if (!(g?.rate > 0)) return null;
+  const hs = await histPts("XAU", 40), pts = hs.map(h => h.rate);
+  const [d1] = await q("select rate from rate_history where code='XAU' and created_at<=datetime('now','-1 day') order by id desc limit 1");
+  const p = d1?.rate > 0 ? pct(g.rate, d1.rate) : 0, st = await stressIndex().catch(() => null);
+  return new EmbedBuilder().setColor(p >= 0 ? COL.gold : COL.down).setTitle("ราคาทองคำตลาดโลก")
+    .setDescription(`# ${fmt(g.rate)} USD / ทรอยออนซ์\n${dir(p)} ${sgn(p)} ใน 24 ชั่วโมง${st != null ? `\nดัชนีความตึงเครียดของโลก **${(st * 100).toFixed(0)}/100** (ใช้กำหนดส่วนต่างราคาทองท้องถิ่น)` : ""}\nราคาในสกุลเงินอื่นดูด้วย /gold price`)
+    .setImage(lineURL(pts.length ? pts : [g.rate], p >= 0)).setFooter(foot()).setTimestamp();
+}
+
+// ================= หลังจบรอบวิเคราะห์: โพสต์ตามหัวข้อ =================
+// legacyEmbed = รายงานรวมแบบเดิม ใช้เมื่อยังไม่ได้ตั้งช่องหัวข้อใดเลย (ระบบเดิม /announce)
+export async function afterRun(r, title, legacyEmbed) {
+  const sent = [];
+  try {
+    if (!(await anyTopicConfigured())) { if (legacyEmbed) await announce({ embeds: [legacyEmbed] }); return sent; }
+    if (await channelOf("market")) { await post("market", { embeds: [await marketEmbed(r, title)] }); sent.push("market"); }
+    if (await channelOf("news")) { const n = newsEmbed(r, title); if (n) { await post("news", { embeds: [n] }); sent.push("news"); } }
+    if (await channelOf("gold")) { const g = await goldEmbed(); if (g) { await post("gold", { embeds: [g] }); sent.push("gold"); } }
+    if (await channelOf("rates")) { await refreshBoardNow().catch(e => console.error("board:", e.message)); sent.push("rates"); }
+  } catch (e) { console.error("feed.afterRun:", e.message); }
+  return sent;
+}
+
+// ================= คำสั่ง /autochannel =================
+const topicChoices = Object.entries(TOPICS).map(([v, t]) => ({ name: `${v} · ${t.th}`, value: v }));
+export const commands = [
+  new SlashCommandBuilder().setName("autochannel").setDescription("ตั้งค่าช่องอัตโนมัติแยกตามหัวข้อ (ผู้ดูแลระบบ)").setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addSubcommand(s => s.setName("set").setDescription("กำหนดช่องของหัวข้อ").addStringOption(o => o.setName("topic").setDescription("หัวข้อ").setRequired(true).addChoices(...topicChoices))
+      .addChannelOption(o => o.setName("channel").setDescription("ช่องที่จะโพสต์").setRequired(true).addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)))
+    .addSubcommand(s => s.setName("clear").setDescription("ยกเลิกช่องของหัวข้อ").addStringOption(o => o.setName("topic").setDescription("หัวข้อ").setRequired(true).addChoices(...topicChoices)))
+    .addSubcommand(s => s.setName("list").setDescription("แสดงช่องที่ตั้งไว้ทั้งหมด"))
+    .addSubcommand(s => s.setName("refresh").setDescription("สร้าง/อัปเดตกระดานอัตราแลกเปลี่ยนทันที")),
+];
+
+export async function handle(i, say) {
+  if (i.commandName !== "autochannel") return false;
+  const sub = i.options.getSubcommand();
+  if (sub === "list") {
+    const rows = await Promise.all(Object.entries(TOPICS).map(async ([k, t]) => { const id = await channelOf(k); return `**${k}** · ${t.th}: ${id ? `<#${id}>` : "ยังไม่ได้ตั้ง"}\n   ${t.about}`; }));
+    const legacy = await getMeta("announce");
+    return say(`${rows.join("\n")}\n\nช่องประกาศแบบเดิม (/announce): ${legacy ? `<#${legacy}>` : "ยังไม่ได้ตั้ง"}${legacy ? "\nช่องนี้รับเฉพาะ ภาพรวมตลาด และ เหตุการณ์ ของหัวข้อที่ยังไม่ได้ตั้งช่อง" : ""}`);
+  }
+  if (sub === "refresh") {
+    if (!(await channelOf("rates"))) return say("ยังไม่ได้ตั้งช่อง rates (ใช้ /autochannel set topic:rates)");
+    const r = await refreshBoardNow().catch(e => ({ err: e.message }));
+    return say(r.err ? `ไม่สามารถอัปเดตกระดานได้: ${r.err}` : `อัปเดตกระดานอัตราแลกเปลี่ยนเรียบร้อยแล้ว (${r.n} ข้อความ)`);
+  }
+  const topic = i.options.getString("topic");
+  if (sub === "clear") {
+    await q("delete from meta where k=?", ["ch:" + topic]);
+    if (topic === "rates") await q("delete from meta where k='board:rates'");
+    return say(`ยกเลิกช่องของหัวข้อ ${TOPICS[topic].th} เรียบร้อยแล้ว`);
+  }
+  const ch = i.options.getChannel("channel");
+  try {
+    await (await i.guild.channels.fetch(ch.id)).send({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`ช่อง${TOPICS[topic].th} พร้อมใช้งาน`).setDescription(TOPICS[topic].about).setFooter(foot())] });
+  } catch { return say(`ไม่สามารถส่งข้อความในช่อง <#${ch.id}> ได้ กรุณาให้บอทมีสิทธิ์ View Channel, Send Messages, Embed Links (และ Read Message History สำหรับช่อง rates) เฉพาะช่องนี้ แล้วลองใหม่`); }
+  await setMeta("ch:" + topic, ch.id);
+  if (topic === "rates") { await q("delete from meta where k='board:rates'"); await refreshBoardNow().catch(e => console.error("board:", e.message)); }
+  return say(`กำหนดช่อง${TOPICS[topic].th}เป็น <#${ch.id}> เรียบร้อยแล้ว${topic === "rates" ? " (สร้างกระดานอัตราแลกเปลี่ยนให้แล้ว)" : ""}`);
+}
