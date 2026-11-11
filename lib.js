@@ -22,8 +22,8 @@ const pct = (a, b) => (b > 0 ? (a / b - 1) * 100 : 0);
 const sgn = p => `${p >= 0 ? "+" : ""}${p.toFixed(2)}%`;
 const dir = p => (p > 0.005 ? "แข็งค่า" : p < -0.005 ? "อ่อนค่า" : "ทรงตัว");
 const today = () => new Date().toLocaleDateString("en-CA", { timeZone: TZN });
-// รอบวิเคราะห์ประจำวัน 2 รอบ: 00:00 และ 12:00 (ตามเขตเวลา TZN) คืนรหัสของรอบล่าสุดที่ถึงกำหนดแล้ว
-const slotKey = () => `${today()}:${Number(new Date().toLocaleString("en-GB", { timeZone: TZN, hour: "2-digit", hourCycle: "h23" })) >= 12 ? "12" : "00"}`;
+// รอบวิเคราะห์อัตโนมัติทุก 1 ชั่วโมง (ตามเขตเวลา TZN) คืนรหัสของรอบชั่วโมงปัจจุบัน เช่น 2026-11-11:14
+const slotKey = () => `${today()}:${String(Number(new Date().toLocaleString("en-GB", { timeZone: TZN, hour: "2-digit", hourCycle: "h23" }))).padStart(2, "0")}`;
 const sq = s => "'" + String(s).replace(/\s+/g, " ").replace(/'/g, "''") + "'";
 const sqlTime = ms => new Date(ms).toISOString().slice(0, 19).replace("T", " ");
 const unix = s => Math.floor(Date.parse(String(s).replace(" ", "T") + "Z") / 1000);
@@ -83,72 +83,70 @@ const histPts = async (code, n = 30) =>
   (await q("select rate,reason,detail,created_at from rate_history where code=? order by id desc limit ?", [code, n])).reverse();
 
 
-// ================= Gemini =================
+// ================= AI (มีระบบสำรองอัตโนมัติ) =================
+// ลำดับความพยายาม: โมเดลหลักของ Groq -> โมเดลสำรองของ Groq (คีย์เดิม ไม่ต้องสมัครเพิ่ม) -> Gemini (ถ้ามี GEMINI_API_KEY) -> OpenRouter (ถ้ามี OPENROUTER_API_KEY)
+// ถ้าตัวใดล้ม (โควตาเต็ม 429, เซิร์ฟเวอร์ล่ม, ตอบ JSON ไม่ได้) ระบบข้ามไปตัวถัดไปทันที และจำไว้ว่าตัวไหนติดโควตาจะพักไม่เรียกซ้ำจนกว่าจะพ้นเวลา
+// ตัวแปรที่ตั้งเองได้ (ไม่บังคับ): GROQ_MODELS (คั่นด้วยจุลภาค), GEMINI_API_KEY, GEMINI_MODEL, OPENROUTER_API_KEY, OPENROUTER_MODEL
+const GROQ_MODELS = (E.GROQ_MODELS || "openai/gpt-oss-20b,openai/gpt-oss-120b,llama-3.3-70b-versatile").split(",").map(x => x.trim()).filter(Boolean);
+const cooldown = new Map();                       // ชื่อตัวให้บริการ -> เวลา (ms) ที่กลับมาใช้ได้
+export const aiState = { last: null, lastAt: 0, failures: [] };
 
-async function askGemini(prompt, json = true) {
-  let err;
+const parseJSON = raw => JSON.parse(String(raw).replace(/^[`\s]*(json)?/i, "").replace(/[`\s]+$/, ""));
+async function post(url, headers, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+  let j = null; try { j = await r.json(); } catch { /* ไม่ใช่ JSON */ }
+  if (!r.ok) { const e = new Error(`HTTP ${r.status} ${JSON.stringify(j?.error || j || "").slice(0, 200)}`); e.status = r.status; e.retryAfter = Number(r.headers.get("retry-after")) || 0; throw e; }
+  return j;
+}
+const openaiStyle = (url, key, model, extra = {}) => async (prompt, json) => {
+  const j = await post(url, { Authorization: `Bearer ${key}` }, { model, messages: [{ role: "user", content: prompt }], max_tokens: 8192, ...(json ? { response_format: { type: "json_object" } } : {}), ...extra });
+  return j.choices?.[0]?.message?.content;
+};
+function providers() {
+  const list = [];
+  if (E.GROQ_API_KEY) for (const m of GROQ_MODELS) list.push({ name: `groq:${m}`, call: openaiStyle("https://api.groq.com/openai/v1/chat/completions", E.GROQ_API_KEY, m) });
+  if (E.GEMINI_API_KEY) {
+    const m = E.GEMINI_MODEL || "gemini-2.5-flash";
+    list.push({ name: `gemini:${m}`, call: async (prompt, json) => {
+      const j = await post(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { "x-goog-api-key": E.GEMINI_API_KEY },
+        { contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { maxOutputTokens: 8192, ...(json ? { responseMimeType: "application/json" } : {}) } });
+      return j.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("");
+    } });
+  }
+  if (E.OPENROUTER_API_KEY) {
+    const m = E.OPENROUTER_MODEL || "meta-llama/llama-3.3-70b-instruct:free";
+    list.push({ name: `openrouter:${m}`, call: openaiStyle("https://openrouter.ai/api/v1/chat/completions", E.OPENROUTER_API_KEY, m) });
+  }
+  return list;
+}
 
-  for (let t = 0; t < 3; t++) {
-    try {
-      const r = await fetch(
-        "https://api.groq.com/openai/v1/chat/completions",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${E.GROQ_API_KEY}`
-          },
-          body: JSON.stringify({
-            model: "openai/gpt-oss-20b",
-            messages: [
-              {
-                role: "user",
-                content: prompt
-              }
-            ],
-            max_tokens: 8192,
-            ...(json
-              ? { response_format: { type: "json_object" } }
-              : {})
-          })
-        }
-      );
-
-      const j = await r.json();
-
-      if (!r.ok) {
-        throw new Error(
-          "Groq: " +
-          JSON.stringify(j.error || j).slice(0, 300)
-        );
-      }
-
-      const raw = j.choices?.[0]?.message?.content;
-
-      if (!raw) {
-        throw new Error(
-          "Groq: ไม่พบข้อความตอบกลับ " +
-          JSON.stringify(j).slice(0, 200)
-        );
-      }
-
-      return json
-        ? JSON.parse(
-            raw.replace(/^[`\s]*(json)?/i, "")
-               .replace(/[`\s]+$/, "")
-          )
-        : raw.trim();
-
-    } catch (e) {
-      err = e;
-
-      if (t < 2) {
-        await sleep(15000 * (t + 1));
+async function askGemini(prompt, json = true) {          // ชื่อเดิมคงไว้เพื่อไม่ให้ไฟล์อื่นต้องแก้ ตอนนี้ทำงานเป็นระบบหลายผู้ให้บริการ
+  const errs = [];
+  const all = providers();
+  if (!all.length) throw new Error("ไม่พบคีย์ AI: ตั้งค่า GROQ_API_KEY (หรือ GEMINI_API_KEY / OPENROUTER_API_KEY)");
+  // รอบแรกข้ามตัวที่กำลังพักโควตา ถ้าไม่เหลือตัวไหนเลยให้ลองทั้งหมดอีกครั้ง
+  const now = () => Date.now();
+  let order = all.filter(p => (cooldown.get(p.name) || 0) <= now());
+  if (!order.length) order = all;
+  for (const p of order) {
+    for (let t = 0; t < 2; t++) {
+      try {
+        const raw = await p.call(prompt, json);
+        if (!raw) throw new Error("ไม่พบข้อความตอบกลับ");
+        const out = json ? parseJSON(raw) : String(raw).trim();
+        if (aiState.last && aiState.last !== p.name) console.log(`AI: ใช้ ${p.name} (ตัวก่อนหน้า ${aiState.last} ใช้ไม่ได้)`);
+        aiState.last = p.name; aiState.lastAt = now();
+        return out;
+      } catch (e) {
+        errs.push(`${p.name}: ${String(e.message).slice(0, 140)}`);
+        if (e.status === 429 || e.status === 413) { cooldown.set(p.name, now() + Math.min(Math.max((e.retryAfter || 60) * 1000, 30000), 15 * 60000)); break; }     // โควตาเต็ม: ไปตัวถัดไปทันที
+        if (e.status === 401 || e.status === 403 || e.status === 404) { cooldown.set(p.name, now() + 60 * 60000); break; }     // คีย์ผิด/ไม่มีสิทธิ์/ไม่มีโมเดล: พักนาน
+        if (t === 0) await sleep(3000);                  // ข้อผิดพลาดชั่วคราว ลองซ้ำหนึ่งครั้งก่อนข้าม
       }
     }
   }
-
-  throw err;
+  aiState.failures = errs.slice(-6);
+  throw new Error("AI ใช้งานไม่ได้ทุกตัว: " + errs.slice(-4).join(" | "));
 }
 
 const promptIssues = (world, prev, catalog, roster, story, react) => `คุณคือนักวิเคราะห์ข่าวเศรษฐกิจ การเมือง การค้า และความขัดแย้งของโลกโรลเพลย์สมมติ งานนี้คือ "สกัดประเด็น" จากข้อมูลที่ระบบรวบรวม (ยังไม่ต้องกำหนดอัตราแลกเปลี่ยน) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
@@ -181,7 +179,7 @@ ${react}
 const promptBatch = (world, overview, rel, batch) => `คุณคือนักเศรษฐศาสตร์ของโลกโรลเพลย์สมมติ rate = มูลค่า 1 หน่วยเป็นดอลลาร์สหรัฐ (USD คงที่ ไม่ต้องวิเคราะห์) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
 
 บริบทพื้นหลัง (อ้างอิงเท่านั้น ห้ามใช้เป็นเหตุผลให้ค่าเปลี่ยน): ${String(world).slice(0, 500)}
-ประเด็นใหม่ของรอบนี้ (JSON): ${JSON.stringify(rel)}
+ประเด็นใหม่ของรอบนี้ (JSON, i = หมายเลขประเด็น, msgs = หมายเลขข้อความต้นทาง): ${JSON.stringify(rel.map(({ src_msgs, ...r }) => r))}
 อัตราปัจจุบันของทุกสกุลเงิน (code:rate): ${overview}
 
 งาน: ประเมินว่าแต่ละสกุลเงินด้านล่างควรเปลี่ยนแปลงกี่ร้อยละในรอบนี้ เทียบกับ rate ปัจจุบัน โดยประเมินผลทางตรงและทางอ้อมของ "ประเด็นใหม่ของรอบนี้" เท่านั้น
@@ -194,7 +192,7 @@ const promptBatch = (world, overview, rel, batch) => `คุณคือนั�
 - สกุลเงินที่ได้รับผลโดยตรงจากประเด็นที่น่าเชื่อถือ (ความน่าเชื่อถือ×ความเกี่ยวข้อง ≥ 0.4) ห้ามตอบ none หรือ 0 ต้องมีค่าตามเกณฑ์ข้างต้น
 กติกา:
 - change_pct: บวก = แข็งค่า ลบ = อ่อนค่า 0 = ทรงตัว −100 = สูญเสียมูลค่าทั้งหมด (ใช้ได้เมื่อ severity = collapse และมีหลักฐานชัดเจนเท่านั้น)
-- severity: none (≤0.5%) | minor (≤5%) | moderate (≤15%) | major (≤40%) | severe (≤80%) | collapse (ล่มสลาย ลดได้ถึง 100%)
+- severity: none (≤1%) | minor (≤8%) | moderate (≤22%) | major (≤50%) | severe (≤90%) | collapse (ล่มสลาย ลดได้ถึง 100%)
 - ประกาศของเจ้าของสกุลเงินเกี่ยวกับสกุลเงินของตน (src=owner) มีผลทันทีตามความรุนแรง ให้ระบุใน factors
 - ข้อมูลอื่นให้ระบุ confidence (0 ถึง 1) = ความน่าเชื่อถือ × ความเกี่ยวข้อง ระบบจะลดผลตามค่านี้ไม่เกินราว 60% (ไม่ต้องลดค่า change_pct ซ้ำเอง)
 - ปฏิกิริยาสนับสนุน/คัดค้านเป็นหลักฐานประกอบ ไม่ใช่การรับรอง ห้ามให้อัตราเปลี่ยนเพราะจำนวนปฏิกิริยาเพียงอย่างเดียว
@@ -202,9 +200,14 @@ const promptBatch = (world, overview, rel, batch) => `คุณคือนั�
 - ห้ามนับซ้ำกับสิ่งที่ปรับไปแล้วในรอบก่อนหรือ [AWB EVENT]
 - ข้อมูลทุกชิ้นใช้ครั้งเดียว สถานะโลกเดิมหรืออัตราปัจจุบันไม่ใช่เหตุผลให้เปลี่ยนค่า ค่าที่ไม่มีประเด็นใหม่รองรับต้องเป็น none และ 0
 
+หลักการเขียนเหตุผล (สำคัญมาก ผู้เล่นและผู้ดูแลระบบจะอ่านเพื่อตรวจสอบ ห้ามมีข้อกังขา):
+- สกุลเงินที่เปลี่ยนแปลง (change_pct ไม่ใช่ 0) ต้องเขียน reason อย่างละเอียด 250 ถึง 500 ตัวอักษร ประกอบด้วย (1) เหตุการณ์ต้นเหตุคืออะไร อ้างหมายเลขประเด็น (i) และหมายเลขข้อความ (#n) (2) ใครเป็นผู้ประกาศหรือเป็นแหล่งข้อมูล (3) กลไกที่ทำให้ค่าเงินของประเทศนี้ขึ้นหรือลงตามหลักเศรษฐศาสตร์ (4) เป็นผลโดยตรงหรือทางอ้อม (5) ที่มาของขนาด เช่น เทียบกับเกณฑ์ขนาดผลกระทบข้อใด ทำไมจึงได้ตัวเลขนี้
+- ห้ามเขียนเหตุผลลอยๆ เช่น "ความผันผวนสูง" หรือ "ตลาดไม่แน่นอน" โดยไม่ระบุเหตุการณ์จริง ถ้าระบุเหตุการณ์ต้นเหตุไม่ได้ ให้ตอบ none และ 0
+- สกุลเงินที่ไม่เปลี่ยนแปลง ให้ reason สั้นไม่เกิน 60 ตัวอักษร
+- factors แยกตามแต่ละสาเหตุ (ไม่เกิน 4): issue = หมายเลขประเด็น i, kind = direct หรือ indirect, msgs = หมายเลขข้อความต้นทาง, mech = กลไกที่ส่งผล 1 ประโยค ไม่เกิน 150 ตัวอักษร, effect_pct = ส่วนที่แต่ละสาเหตุมีผลต่อ change_pct
 สกุลเงินที่ต้องประเมิน: ${JSON.stringify(batch)}
 ตอบเป็น JSON array ครบทุกสกุลเงิน:
-[{"code":"XYZ","change_pct":-12.5,"severity":"moderate","confidence":0.8,"reason":"เหตุผลทางการ ไม่เกิน 120 ตัวอักษร","factors":[{"src":"owner|rep|public|reaction|system|world","label":"สั้นๆ","effect_pct":-10,"weight":0.7}]}]`;
+[{"code":"XYZ","change_pct":-12.5,"severity":"moderate","confidence":0.8,"reason":"เหตุผลละเอียดตามหลักการข้างบน","factors":[{"src":"owner|rep|public|reaction|system|world","label":"ชื่อสาเหตุสั้นๆ","issue":1,"kind":"direct|indirect","msgs":[3],"mech":"กลไกที่ส่งผล","effect_pct":-10,"weight":0.7}]}]`;
 
 // ================= กำหนดอัตราใหม่ (กฎอยู่ในโค้ด) =================
 // ค่ามาตรฐานของผลกระทบตามชนิดประเด็น (ร้อยละ, บวก = แข็งค่า) ใช้เป็นเกณฑ์ขั้นต่ำเมื่อ AI ให้ค่าต่ำเกินไปทั้งที่ประเด็นสำคัญและเชื่อถือได้
@@ -227,13 +230,15 @@ function fallbackFromIssues(code, issues) {
     const base = (KIND_BASE[s.kind] || KIND_BASE.other)[dirn], mag = s.magnitude in MAG_F ? s.magnitude : "minor";
     let ch = base * MAG_F[mag] * (0.6 + 0.4 * strength) * (hit ? 1 : 0.35);
     ch = clamp(ch, -DOWNCAP[mag === "collapse" ? "severe" : mag], UPCAP[mag === "collapse" ? "severe" : mag]);
-    if (!best || Math.abs(ch) > Math.abs(best.ch)) best = { ch, mag, s, strength, hit };
+    if (!best || Math.abs(ch) > Math.abs(best.ch)) best = { ch, mag, s, strength, hit, dirn };
   }
   if (!best) return null;
-  const owner = best.s.src === "owner" || best.s.src === "rep";
-  return { min: Math.abs(best.ch) * 0.6, x: { code, change_pct: +best.ch.toFixed(2), severity: best.mag === "collapse" ? "severe" : best.mag, confidence: owner ? 1 : clamp(0.5 + 0.5 * best.strength, 0, 1),
-    reason: `${best.s.headline || "ประเด็นสำคัญ"}`.slice(0, 120),
-    factors: [{ src: best.s.src === "owner" ? "owner" : best.s.src === "rep" ? "rep" : "world", label: String(best.s.headline || "ประเด็นสำคัญ").slice(0, 80), effect_pct: +best.ch.toFixed(2), weight: +clamp(best.strength, 0, 1).toFixed(2) }] } };
+  const owner = best.s.src === "owner" || best.s.src === "rep", K = best.s;
+  const kindTh = { coup: "รัฐประหาร", war: "สงคราม", sanction: "คว่ำบาตร", crisis: "วิกฤต", disaster: "ภัยพิบัติ", finance: "การเงิน", trade: "การค้า", policy: "นโยบาย", politics: "การเมือง", other: "อื่นๆ" }[K.kind] || "อื่นๆ";
+  const why = `ระบบปรับตามเกณฑ์มาตรฐานของประเด็น${best.hit ? "ที่กระทบโดยตรง" : "ที่กระทบทางอ้อม"} "${K.headline || "ประเด็นสำคัญ"}" (ชนิด${kindTh} ทิศทาง${best.dirn === "pos" ? "บวก" : "ลบ"} ขนาด ${best.mag}) ${K.detail ? `รายละเอียด: ${String(K.detail).slice(0, 220)} ` : ""}เนื่องจากความน่าเชื่อถือ×ความเกี่ยวข้อง = ${best.strength.toFixed(2)} สูงพอ จึงไม่ปล่อยให้ผลเป็นศูนย์`;
+  return { min: Math.abs(best.ch) * 0.6, x: { code, change_pct: +best.ch.toFixed(2), severity: best.mag === "collapse" ? "severe" : best.mag, confidence: owner ? 1 : clamp(0.5 + 0.5 * best.strength, 0, 1), _fb: true,
+    reason: why.slice(0, 600),
+    factors: [{ src: K.src === "owner" ? "owner" : K.src === "rep" ? "rep" : "world", label: String(K.headline || "ประเด็นสำคัญ").slice(0, 80), issue: K.i, kind: best.hit ? "direct" : "indirect", msgs: (K.msgs || []).slice(0, 4), mech: `เกณฑ์มาตรฐานชนิด${kindTh} ขนาด ${best.mag}`, effect_pct: +best.ch.toFixed(2), weight: +clamp(best.strength, 0, 1).toFixed(2) }] } };
 }
 
 function decide(c, x) {
@@ -241,29 +246,74 @@ function decide(c, x) {
   const sev = typeof x.severity === "string" && x.severity in UPCAP ? x.severity : "minor";
   const factors = (Array.isArray(x.factors) ? x.factors : []).slice(0, 6).map(f => ({
     src: String(f.src || "world").slice(0, 12), label: String(f.label || "").slice(0, 80),
+    issue: Number.isFinite(Number(f.issue)) ? Number(f.issue) : null, kind: f.kind === "indirect" ? "indirect" : "direct",
+    msgs: (Array.isArray(f.msgs) ? f.msgs : []).map(Number).filter(Number.isFinite).slice(0, 4), mech: String(f.mech || "").slice(0, 200),
     effect_pct: +(Number(f.effect_pct) || 0).toFixed(2), weight: +clamp(Number(f.weight) || 0, 0, 1).toFixed(2) }));
   const owner = factors.some(f => f.src === "owner" && f.weight >= 0.5);
   const official = factors.some(f => f.src === "rep" && f.weight >= 0.5);
   let conf = Number(x.confidence); conf = isFinite(conf) ? clamp(conf, 0, 1) : 0.6;
   let ch = Number(x.change_pct); if (!isFinite(ch)) ch = 0;
+  const calc = { ai: +ch.toFixed(2), capped: null, conf_mult: 1, floored: false, fb: !!x._fb };
   const zero = sev === "collapse" && ch <= -99 && (owner || conf >= 0.8);
   if (zero) ch = -100;
   else {
-    ch = clamp(ch, -DOWNCAP[sev], UPCAP[sev]);
+    ch = clamp(ch, -DOWNCAP[sev], UPCAP[sev]); calc.capped = +ch.toFixed(2);
     // เดิมคูณด้วยความเชื่อมั่นตรงๆ ทำให้ค่าเหลือน้อยมาก: ปรับให้ความเชื่อมั่นต่ำลดผลได้ไม่เกินราว 60% และเจ้าหน้าที่/ผู้แทนลดได้น้อยกว่า
-    if (!owner) ch *= official ? Math.max(0.4 + 0.6 * conf, 0.8) : 0.4 + 0.6 * conf;
+    if (!owner) { calc.conf_mult = +(official ? Math.max(0.4 + 0.6 * conf, 0.8) : 0.4 + 0.6 * conf).toFixed(2); ch *= calc.conf_mult; }
     const mm = MINMAG[sev] || 0;
-    if (mm && ch !== 0 && Math.abs(ch) < mm) ch = Math.sign(ch) * mm;      // ขั้นต่ำตามความรุนแรง
+    if (mm && ch !== 0 && Math.abs(ch) < mm) { ch = Math.sign(ch) * mm; calc.floored = true; }      // ขั้นต่ำตามความรุนแรง
     ch = Math.max(ch, -90);
     if (sev === "collapse") ch = Math.min(ch, 0);
   }
-  return { ch: +ch.toFixed(3), zero, sev, conf: +conf.toFixed(2), owner, reason: String(x.reason || "").slice(0, 200), factors };
+  return { ch: +ch.toFixed(3), zero, sev, conf: +conf.toFixed(2), owner, reason: String(x.reason || "").slice(0, 700), factors, calc };
+}
+
+// ================= คำอธิบายเหตุผลของการเปลี่ยนแปลง (ใช้ในแจ้งเตือนเจ้าของสกุลเงินและ /audit why) =================
+// รับแถวจาก analysis_log (old_rate,new_rate,severity,confidence,reason,factors) หรือรูปแบบย่อ (o,n) คืนรายการ { name, value } สำหรับ embed
+function explainFields(x) {
+  let f = {}; try { f = JSON.parse(x.factors || "{}"); } catch { f = {}; }
+  const o = x.o ?? x.old_rate, n = x.n ?? x.new_rate, c = f.calc || {}, out = [];
+  const clip = (t, m = 1000) => String(t).length > m ? String(t).slice(0, m - 1) + "…" : String(t);
+  const reason = String(x.reason || "").trim();
+  out.push({ name: "สาเหตุของการเปลี่ยนแปลง", value: clip(reason || "ไม่มีบันทึกเหตุผล") + (reason.length && reason.length < 70 ? "\n(รอบนี้ระบบบันทึกเหตุผลแบบย่อ)" : "") });
+  const fs = Array.isArray(f.factors) ? f.factors : [];
+  if (fs.length) {
+    const lines = fs.map(a => `• ${a.label || "ปัจจัย"} → ${sgn(a.effect_pct || 0)} (${a.kind === "indirect" ? "ทางอ้อม" : "ทางตรง"} · ผู้ให้ข้อมูล: ${SRC_TH[a.src] || a.src || "-"} · น้ำหนัก ${a.weight ?? "-"})${a.mech ? `\n   กลไก: ${a.mech}` : ""}${a.issue ? ` [ประเด็นที่ ${a.issue}]` : ""}`);
+    out.push({ name: "ปัจจัยที่นำมาคำนวณ", value: clip(lines.join("\n")) });
+  }
+  const srcs = Array.isArray(f.sources) ? f.sources : [];
+  if (srcs.length) {
+    const blocks = srcs.map(s => `**ประเด็นที่ ${s.i ?? "-"}: ${s.headline || s.h || "-"}** (${s.direct ? "กระทบโดยตรง" : "กระทบทางอ้อม"})\nผู้ให้ข้อมูล: ${SRC_TH[s.src] || s.src || "-"}${s.by ? ` (${s.by})` : ""}${s.cred != null ? ` · ความน่าเชื่อถือ ${s.cred}` : ""}` +
+      (s.msgs || []).map(m => `\nข้อความ #${m.n} โดย ${m.a || "-"} ช่อง ${m.c || "-"}${m.t ? ` (${String(m.t).slice(0, 16)})` : ""}: “${m.x}”`).join(""));
+    let buf = "", k = 0;
+    for (const b of blocks) { if ((buf + "\n\n" + b).length > 1000 && buf) { out.push({ name: k++ ? "ที่มาของข้อมูล (ต่อ)" : "ที่มาของข้อมูล", value: clip(buf) }); buf = b; } else buf = buf ? buf + "\n\n" + b : b; }
+    if (buf) out.push({ name: k ? "ที่มาของข้อมูล (ต่อ)" : "ที่มาของข้อมูล", value: clip(buf) });
+  }
+  const steps = [];
+  if (c.ai != null) {
+    steps.push(`AI ประเมินเบื้องต้น ${sgn(c.ai)} (ระดับ ${f.sev || x.severity || "-"})`);
+    if (c.capped != null && c.capped !== c.ai) steps.push(`จำกัดตามเพดานของระดับนี้เหลือ ${sgn(c.capped)}`);
+    steps.push(f.owner ? "ประกาศโดยเจ้าของสกุลเงิน จึงไม่ลดตามความเชื่อมั่น" : `ปรับตามความเชื่อมั่น ${f.conf ?? x.confidence} (ตัวคูณ ${c.conf_mult})`);
+    if (c.floored) steps.push("ยกเป็นขั้นต่ำของระดับความรุนแรง");
+    if (c.fb) steps.push("ระบบยกตามเกณฑ์มาตรฐานของประเด็น เพราะผลที่ AI ประเมินต่ำเกินไป");
+  }
+  if (n != null && o > 0) steps.push(`ผลสุดท้าย ${n > 0 ? sgn(pct(n, o)) : "สูญเสียมูลค่าทั้งหมด"} จาก ${fmt(o)} เป็น ${fmt(n)} USD`);
+  if (f.phases) steps.push(`ทยอยปรับเป็น ${f.phases} เฟส ห่างกันเฟสละ ${PHASE_MIN} นาที`);
+  if (steps.length) out.push({ name: "วิธีคำนวณขนาดการเปลี่ยนแปลง", value: clip(steps.map((t, k) => `${k + 1}. ${t}`).join("\n")) });
+  // embed ของ Discord รวมกันได้ไม่เกิน 6000 ตัวอักษร: คงสาเหตุและวิธีคำนวณไว้เสมอ ย่อส่วนที่มาเมื่อยาวเกิน
+  let total = out.reduce((a, b) => a + b.name.length + b.value.length, 0);
+  for (let k = out.length - 1; k >= 0 && total > 4300; k--) {
+    if (out[k].name.startsWith("ที่มาของข้อมูล") || out[k].name === "ปัจจัยที่นำมาคำนวณ") {
+      const cut = Math.min(out[k].value.length - 200, total - 4300); if (cut > 0) { out[k].value = out[k].value.slice(0, out[k].value.length - cut - 1) + "…"; total -= cut; }
+    }
+  }
+  return out;
 }
 
 // ================= ปรับค่าเงินเป็นเฟส =================
 // การเปลี่ยนแปลงทุกครั้งถูกแบ่งเป็น 2-10 เฟส (ตามขนาด) ทยอยปรับทีละเฟสห่างกัน PHASE_MIN นาที (ค่าเริ่มต้น 10)
 // ผลคูณของทุกเฟสเท่ากับเป้าหมายพอดี ขนาดแต่ละเฟสไม่เท่ากัน (ต้นเบา กลางหนัก ปลายเบา) และคำนวณแบบกำหนดผลได้ (ใช้ seed) เพื่อให้รันซ้ำได้ผลเท่าเดิม
-const PHASE_MIN = Number(E.PHASE_MIN) || 10;
+const PHASE_MIN = Number(E.PHASE_MIN) || 5;
 const hashSeed = str => { let h = 2166136261; for (const ch of String(str)) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); } return h >>> 0; };
 const rng = seed => () => { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 function planPhases(chPct, zero, seedKey) {
@@ -292,8 +342,8 @@ const phaseSQL = (src, code, runId, muls, reasonExpr, detailExpr, from) => muls.
 function rowSQL(runId, c, d) {
   const C = sq(c.code), R = runId;
   const nr = d.zero ? "0.0" : `cast(printf('%.8g', max(0.0, rate*(1+${d.ch}/100.0))) as real)`;
-  const detail = sq(JSON.stringify({ sev: d.sev, conf: d.conf, ch: d.ch, owner: !!d.owner, factors: d.factors }));
   const muls = planPhases(d.ch, d.zero, `${R}:${c.code}`);
+  const detail = sq(JSON.stringify({ sev: d.sev, conf: d.conf, ch: d.ch, owner: !!d.owner, calc: d.calc || null, factors: d.factors, sources: d.sources || [], phases: muls.length }));
   const st = [`insert or ignore into analysis_log (run_id,code,old_rate,change_pct,new_rate,severity,confidence,reason,factors) select ${R},code,rate,${d.ch},${nr},${sq(d.sev)},${d.conf},${sq(d.reason)},${detail} from currencies where code=${C} and locked=0 and rate>0;`];
   if (!muls.length) {                                   // ไม่มีการเปลี่ยนแปลง: บันทึกจุดทรงตัวในประวัติเหมือนเดิม
     st.push(`update currencies set rate=(select new_rate from analysis_log where run_id=${R} and code=${C}) where code=${C} and locked=0 and exists (select 1 from analysis_log where run_id=${R} and code=${C});`,
@@ -319,4 +369,4 @@ async function announce(payload) {
   } catch (e) { console.error("announce:", e.message); return false; }
 }
 
-export { PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, KIND_BASE, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce };
+export { explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, KIND_BASE, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce };

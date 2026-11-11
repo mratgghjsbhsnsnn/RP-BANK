@@ -110,8 +110,9 @@ export async function marketEmbed(r, title) {
   const avg = ch.length ? ch.reduce((a, b) => a + Math.max(b.p, -100), 0) / ch.length : 0;
   const pend = await phases.pendingMap();
   const tot = await q("select coalesce(kind,'rp') as kind,count(*) as n from currencies where code!='USD' group by 1");
-  const e = new EmbedBuilder().setColor(avg >= 0 ? COL.up : COL.down).setTitle(`ภาพรวมตลาดสกุลเงิน · ${title}`)
-    .setDescription(`รอบวิเคราะห์ที่ **${r.run.id}** · ประเมิน **${r.n}** สกุลเงิน\nแข็งค่า **${up.length}** · อ่อนค่า **${dn.length}** · ทรงตัว **${flat}** · สูญเสียมูลค่า **${zero.length}**\nเปลี่ยนแปลงเฉลี่ยตามเป้าหมายของรอบ **${sgn(avg)}**`);
+  const quiet = !(r.issues || []).length && !up.length && !dn.length && !zero.length;
+  const e = new EmbedBuilder().setColor(quiet ? COL.gray : avg >= 0 ? COL.up : COL.down).setTitle(`ภาพรวมตลาดสกุลเงิน · ${title}`)
+    .setDescription(quiet ? `วิเคราะห์รอบที่ **${r.run.id}** เรียบร้อยแล้ว ประเมิน **${r.n}** สกุลเงิน\nไม่พบเหตุการณ์ใหม่ในรอบนี้ อัตราแลกเปลี่ยนทรงตัว` : `รอบวิเคราะห์ที่ **${r.run.id}** · ประเมิน **${r.n}** สกุลเงิน\nแข็งค่า **${up.length}** · อ่อนค่า **${dn.length}** · ทรงตัว **${flat}** · สูญเสียมูลค่า **${zero.length}**\nเปลี่ยนแปลงเฉลี่ยตามเป้าหมายของรอบ **${sgn(avg)}**`);
   const line = x => `**${x.code}** ${sgn(x.p)} → เป้าหมาย ${x.n > 0 ? fmt(x.n) + " USD" : "0"}${pend.get(x.code) ? ` · กำลังปรับ ${pend.get(x.code).total - pend.get(x.code).left}/${pend.get(x.code).total} เฟส` : ""}`;
   const gain = [...up].sort((a, b) => b.p - a.p).slice(0, 5), lose = [...dn, ...zero].sort((a, b) => a.p - b.p).slice(0, 5);
   if (gain.length) e.addFields({ name: "แข็งค่าสูงสุด", value: gain.map(line).join("\n").slice(0, 1000) });

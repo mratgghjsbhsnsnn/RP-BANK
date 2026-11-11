@@ -3,7 +3,7 @@ import crypto from "crypto";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
-import { fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce } from "./lib.js";
+import { explainFields, fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild } from "./chatfilter.js";
 import { assessRemedies, applyRemedies } from "./remedy.js";
@@ -176,7 +176,7 @@ async function collect(run, reps) {
     if (e.channel === "บันทึกสถานการณ์") notes++;
     if (e.msg_id) { idx.set(e.msg_id, n); info.set(e.msg_id, { n, author_id: e.author_id }); }
     const re = e.ref_id && idx.has(e.ref_id) ? ` (ตอบ #${idx.get(e.ref_id)})` : "";
-    items.push({ n, content: e.content, author_id: e.author_id, created_at: e.created_at, keepAlways: e.channel === "บันทึกสถานการณ์", text: `#${n} [${e.channel}] ${e.author}${tag}${re}: ${e.content}` });
+    items.push({ n, author: e.author, channel: e.channel, content: e.content, author_id: e.author_id, created_at: e.created_at, keepAlways: e.channel === "บันทึกสถานการณ์", text: `#${n} [${e.channel}] ${e.author}${tag}${re}: ${e.content}` });
   }
   const rx = await q("select msg_id,user_id,emoji from reactions where msg_id in (select msg_id from reactions where analyzed=0 and created_at<=?)", [run.started_at]);
   const by = new Map();
@@ -230,6 +230,10 @@ async function processRun(run) {
       const o = await askGemini(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react));
       // ประเด็นต้องมีข้อความใหม่ที่ผ่านการคัดกรองรองรับ และมีความน่าเชื่อถือ×ความเกี่ยวข้องไม่ต่ำเกินไป (กันประเด็นที่ AI ดึงจากข้อมูลเก่า)
       issues = (Array.isArray(o.issues) ? o.issues : []).filter(x => (Array.isArray(x.msgs) ? x.msgs : []).some(m => inp.valid.has(Number(m))) && (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.15).slice(0, 30);
+      issues = issues.map((s, k) => ({ ...s, i: k + 1, src_msgs: (Array.isArray(s.msgs) ? s.msgs : []).map(Number).filter(m => inp.valid.has(m)).slice(0, 4).map(m => {
+        const it = (inp.kept || []).find(z => z.n === m);
+        return it ? { n: m, a: String(it.author || "").slice(0, 30), c: String(it.channel || "").slice(0, 30), t: it.created_at, x: String(it.content || "").replace(/\s+/g, " ").slice(0, 140) } : null;
+      }).filter(Boolean) }));                                       // เก็บหมายเลขประเด็นและข้อความต้นทางไว้อ้างอิงในคำอธิบายเหตุผล
       world = String(o.summary || world).slice(0, 800);
       await setMeta("world", world);
       await setMeta("issues_ongoing", JSON.stringify(issues.filter(x => x.ongoing).slice(0, 8)));
@@ -238,8 +242,8 @@ async function processRun(run) {
   }
   const overview = all.filter(c => c.kind !== "gold").map(c => `${c.code}:${fmt(c.rate)}`).join(" ");
   let failed = 0, ai = false;
-  for (let k = 0; k < todo.length; k += 20) {
-    const slice = todo.slice(k, k + 20), codes = new Set(slice.map(c => c.code));
+  for (let k = 0; k < todo.length; k += 10) {
+    const slice = todo.slice(k, k + 10), codes = new Set(slice.map(c => c.code));
     const rel = issues.filter(s => !(s.affected || []).length || [...(s.affected || []), ...(s.related || [])].some(a => codes.has(String(a).toUpperCase())));
     try {
       let out = [];
@@ -254,9 +258,12 @@ async function processRun(run) {
         const fb = fallbackFromIssues(c.code, issues);                 // ประเด็นสำคัญที่เชื่อถือได้ต้องมีผลจริง ไม่ปล่อยให้ AI ตอบเป็นศูนย์/เศษเสี้ยวเปอร์เซ็นต์
         if (fb && (!ai1 || ai1.severity === "none" || Math.abs(Number(ai1.change_pct) || 0) < fb.min)) ai1 = { ...fb.x, factors: [...(fb.x.factors || []), ...(Array.isArray(ai1?.factors) ? ai1.factors : [])].slice(0, 6) };
         const ap = applyRemedies(run.id, decide(c, ai1), (counts.remedies || []).filter(r => r.code === c.code));
+        ap.d.sources = issues.filter(s => [...(s.affected || []), ...(s.related || [])].some(a => String(a).toUpperCase() === c.code)).slice(0, 3).map(s => ({
+          i: s.i, headline: String(s.headline || "").slice(0, 100), src: s.src, by: s.by ? String(s.by).slice(0, 30) : undefined, cred: s.credibility,
+          direct: (s.affected || []).some(a => String(a).toUpperCase() === c.code), msgs: (s.src_msgs || []).slice(0, 2) }));
         return [...rowSQL(run.id, c, ap.d), ...ap.sql];          // บันทึกผลการแก้ไขสถานการณ์พร้อมผลวิเคราะห์ในคำสั่งเดียว ทำซ้ำไม่ได้
       }).join("\n"));
-    } catch (e) { failed++; console.error("ชุดที่", k / 20 + 1, e.message); }
+    } catch (e) { failed++; console.error("ชุดที่", k / 10 + 1, e.message); }
   }
   { const U = await union.analyzeUnions(run, { issues, world, done }); failed += U.failed; }
   await phases.tick();                                                // เฟสแรกของทุกสกุลมีผลทันที เฟสถัดไปทยอยตามเวลา   // สกุลเงินรวม: วิเคราะห์หลังสกุลเงินปกติ เพื่อใช้ผลของประเทศสมาชิกในรอบเดียวกัน
@@ -271,7 +278,7 @@ async function processRun(run) {
       .setDescription(`เหตุการณ์ **${r.title}**\nคะแนนการแก้ไข **${Math.round(r.score * 100)}/100** · ค่าเงินฟื้นกลับ ${sgn(r.ch)} (แก้ไขสะสม ${Math.round(r.recovered * 100)}%)\n${r.reason}${r.gaps ? `\nสิ่งที่ยังไม่ได้แก้: ${r.gaps}` : ""}`).setFooter(foot())] }).catch(() => {});
     if ((counts.remedies || []).length) { counts.remedyNotified = true; await q("update analysis_runs set sources=? where id=?", [JSON.stringify(counts), run.id]); }
   }
-  const changes = await q("select code,old_rate as o,new_rate as n,severity,reason from analysis_log where run_id=?", [run.id]);
+  const changes = await q("select code,old_rate as o,new_rate as n,severity,confidence,reason,factors from analysis_log where run_id=?", [run.id]);
   const evts = await q("select code,title,impact from awb_events where status='accepted' and decided_at >= datetime('now','-1 day') order by id desc limit 10");
   await q("update analysis_runs set status=?, finished_at=datetime('now'), n=?, failed=? where id=?", [failed ? "partial" : "done", changes.length, failed, run.id]);
   await gold.goldAfterRun(run, changes);
@@ -290,7 +297,7 @@ async function ensureDaily() {
     if (r.skipped) return;
     console.log("วิเคราะห์อัตโนมัติ:", r.n, "สกุลเงิน ล้มเหลว", r.failed);
     roles.autoSyncAll();
-    const title = half === "12" ? "ประจำวัน (รอบ 12:00 น.)" : "ประจำวัน (รอบเที่ยงคืน)";
+    const title = `รายชั่วโมง (รอบ ${half}:00 น.)`;
     await feed.afterRun(r, title, reportEmbed(r, title));        // โพสต์แยกตามหัวข้อ (ไม่ได้ตั้งช่องหัวข้อเลย = รายงานรวมแบบเดิม)
     notifyChanges(r.changes);
   } catch (e) { console.error("ensureDaily:", e.message); }
@@ -338,8 +345,9 @@ async function notifyChanges(changes) {
       const p = pct(x.n, x.o), pts = (await histPts(x.code, 20)).map(h => h.rate);
       const ok = await dm(own[x.code], { embeds: [new EmbedBuilder().setColor(x.n > 0 ? (p >= 0 ? COL.up : COL.down) : COL.gray)
         .setTitle(`แจ้งการเปลี่ยนแปลงอัตราแลกเปลี่ยน · ${x.code}`)
-        .setDescription(`**อัตราเป้าหมายของรอบนี้**\n# ${fmt(x.n)} USD\n${dir(p)} ${sgn(p)} (อัตราเดิม ${fmt(x.o)} USD) · ค่าเงินจะทยอยปรับเป็นเฟสภายในไม่กี่ชั่วโมง\nเหตุผล: ${(x.reason || "-").slice(0, 200)}`)
-        .setImage(lineURL(pts, p >= 0, 560, 220)).setFooter({ text: "ปิดการแจ้งเตือนได้ด้วยคำสั่ง /notify · ตรวจสอบรายละเอียดด้วยคำสั่ง /audit" })] });
+        .setDescription(`**อัตราเป้าหมายของรอบนี้**\n# ${fmt(x.n)} USD\n${dir(p)} ${sgn(p)} (อัตราเดิม ${fmt(x.o)} USD) · ค่าเงินจะทยอยปรับเป็นเฟส`)
+        .addFields(explainFields(x))
+        .setImage(lineURL(pts, p >= 0, 560, 220)).setFooter({ text: "ปิดการแจ้งเตือนได้ด้วยคำสั่ง /notify · ดูเหตุผลย้อนหลังด้วย /audit why" })] });
       if (ok) { sent++; await sleep(1000); }
     }
   } catch (e) { console.error("notifyChanges:", e.message); }
@@ -425,6 +433,7 @@ const commands = [
     .addBooleanOption(o => o.setName("on").setDescription("เปิดการแจ้งเตือน").setRequired(true)),
   new SlashCommandBuilder().setName("audit").setDescription("ตรวจสอบเหตุผลและประวัติการเปลี่ยนแปลงอัตราแลกเปลี่ยน")
     .addSubcommand(s => s.setName("code").setDescription("ประวัติการเปลี่ยนแปลงของสกุลเงิน").addStringOption(codeOpt))
+    .addSubcommand(s => s.setName("why").setDescription("ดูเหตุผล ที่มา และวิธีคำนวณการเปลี่ยนแปลงของสกุลเงินในรอบที่ระบุ").addStringOption(codeOpt).addIntegerOption(o => o.setName("id").setDescription("เลขรอบ (เว้นว่าง = รอบล่าสุดที่มีการเปลี่ยนแปลง)")))
     .addSubcommand(s => s.setName("run").setDescription("สรุปรอบการวิเคราะห์ (ผู้ดูแลระบบ)").addIntegerOption(o => o.setName("id").setDescription("เลขรอบ (เว้นว่าง = ล่าสุด)")))
     .addSubcommand(s => s.setName("rollback").setDescription("ย้อนกลับผลของรอบการวิเคราะห์ (ผู้ดูแลระบบ)").addIntegerOption(o => o.setName("id").setDescription("เลขรอบ").setRequired(true)))
     .addSubcommand(s => s.setName("deleterun").setDescription("ลบผลและบันทึกของรอบเฉพาะรอบ เช่นรอบทดสอบ (ผู้ดูแลระบบ)").addIntegerOption(o => o.setName("id").setDescription("เลขรอบ").setRequired(true))
@@ -475,7 +484,7 @@ async function sendContract(uid, code, payload) {
 async function onCommand(i) {
   const n = i.commandName;
   const sub = i.options.getSubcommand(false);
-  if ((ADMIN_CMDS.has(n) || (n === "audit" && sub !== "code")) && !i.memberPermissions?.has(ADMIN)) return i.reply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ", ...eph });
+  if ((ADMIN_CMDS.has(n) || (n === "audit" && !["code", "why"].includes(sub))) && !i.memberPermissions?.has(ADMIN)) return i.reply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ", ...eph });
   await i.deferReply(EPH.has(n) || (n === "union" && union.isEph(i)) ? eph : {});
   const say = c => i.editReply(typeof c === "string"
     ? { content: c.slice(0, 1990), allowedMentions: { parse: [] } }
@@ -485,7 +494,7 @@ async function onCommand(i) {
     for (const m of [events, feed, multi, gold, union, admin, roles]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
-        .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนวันละ 2 รอบ เวลา 12.00 น. และ 00.00 น. และเมื่อผู้ดูแลระบบสั่งการ")
+        .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ")
         .addFields(
           { name: "คำสั่งสำหรับผู้ใช้งาน", value: "`/createcurrency` ยื่นคำขอเปิดสกุลเงิน\n`/mycurrency` ข้อมูลสกุลเงิน สถิติ และสถานะสัญญา\n`/rate` อัตราแลกเปลี่ยนและแนวโน้ม\n`/convert` แปลงสกุลเงิน\n`/market` ภาวะตลาด\n`/situation` บันทึกสถานการณ์หรือประกาศ\n`/audit code` ตรวจสอบเหตุผลของการเปลี่ยนแปลง\n`/events` เหตุการณ์ล่าสุด · `/notify` การแจ้งเตือน" },
           { name: "สัญญารับรองอัตราแลกเปลี่ยน", value: "ระบบส่งสัญญาทางข้อความส่วนตัว (DM) ผู้ใช้งานต้องกดยอมรับด้วยตนเอง การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์" },
@@ -597,6 +606,19 @@ async function onCommand(i) {
           .setDescription(hs.map((h, k) => k ? `<t:${unix(h.created_at)}:d> ${dir(ch[k])} **${sgn(ch[k])}** เป็น ${fmt(h.rate)} USD${h.run_id ? ` (รอบที่ ${h.run_id})` : ""}\n> ${(h.reason || "").slice(0, 90)}` : null).filter(Boolean).reverse().slice(0, 8).join("\n") || "ยังไม่มีการเปลี่ยนแปลง")
           .setImage(barURL(hs.slice(1).map(h => h.created_at.slice(5, 10)), ch.slice(1).map(v => +v.toFixed(2))))
           .setFooter({ text: "แหล่งข้อมูลและน้ำหนักปัจจัยของแต่ละรอบ ตรวจสอบได้ด้วยคำสั่ง /audit run (ผู้ดูแลระบบ)" })] });
+      }
+      if (sub === "why") {
+        const code = i.options.getString("code").toUpperCase(), rid = i.options.getInteger("id");
+        const [lg] = rid ? await q("select l.*,r.key,r.started_at from analysis_log l join analysis_runs r on r.id=l.run_id where l.run_id=? and l.code=?", [rid, code])
+          : await q("select l.*,r.key,r.started_at from analysis_log l join analysis_runs r on r.id=l.run_id where l.code=? and l.old_rate!=l.new_rate order by l.run_id desc limit 1", [code]);
+        if (!lg) return say("ไม่พบผลการวิเคราะห์ของสกุลเงินนี้ในรอบที่ระบุ (ระบุเลขรอบเองได้ หรือสกุลเงินนี้ยังไม่เคยมีการเปลี่ยนแปลง)");
+        const ph = await q("select n,total,status,due_at,applied_rate from rate_phases where src=? and code=? order by n", ["r:" + lg.run_id, code]);
+        const p = pct(lg.new_rate, lg.old_rate), e = new EmbedBuilder().setColor(lg.new_rate > 0 ? (p >= 0 ? COL.up : COL.down) : COL.gray)
+          .setTitle(`เหตุผลการเปลี่ยนแปลง · ${code} · รอบที่ ${lg.run_id}`)
+          .setDescription(`${dir(p)} **${sgn(p)}** จาก ${fmt(lg.old_rate)} เป็นเป้าหมาย ${fmt(lg.new_rate)} USD\nรอบ ${lg.key} · เริ่ม <t:${unix(lg.started_at)}:f>`)
+          .addFields(explainFields(lg)).setFooter(foot());
+        if (ph.length) e.addFields({ name: "ความคืบหน้าของเฟส", value: ph.map(f => `เฟส ${f.n}/${f.total}: ${f.status === "applied" ? `ปรับแล้ว (${fmt(f.applied_rate)} USD)` : f.status === "pending" ? `รอ <t:${unix(f.due_at)}:R>` : f.status}`).join("\n").slice(0, 1000) });
+        return say({ embeds: [e] });
       }
       if (sub === "run") {
         const id = i.options.getInteger("id");
@@ -853,7 +875,7 @@ bot.on(Events.InteractionCreate, async i => {
   }
 });
 
-cron.schedule("0 0,12 * * *", ensureDaily, { timezone: TZN });     // วันละ 2 รอบ: 12:00 น. และเที่ยงคืน
+cron.schedule("0 * * * *", ensureDaily, { timezone: TZN });           // วิเคราะห์ทุกต้นชั่วโมง
 setInterval(ensureDaily, 3600000);
 setInterval(events.tick, 10 * 60e3);                                   // สุ่มเหตุการณ์ตามแผน (รัฐ/หลายประเทศ/ทุกประเทศ) ตรวจทุก 10 นาที
 setInterval(phases.tick, 60e3);                                         // ทยอยปรับค่าเงินตามเฟสทุกนาที
