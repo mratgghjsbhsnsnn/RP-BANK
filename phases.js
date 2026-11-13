@@ -10,14 +10,15 @@ export const onApplied = fn => listeners.push(fn);
 
 // ---------- ตั้งแผนเฟสให้เหตุการณ์ (ใช้ตอนเจ้าของกดยอมรับ) ----------
 // คืนจำนวนเฟส (0 = ไม่มีการเปลี่ยนแปลง) ทำซ้ำไม่ได้เพราะ unique (src, code, n)
-export async function scheduleEvent(evId, code, impactPct, title, body = "") {
-  const muls = planPhases(impactPct, false, `e:${evId}:${code}`);
+export async function scheduleSrc(src, code, impactPct, title, label = "เหตุการณ์") {
+  const muls = planPhases(impactPct, false, `${src}:${code}`);
   if (!muls.length) return 0;
-  const reason = sq(`เหตุการณ์: ${title} (${sgn(impactPct)})`.slice(0, 190));
+  const reason = sq(`${label}: ${title} (${sgn(impactPct)})`.slice(0, 190));
   const detail = sq(JSON.stringify({ sev: "event", factors: [{ src: "system", label: String(title).slice(0, 80), effect_pct: +Number(impactPct).toFixed(2), weight: 1 }] }));
-  await q(phaseSQL(`e:${evId}`, code, null, muls, reason, detail, "").join("\n"));
+  await q(phaseSQL(src, code, null, muls, reason, detail, "").join("\n"));
   return muls.length;
 }
+export const scheduleEvent = (evId, code, impactPct, title) => scheduleSrc(`e:${evId}`, code, impactPct, title, "เหตุการณ์");
 
 // ---------- ปรับเฟสที่ถึงกำหนด ----------
 export async function tick() {

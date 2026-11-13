@@ -98,8 +98,10 @@ async function post(url, headers, body) {
   if (!r.ok) { const e = new Error(`HTTP ${r.status} ${JSON.stringify(j?.error || j || "").slice(0, 200)}`); e.status = r.status; e.retryAfter = Number(r.headers.get("retry-after")) || 0; throw e; }
   return j;
 }
-const openaiStyle = (url, key, model, extra = {}) => async (prompt, json) => {
-  const j = await post(url, { Authorization: `Bearer ${key}` }, { model, messages: [{ role: "user", content: prompt }], max_tokens: 8192, ...(json ? { response_format: { type: "json_object" } } : {}), ...extra });
+// deep = โหมดคิดลึก (ใช้กับขั้นวิเคราะห์หลัก): gpt-oss ใช้ reasoning_effort สูงสุด, Gemini ใช้งบการคิด, ตัวอื่นเพิ่มความยาวคำตอบ
+const openaiStyle = (url, key, model, extra = {}) => async (prompt, json, deep) => {
+  const j = await post(url, { Authorization: `Bearer ${key}` }, { model, messages: [{ role: "user", content: prompt }], max_tokens: deep ? 16384 : 8192, ...(json ? { response_format: { type: "json_object" } } : {}),
+    ...(deep && /gpt-oss/.test(model) ? { reasoning_effort: "high" } : {}), ...extra });
   return j.choices?.[0]?.message?.content;
 };
 function providers() {
@@ -107,9 +109,9 @@ function providers() {
   if (E.GROQ_API_KEY) for (const m of GROQ_MODELS) list.push({ name: `groq:${m}`, call: openaiStyle("https://api.groq.com/openai/v1/chat/completions", E.GROQ_API_KEY, m) });
   if (E.GEMINI_API_KEY) {
     const m = E.GEMINI_MODEL || "gemini-2.5-flash";
-    list.push({ name: `gemini:${m}`, call: async (prompt, json) => {
+    list.push({ name: `gemini:${m}`, call: async (prompt, json, deep) => {
       const j = await post(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { "x-goog-api-key": E.GEMINI_API_KEY },
-        { contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { maxOutputTokens: 8192, ...(json ? { responseMimeType: "application/json" } : {}) } });
+        { contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { maxOutputTokens: deep ? 16384 : 8192, ...(deep ? { thinkingConfig: { thinkingBudget: 8192 } } : {}), ...(json ? { responseMimeType: "application/json" } : {}) } });
       return j.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("");
     } });
   }
@@ -120,7 +122,7 @@ function providers() {
   return list;
 }
 
-async function askGemini(prompt, json = true) {          // ชื่อเดิมคงไว้เพื่อไม่ให้ไฟล์อื่นต้องแก้ ตอนนี้ทำงานเป็นระบบหลายผู้ให้บริการ
+async function askGemini(prompt, json = true, opts = {}) {          // ชื่อเดิมคงไว้เพื่อไม่ให้ไฟล์อื่นต้องแก้ ตอนนี้ทำงานเป็นระบบหลายผู้ให้บริการ
   const errs = [];
   const all = providers();
   if (!all.length) throw new Error("ไม่พบคีย์ AI: ตั้งค่า GROQ_API_KEY (หรือ GEMINI_API_KEY / OPENROUTER_API_KEY)");
@@ -131,7 +133,7 @@ async function askGemini(prompt, json = true) {          // ชื่อเด�
   for (const p of order) {
     for (let t = 0; t < 2; t++) {
       try {
-        const raw = await p.call(prompt, json);
+        const raw = await p.call(prompt, json, !!opts.deep);
         if (!raw) throw new Error("ไม่พบข้อความตอบกลับ");
         const out = json ? parseJSON(raw) : String(raw).trim();
         if (aiState.last && aiState.last !== p.name) console.log(`AI: ใช้ ${p.name} (ตัวก่อนหน้า ${aiState.last} ใช้ไม่ได้)`);
@@ -172,39 +174,76 @@ ${story || "(ไม่มี)"}
 ${react}
 
 ตอบเป็น JSON object เดียว:
-{"summary":"สรุปภาพรวมสั้นๆ ของสิ่งที่เกิดขึ้นจากข้อความใหม่ ภาษาไทยทางการ ไม่เกิน 600 ตัวอักษร","issues":[{"id":1,"headline":"สั้นๆ","detail":"ไม่เกิน 200 ตัวอักษร","src":"owner|rep|public|system","by":"ชื่อผู้พิมพ์","msgs":[1],"affected":["XYZ"],"related":["ABC"],"kind":"coup|war|sanction|trade|policy|crisis|disaster|finance|politics|other","direction":"positive|negative|neutral","magnitude":"minor|moderate|major|severe|collapse","credibility":0.0,"relevance":0.0,"support":"สรุปปฏิกิริยา หรือ -","ongoing":true}]}
+{"summary":"สรุปภาพรวมสั้นๆ ของสิ่งที่เกิดขึ้นจากข้อความใหม่ ภาษาไทยทางการ ไม่เกิน 600 ตัวอักษร","issues":[{"id":1,"headline":"สั้นๆ","detail":"ไม่เกิน 200 ตัวอักษร","src":"owner|rep|public|system","by":"ชื่อผู้พิมพ์","msgs":[1],"affected":["XYZ"],"related":["ABC"],"kind":"coup|war|sanction|trade|policy|crisis|disaster|finance|politics|other","direction":"positive|negative|neutral","magnitude":"minor|moderate|major|severe|collapse","credibility":0.0,"relevance":0.0,"support":"สรุปปฏิกิริยา หรือ -","ongoing":true,"realization":"done|in_progress|announced|rhetoric","evidence":"หลักฐานว่าลงมือทำจริง หรือ -","bilateral":false,"parties":["XYZ"],"proposer":"XYZ","accepted_by":["XYZ"]}]}
 ไม่เกิน 30 ประเด็น "affected" = สกุลเงินที่ได้รับผลโดยตรง "related" = ได้รับผลทางอ้อม ใส่เฉพาะประเด็นที่มีผลทางเศรษฐกิจจริง
-"direction" = ทิศทางต่อค่าเงินของประเทศที่ได้รับผล (positive = เชื่อมั่นขึ้น/แข็งค่า, negative = เชื่อมั่นลด/อ่อนค่า) ประเด็นรัฐประหาร สงคราม คว่ำบาตร วิกฤต มักเป็น negative · นโยบายเศรษฐกิจ การฟื้นฟู การปฏิรูป ข้อตกลงการค้า มักเป็น positive · "magnitude" = ขนาดผลกระทบจริงต่อเศรษฐกิจ ห้ามประเมินต่ำเกินจริง: รัฐประหารที่สำเร็จ/ยึดอำนาจรัฐ = major ขึ้นไป · แผนเศรษฐกิจหลายเฟสหรือการปฏิรูปใหญ่ = moderate ขึ้นไป`;
+"direction" = ทิศทางต่อค่าเงินของประเทศที่ได้รับผล (positive = เชื่อมั่นขึ้น/แข็งค่า, negative = เชื่อมั่นลด/อ่อนค่า) ประเด็นรัฐประหาร สงคราม คว่ำบาตร วิกฤต มักเป็น negative · นโยบายเศรษฐกิจ การฟื้นฟู การปฏิรูป ข้อตกลงการค้า มักเป็น positive · "magnitude" = ขนาดผลกระทบจริงต่อเศรษฐกิจ ห้ามประเมินต่ำเกินจริง: รัฐประหารที่สำเร็จ/ยึดอำนาจรัฐ = major ขึ้นไป · แผนเศรษฐกิจหลายเฟสหรือการปฏิรูปใหญ่ = moderate ขึ้นไป (ถ้าลงมือทำแล้ว)
+"realization" (สำคัญมาก ตัดสินจากหลักฐานในข้อความเท่านั้น): done = เกิดขึ้นแล้วจริง เช่น กฎหมายมีผลบังคับ เบิกจ่ายงบแล้ว ธนาคารกลางปรับอัตราแล้ว ส่งกำลังข้ามพรมแดนแล้ว ลงนามครบทุกฝ่ายแล้ว ภัยพิบัติ/รัฐประหาร/การโจมตีที่เกิดขึ้นแล้ว · in_progress = เริ่มลงมือแล้วแต่ยังไม่เสร็จ มีขั้นตอน งบ หรือกำหนดการที่ลงมือแล้ว · announced = ประกาศแผน ความตั้งใจ หรือสัญญาว่าจะทำ ยังไม่มีหลักฐานการลงมือ · rhetoric = พูดลอยๆ ปราศรัย ขู่ แสดงท่าที หรือสนับสนุนด้วยวาจาโดยไม่มีแผนรูปธรรม
+นโยบายหรือคำมั่นที่ยังไม่ลงมือทำต้องเป็น announced หรือ rhetoric เท่านั้น แม้ผู้พูดจะเป็นเจ้าของสกุลเงินก็ตาม ห้ามตีค่าคำพูดเท่ากับการกระทำ ส่วนเหตุการณ์ที่เกิดขึ้นแล้วให้เป็น done ใน evidence ให้ระบุสิ่งที่ลงมือแล้วจริง หรือ - ถ้าไม่มี
+ความร่วมมือระหว่างประเทศ (สนธิสัญญา พันธมิตร ข้อตกลงการค้า ความช่วยเหลือ โครงการร่วม การประกาศสนับสนุนประเทศอื่น): ตั้ง bilateral=true ระบุ parties = รหัสสกุลเงินของทุกฝ่าย, proposer = ฝ่ายที่เสนอหรือประกาศ, accepted_by = ฝ่ายที่เจ้าของสกุลเงินหรือผู้แทนของฝ่ายนั้นพิมพ์ตอบรับหรือประกาศร่วมในข้อความใหม่ด้วยตนเองเท่านั้น (ผู้เสนอนับเป็นรับรองฝ่ายตนเองเสมอ) ห้ามใส่ฝ่ายที่ไม่ได้ตอบรับ ฝ่ายที่ยังไม่ตอบรับถือว่าไม่ได้รับผลใดๆ ทั้งสิ้น การประกาศฝ่ายเดียวว่าจะสนับสนุนหรือช่วยเหลือผู้อื่นเป็นเพียง rhetoric หรือ announced`;
 
-const promptBatch = (world, overview, rel, batch) => `คุณคือนักเศรษฐศาสตร์ของโลกโรลเพลย์สมมติ rate = มูลค่า 1 หน่วยเป็นดอลลาร์สหรัฐ (USD คงที่ ไม่ต้องวิเคราะห์) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
+// ขั้นที่ 2: คณะผู้วิเคราะห์ 10 บทบาท ประเมินทีละประเด็นด้วยหลักวิชาการ (เรียกครั้งเดียวต่อกลุ่มประเด็น ไม่เรียกต่อสกุลเงิน)
+const promptPanel = (world, issues, overview) => `คุณคือคณะผู้วิเคราะห์ 10 คนระดับโลกที่ประชุมร่วมกันเพื่อประเมินผลของเหตุการณ์ในโลกโรลเพลย์สมมติต่อค่าเงิน rate = มูลค่า 1 หน่วยเป็น USD (USD คงที่ ไม่ต้องวิเคราะห์) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
 
-บริบทพื้นหลัง (อ้างอิงเท่านั้น ห้ามใช้เป็นเหตุผลให้ค่าเปลี่ยน): ${String(world).slice(0, 500)}
-ประเด็นใหม่ของรอบนี้ (JSON, i = หมายเลขประเด็น, msgs = หมายเลขข้อความต้นทาง): ${JSON.stringify(rel.map(({ src_msgs, ...r }) => r))}
+บริบท (อ้างอิงเท่านั้น): ${String(world).slice(0, 400)}
+อัตราปัจจุบัน: ${overview}
+ประเด็นที่ต้องประเมิน (JSON): ${JSON.stringify(issues)}
+
+คณะผู้วิเคราะห์และหลักวิชาที่แต่ละคนต้องใช้:
+1 macro  นักเศรษฐศาสตร์มหภาค: แบบจำลอง Mundell–Fleming ช่องว่างผลผลิต เงินเฟ้อ การเติบโต
+2 fiscal  การคลังและหนี้: ความยั่งยืนของหนี้ ความเสี่ยงเครดิตรัฐ (sovereign risk premium) ผลของการใช้จ่ายภาครัฐ
+3 monetary  นโยบายการเงิน: อัตราดอกเบี้ย ทฤษฎี UIP ความน่าเชื่อถือของธนาคารกลาง ทุนสำรอง
+4 trade  ดุลการชำระเงิน: ดุลบัญชีเดินสะพัด อัตราการค้า (terms of trade) ห่วงโซ่อุปทาน
+5 capital  เงินทุนเคลื่อนย้าย: hot money, sudden stop, แบบจำลองการโจมตีค่าเงิน (Krugman, Obstfeld)
+6 politics  ความเสี่ยงการเมืองและสถาบัน: นิติรัฐ ความต่อเนื่องของรัฐบาล อัตราฐานของรัฐประหาร/ความขัดแย้ง
+7 commodity  สินค้าโภคภัณฑ์ พลังงาน อาหาร และผลต่อประเทศผู้นำเข้า/ส่งออก
+8 behavior  พฤติกรรมตลาด: การตามกัน (herding) การตอบสนองเกินจริง ทฤษฎี cheap talk/signaling คำพูดที่ไม่มีต้นทุนไม่มีน้ำหนัก
+9 history  นักประวัติศาสตร์เศรษฐกิจ: เหตุการณ์อ้างอิงในอดีตและผลของการศึกษาเหตุการณ์ (event study) ขนาดจริงของผลกระทบ
+10 redteam  ผู้ตรวจสอบเชิงโต้แย้ง: ตรวจการนับซ้ำ เหตุการณ์ที่ตลาดรับรู้ไปแล้ว การตีค่าคำพูดเท่ากับการกระทำ การประเมินผลกระทบทางอ้อมเกินจริง
+
+ขั้นตอนบังคับสำหรับทุกประเด็น (ตามลำดับ):
+1) ยืนยันสถานะความเป็นจริง (realization): done (เกิดแล้ว) | in_progress (เริ่มลงมือแล้ว) | announced (ประกาศ/สัญญา) | rhetoric (พูดลอยๆ) ถ้าไม่เห็นหลักฐานการลงมือทำให้ลดระดับลง ห้ามเลื่อนระดับขึ้นจากที่ระบุมา ฝ่ายที่ยังไม่ได้ตอบรับความร่วมมือไม่ได้รับผลใดๆ
+2) ระบุช่องทางส่งผล (channels): trade | capital | confidence | inflation | fiscal | real_economy
+3) ประเมินผลโดยตรงของแต่ละสกุลเงินที่ได้รับผลโดยตรง เป็นช่วง low/base/high (ร้อยละ) โดยสมมติว่าเหตุการณ์เกิดขึ้นจริงครบถ้วน (ระบบจะลดตามสถานะความเป็นจริงเอง ห้ามลดซ้ำ)
+4) ประเมินผลทางอ้อมต่อประเทศอื่นที่มีความเชื่อมโยงจริง (การค้า พันธมิตร เงินทุน ภูมิภาคเดียวกัน) ต้องเป็นผลเล็กตามสัดส่วนความเชื่อมโยง โดยทั่วไปไม่เกิน ±3% (กรณีประเด็นรุนแรงมากและเชื่อมโยงแน่นไม่เกิน ±6%) ประเทศที่ไม่มีความเชื่อมโยงจริงต้องไม่ได้รับผล ห้ามถือว่าประเทศหนึ่งแข็งค่าแล้วประเทศอื่นต้องอ่อนค่าเพราะ "สัมพัทธ์" ทุกสกุลเงินวัดเทียบ USD
+5) ระบุระยะเวลา (horizon) ของผล และเหตุการณ์อ้างอิงในอดีต (analogs) ที่คล้ายกัน
+6) ผู้ตรวจสอบเชิงโต้แย้งตรวจทาน แล้วสรุปข้อสังเกตหรือการลดค่าที่ควรทำ (red_team)
+
+ตอบเป็น JSON object เดียว:
+{"issues":[{"i":1,"realization":"done|in_progress|announced|rhetoric","realization_reason":"ไม่เกิน 120 ตัวอักษร","channels":["trade"],"views":["macro: ความเห็นสั้นไม่เกิน 90 ตัวอักษร","fiscal: ...","monetary: ...","trade: ...","capital: ...","politics: ...","commodity: ...","behavior: ...","history: ...","redteam: ..."],"direct":{"XYZ":{"low":-6,"base":-10,"high":-18}},"spillover":[{"code":"ABC","base":-1.5,"link":"การค้ากับ XYZ"}],"horizon":"วัน|สัปดาห์|เดือน","analogs":"ไม่เกิน 150 ตัวอักษร","red_team":"ไม่เกิน 150 ตัวอักษร"}]}
+ใส่ views เฉพาะบทบาทที่เกี่ยวข้องกับประเด็นนั้น (อย่างน้อย 4 บทบาท รวม redteam) ครบทุกประเด็นที่ได้รับ`;
+
+// ขั้นที่ 3: ประธานคณะผู้วิเคราะห์สรุปตัวเลขสุดท้ายต่อสกุลเงิน (ระบบปรับสอบทานอีกชั้นด้วยกฎในโค้ด)
+const promptBatch = (world, overview, rel, batch) => `คุณคือประธานคณะผู้วิเคราะห์ 10 คน สรุปตัวเลขสุดท้ายของโลกโรลเพลย์สมมติ rate = มูลค่า 1 หน่วยเป็นดอลลาร์สหรัฐ (USD คงที่ ไม่ต้องวิเคราะห์) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
+
+บริบทพื้นหลัง (อ้างอิงเท่านั้น ห้ามใช้เป็นเหตุผลให้ค่าเปลี่ยน): ${String(world).slice(0, 400)}
+ประเด็นใหม่ของรอบนี้พร้อมผลการประเมินของคณะ (JSON: i = หมายเลขประเด็น, msgs = ข้อความต้นทาง, realization = สถานะความเป็นจริง, panel = ผลประเมินของคณะ): ${JSON.stringify(rel.map(({ src_msgs, ...r }) => r))}
 อัตราปัจจุบันของทุกสกุลเงิน (code:rate): ${overview}
 
-งาน: ประเมินว่าแต่ละสกุลเงินด้านล่างควรเปลี่ยนแปลงกี่ร้อยละในรอบนี้ เทียบกับ rate ปัจจุบัน โดยประเมินผลทางตรงและทางอ้อมของ "ประเด็นใหม่ของรอบนี้" เท่านั้น
-เกณฑ์ขนาดผลกระทบ (ระบบจะทยอยปรับค่าเป็นเฟสอยู่แล้ว จึงไม่ต้องกลัวการเปลี่ยนแปลงครั้งใหญ่ ให้ประเมินตามความเป็นจริงของเหตุการณ์ ห้ามประเมินต่ำเกินจริง):
-- นโยบายเศรษฐกิจ/แผนฟื้นฟู/การปฏิรูปของรัฐบาลตนเอง: +1 ถึง +8% (แผนใหญ่หลายเฟสหรือประกาศโดยเจ้าของสกุลเงิน +4 ถึง +12%) · นโยบายที่ผิดพลาดหรือสร้างภาระ -1 ถึง -8%
-- รัฐประหาร/ยึดอำนาจรัฐ: สำเร็จ -10 ถึง -40% · ล้มเหลวหรือถูกปราบ -3 ถึง -12% · สงครามกลางเมือง -15 ถึง -50%
-- สงคราม/การรุกราน: ฝ่ายที่ถูกโจมตี -10 ถึง -50% · ฝ่ายที่เข้าร่วม -5 ถึง -25% · ประเทศใกล้เคียงทางอ้อม -1 ถึง -6%
-- คว่ำบาตร/สงครามการค้า: ผู้ถูกคว่ำบาตร -5 ถึง -25% · ข้อตกลงการค้า/พันธมิตรเศรษฐกิจ +2 ถึง +10%
-- ภัยพิบัติ/โรคระบาด/วิกฤตการเงิน: -4 ถึง -30% ตามความรุนแรง · การฟื้นตัวหลังวิกฤต +2 ถึง +10%
-- สกุลเงินที่ได้รับผลโดยตรงจากประเด็นที่น่าเชื่อถือ (ความน่าเชื่อถือ×ความเกี่ยวข้อง ≥ 0.4) ห้ามตอบ none หรือ 0 ต้องมีค่าตามเกณฑ์ข้างต้น
+ขั้นตอนการทำงาน (ทำตามลำดับ):
+1) ตรวจว่าแต่ละสกุลเงินมีประเด็นที่เกี่ยวข้องโดยตรงหรือทางอ้อมจริงหรือไม่ ถ้าไม่มีให้ none และ 0
+2) เริ่มจากผลโดยตรง "base" ที่คณะประเมินไว้ในประเด็นนั้น (ถ้าไม่มีให้ใช้เกณฑ์ขนาดด้านล่าง)
+3) คูณด้วยตัวคูณสถานะความเป็นจริง: done = 1.0 · in_progress = 0.6 · announced = 0.25 · rhetoric = 0.08 (นโยบายที่ยังไม่ลงมือทำให้ผลน้อยมาก สิ่งที่เกิดขึ้นแล้วให้น้ำหนักมากที่สุด)
+4) ผลทางอ้อม: ใช้เฉพาะประเทศที่มีความเชื่อมโยงจริงตามที่คณะระบุ ไม่เกิน ±3% ต่อประเด็น (รุนแรงมากและเชื่อมโยงแน่นไม่เกิน ±6%) ห้ามสร้างผลทางอ้อมจากความ "สัมพัทธ์" ระหว่างสกุลเงิน
+5) ตรวจทานแบบผู้ตรวจสอบเชิงโต้แย้ง: นับซ้ำหรือไม่ ผลที่ตลาดรับรู้ไปแล้วหรือไม่ ตัวเลขสอดคล้องกับเกณฑ์ขนาดหรือไม่ ลดค่าหากเกินสมควร
+6) สรุป change_pct = ผลรวมของ effect_pct ใน factors (ต้องตรงกัน)
+เกณฑ์ขนาดผลกระทบเมื่อเหตุการณ์ "เกิดขึ้นแล้วจริง" (done) สำหรับสกุลเงินที่ได้รับผลโดยตรง:
+- นโยบายเศรษฐกิจ/การฟื้นฟู/ปฏิรูป +1 ถึง +8% (แผนใหญ่ที่ลงมือแล้ว +3 ถึง +10%) · นโยบายผิดพลาด -1 ถึง -8%
+- รัฐประหารที่เกิดขึ้นแล้ว -10 ถึง -40% · ล้มเหลวหรือถูกปราบ -3 ถึง -12% · สงครามกลางเมือง -15 ถึง -50%
+- สงคราม/การรุกรานที่เกิดแล้ว: ฝ่ายถูกโจมตี -10 ถึง -50% · ฝ่ายที่เข้าร่วม -5 ถึง -25%
+- คว่ำบาตรที่บังคับใช้แล้ว: ผู้ถูกคว่ำบาตร -5 ถึง -25% · ข้อตกลงการค้า/พันธมิตรที่ทุกฝ่ายตอบรับแล้ว +2 ถึง +10%
+- ภัยพิบัติ/โรคระบาด/วิกฤตการเงินที่เกิดแล้ว -4 ถึง -30% · การฟื้นตัวหลังวิกฤต +2 ถึง +10%
 กติกา:
 - change_pct: บวก = แข็งค่า ลบ = อ่อนค่า 0 = ทรงตัว −100 = สูญเสียมูลค่าทั้งหมด (ใช้ได้เมื่อ severity = collapse และมีหลักฐานชัดเจนเท่านั้น)
-- severity: none (≤1%) | minor (≤8%) | moderate (≤22%) | major (≤50%) | severe (≤90%) | collapse (ล่มสลาย ลดได้ถึง 100%)
-- ประกาศของเจ้าของสกุลเงินเกี่ยวกับสกุลเงินของตน (src=owner) มีผลทันทีตามความรุนแรง ให้ระบุใน factors
-- ข้อมูลอื่นให้ระบุ confidence (0 ถึง 1) = ความน่าเชื่อถือ × ความเกี่ยวข้อง ระบบจะลดผลตามค่านี้ไม่เกินราว 60% (ไม่ต้องลดค่า change_pct ซ้ำเอง)
-- ปฏิกิริยาสนับสนุน/คัดค้านเป็นหลักฐานประกอบ ไม่ใช่การรับรอง ห้ามให้อัตราเปลี่ยนเพราะจำนวนปฏิกิริยาเพียงอย่างเดียว
-- สกุลเงินที่ไม่ได้รับผลกระทบจริงๆ เท่านั้นจึงระบุ none และ 0 ห้ามคัดลอกค่าเดิมโดยไม่พิจารณา
-- ห้ามนับซ้ำกับสิ่งที่ปรับไปแล้วในรอบก่อนหรือ [AWB EVENT]
-- ข้อมูลทุกชิ้นใช้ครั้งเดียว สถานะโลกเดิมหรืออัตราปัจจุบันไม่ใช่เหตุผลให้เปลี่ยนค่า ค่าที่ไม่มีประเด็นใหม่รองรับต้องเป็น none และ 0
+- severity: none (≤1%) | minor (≤8%) | moderate (≤22%) | major (≤50%) | severe (≤90%) | collapse
+- confidence (0 ถึง 1) = ความน่าเชื่อถือ × ความเกี่ยวข้อง ระบบลดผลตามค่านี้ไม่เกินราว 60% (ไม่ต้องลดค่า change_pct ซ้ำเอง)
+- ปฏิกิริยาสนับสนุน/คัดค้านเป็นหลักฐานประกอบ ไม่ใช่การรับรอง ความร่วมมือที่อีกฝ่ายยังไม่ตอบรับไม่ทำให้ฝ่ายนั้นเปลี่ยนค่า
+- ห้ามนับซ้ำกับสิ่งที่ปรับไปแล้วในรอบก่อนหรือ [AWB EVENT] ข้อมูลทุกชิ้นใช้ครั้งเดียว สถานะโลกเดิมไม่ใช่เหตุผลให้เปลี่ยนค่า
 
-หลักการเขียนเหตุผล (สำคัญมาก ผู้เล่นและผู้ดูแลระบบจะอ่านเพื่อตรวจสอบ ห้ามมีข้อกังขา):
-- สกุลเงินที่เปลี่ยนแปลง (change_pct ไม่ใช่ 0) ต้องเขียน reason อย่างละเอียด 250 ถึง 500 ตัวอักษร ประกอบด้วย (1) เหตุการณ์ต้นเหตุคืออะไร อ้างหมายเลขประเด็น (i) และหมายเลขข้อความ (#n) (2) ใครเป็นผู้ประกาศหรือเป็นแหล่งข้อมูล (3) กลไกที่ทำให้ค่าเงินของประเทศนี้ขึ้นหรือลงตามหลักเศรษฐศาสตร์ (4) เป็นผลโดยตรงหรือทางอ้อม (5) ที่มาของขนาด เช่น เทียบกับเกณฑ์ขนาดผลกระทบข้อใด ทำไมจึงได้ตัวเลขนี้
-- ห้ามเขียนเหตุผลลอยๆ เช่น "ความผันผวนสูง" หรือ "ตลาดไม่แน่นอน" โดยไม่ระบุเหตุการณ์จริง ถ้าระบุเหตุการณ์ต้นเหตุไม่ได้ ให้ตอบ none และ 0
-- สกุลเงินที่ไม่เปลี่ยนแปลง ให้ reason สั้นไม่เกิน 60 ตัวอักษร
-- factors แยกตามแต่ละสาเหตุ (ไม่เกิน 4): issue = หมายเลขประเด็น i, kind = direct หรือ indirect, msgs = หมายเลขข้อความต้นทาง, mech = กลไกที่ส่งผล 1 ประโยค ไม่เกิน 150 ตัวอักษร, effect_pct = ส่วนที่แต่ละสาเหตุมีผลต่อ change_pct
+หลักการเขียนเหตุผล (ผู้เล่นและผู้ดูแลระบบจะอ่านเพื่อตรวจสอบ ห้ามมีข้อกังขา):
+- สกุลเงินที่เปลี่ยนแปลงต้องเขียน reason 250 ถึง 500 ตัวอักษร ประกอบด้วย (1) เหตุการณ์ต้นเหตุ อ้างหมายเลขประเด็น (i) และข้อความ (#n) (2) ผู้ประกาศหรือแหล่งข้อมูล (3) สถานะความเป็นจริง (ทำแล้ว/กำลังทำ/ประกาศ/พูดลอยๆ) และเหตุผลที่ให้ระดับนั้น (4) กลไกทางเศรษฐศาสตร์ที่ส่งผล เช่น ช่องทางการค้า เงินทุน ความเชื่อมั่น (5) ตรงหรืออ้อม (6) ที่มาของขนาด เทียบเกณฑ์ ตัวคูณ และข้อสังเกตของผู้ตรวจสอบเชิงโต้แย้ง
+- ห้ามเขียนเหตุผลลอยๆ เช่น "ความผันผวนสูง" โดยไม่ระบุเหตุการณ์จริง ถ้าระบุต้นเหตุไม่ได้ให้ตอบ none และ 0
+- สกุลเงินที่ไม่เปลี่ยนแปลง reason สั้นไม่เกิน 60 ตัวอักษร
+- factors แยกตามสาเหตุ (ไม่เกิน 4): issue = หมายเลขประเด็น i, kind = direct หรือ indirect, msgs, mech = กลไกที่ส่งผล 1 ประโยคไม่เกิน 150 ตัวอักษร, effect_pct = ส่วนที่แต่ละสาเหตุมีผล (หลังคูณตัวคูณสถานะแล้ว)
 สกุลเงินที่ต้องประเมิน: ${JSON.stringify(batch)}
 ตอบเป็น JSON array ครบทุกสกุลเงิน:
 [{"code":"XYZ","change_pct":-12.5,"severity":"moderate","confidence":0.8,"reason":"เหตุผลละเอียดตามหลักการข้างบน","factors":[{"src":"owner|rep|public|reaction|system|world","label":"ชื่อสาเหตุสั้นๆ","issue":1,"kind":"direct|indirect","msgs":[3],"mech":"กลไกที่ส่งผล","effect_pct":-10,"weight":0.7}]}]`;
@@ -217,18 +256,50 @@ const KIND_BASE = {
   politics: { neg: -4, pos: 3 }, other: { neg: -2, pos: 2 } };
 const MAG_F = { minor: 0.6, moderate: 1, major: 1.8, severe: 3, collapse: 4 };
 
+// ตัวคูณตามสถานะความเป็นจริง: สิ่งที่เกิดขึ้นแล้วมีน้ำหนักเต็ม นโยบายที่ยังไม่ลงมือทำมีน้ำหนักน้อยมาก
+const REAL_MULT = { done: 1, in_progress: 0.6, announced: 0.25, rhetoric: 0.08 };
+const REAL_CAP = { done: 100, in_progress: 12, announced: 2, rhetoric: 0.5 };            // เพดานผลต่อหนึ่งปัจจัย (ร้อยละ)
+const REAL_TH = { done: "เกิดขึ้นแล้ว", in_progress: "กำลังดำเนินการ", announced: "ประกาศหรือสัญญา ยังไม่ลงมือทำ", rhetoric: "คำพูด ยังไม่มีการลงมือทำ" };
+const REAL_ORDER = ["rhetoric", "announced", "in_progress", "done"];
+const stricterReal = (a, b) => REAL_ORDER[Math.min(REAL_ORDER.indexOf(a) < 0 ? 2 : REAL_ORDER.indexOf(a), REAL_ORDER.indexOf(b) < 0 ? 2 : REAL_ORDER.indexOf(b))];
+const INDIRECT_CAP = Number(E.INDIRECT_CAP_PCT) || 3;                                     // ผลทางอ้อมต่อหนึ่งปัจจัย
+const INDIRECT_TOTAL = Number(E.INDIRECT_TOTAL_PCT) || 6;                                 // ผลทางอ้อมรวมต่อหนึ่งสกุลเงินต่อรอบ
+
+// สอบทานผลของ AI ด้วยกฎในโค้ด: ปรับตามสถานะความเป็นจริง จำกัดผลทางอ้อม และตัดปัจจัยที่อ้างประเด็นไม่มีอยู่จริง
+function calibrate(x, issues, code) {
+  const fs = Array.isArray(x.factors) ? x.factors : [];
+  if (!fs.length || !(issues || []).length) return null;
+  const byI = new Map(issues.map(s => [Number(s.i), s]));
+  let dirc = 0, ind = 0, low = true, any = false, hasDirect = false; const rows = [];
+  for (const f of fs) {
+    const s = byI.get(Number(f.issue)); if (!s) continue;                                  // อ้างประเด็นที่ไม่มีอยู่จริง ไม่นับ
+    const rz = s.realization in REAL_MULT ? s.realization : "in_progress";
+    const eff = Number(f.effect_pct) || 0;
+    let adj = clamp(eff * REAL_MULT[rz], -REAL_CAP[rz], REAL_CAP[rz]);
+    const isInd = f.kind === "indirect" || !(s.affected || []).some(a => String(a).toUpperCase() === code);
+    if (isInd) { adj = clamp(adj, -INDIRECT_CAP, INDIRECT_CAP); ind += adj; } else { dirc += adj; hasDirect = true; }
+    rows.push({ issue: Number(f.issue), rz, before: +eff.toFixed(2), after: +adj.toFixed(2), ind: isInd });
+    any = true; if (rz === "done" || rz === "in_progress") low = false;
+  }
+  if (!any) return { ch: 0, rows, low: true, hasDirect: false };
+  ind = clamp(ind, -INDIRECT_TOTAL, INDIRECT_TOTAL);
+  return { ch: +(dirc + ind).toFixed(3), rows, low, hasDirect };
+}
+
 // หากประเด็นที่มีผลโดยตรงต่อสกุลเงินนี้สำคัญและเชื่อถือได้ ผลต้องไม่เป็นศูนย์/เศษเสี้ยวของเปอร์เซ็นต์ คืน { min, x } หรือ null
 function fallbackFromIssues(code, issues) {
   let best = null;
   for (const s of issues || []) {
-    const hit = (s.affected || []).some(a => String(a).toUpperCase() === code), rel = (s.related || []).some(a => String(a).toUpperCase() === code);
-    if (!hit && !rel) continue;
+    const hit = (s.affected || []).some(a => String(a).toUpperCase() === code);
+    if (!hit) continue;                                                                    // ยกค่าขั้นต่ำเฉพาะสกุลเงินที่ได้รับผลโดยตรง ผลทางอ้อมไม่ถูกบังคับให้มีค่า
     const strength = clamp((Number(s.credibility) || 0) * (Number(s.relevance) || 0), 0, 1);
     if (strength < (hit ? 0.3 : 0.5)) continue;
     const dirn = s.direction === "positive" ? "pos" : s.direction === "negative" ? "neg" : null;
     if (!dirn) continue;
+    const rzF = s.realization in REAL_MULT ? s.realization : "in_progress";
+    if (rzF === "rhetoric" || rzF === "announced") continue;                              // คำพูดหรือแผนที่ยังไม่ลงมือทำ ไม่ยกค่าขั้นต่ำให้
     const base = (KIND_BASE[s.kind] || KIND_BASE.other)[dirn], mag = s.magnitude in MAG_F ? s.magnitude : "minor";
-    let ch = base * MAG_F[mag] * (0.6 + 0.4 * strength) * (hit ? 1 : 0.35);
+    let ch = base * MAG_F[mag] * (0.6 + 0.4 * strength) * (hit ? 1 : 0.2) * REAL_MULT[rzF];
     ch = clamp(ch, -DOWNCAP[mag === "collapse" ? "severe" : mag], UPCAP[mag === "collapse" ? "severe" : mag]);
     if (!best || Math.abs(ch) > Math.abs(best.ch)) best = { ch, mag, s, strength, hit, dirn };
   }
@@ -241,7 +312,7 @@ function fallbackFromIssues(code, issues) {
     factors: [{ src: K.src === "owner" ? "owner" : K.src === "rep" ? "rep" : "world", label: String(K.headline || "ประเด็นสำคัญ").slice(0, 80), issue: K.i, kind: best.hit ? "direct" : "indirect", msgs: (K.msgs || []).slice(0, 4), mech: `เกณฑ์มาตรฐานชนิด${kindTh} ขนาด ${best.mag}`, effect_pct: +best.ch.toFixed(2), weight: +clamp(best.strength, 0, 1).toFixed(2) }] } };
 }
 
-function decide(c, x) {
+function decide(c, x, issues) {
   if (!x) return { ch: 0, zero: false, sev: "none", conf: 1, reason: "ไม่พบเหตุการณ์ใหม่ที่เกี่ยวข้อง", factors: [] };
   const sev = typeof x.severity === "string" && x.severity in UPCAP ? x.severity : "minor";
   const factors = (Array.isArray(x.factors) ? x.factors : []).slice(0, 6).map(f => ({
@@ -253,7 +324,14 @@ function decide(c, x) {
   const official = factors.some(f => f.src === "rep" && f.weight >= 0.5);
   let conf = Number(x.confidence); conf = isFinite(conf) ? clamp(conf, 0, 1) : 0.6;
   let ch = Number(x.change_pct); if (!isFinite(ch)) ch = 0;
-  const calc = { ai: +ch.toFixed(2), capped: null, conf_mult: 1, floored: false, fb: !!x._fb };
+  const calc = { ai: +ch.toFixed(2), capped: null, conf_mult: 1, floored: false, fb: !!x._fb, cal: null };
+  let lowOnly = false;
+  const cal = calibrate(x, issues, c.code);
+  if (cal) {                                                                              // ใช้ค่าที่ระมัดระวังกว่าระหว่างผลของ AI กับผลที่คำนวณจากปัจจัยตามสถานะความเป็นจริง
+    const before = ch;
+    ch = cal.ch === 0 ? 0 : Math.sign(before) === Math.sign(cal.ch) ? Math.sign(cal.ch) * Math.min(Math.abs(cal.ch), Math.abs(before)) : cal.ch;
+    lowOnly = cal.low || !cal.hasDirect; calc.cal = { before: +before.toFixed(2), after: +ch.toFixed(2), rows: cal.rows.slice(0, 5) };
+  }
   const zero = sev === "collapse" && ch <= -99 && (owner || conf >= 0.8);
   if (zero) ch = -100;
   else {
@@ -261,7 +339,7 @@ function decide(c, x) {
     // เดิมคูณด้วยความเชื่อมั่นตรงๆ ทำให้ค่าเหลือน้อยมาก: ปรับให้ความเชื่อมั่นต่ำลดผลได้ไม่เกินราว 60% และเจ้าหน้าที่/ผู้แทนลดได้น้อยกว่า
     if (!owner) { calc.conf_mult = +(official ? Math.max(0.4 + 0.6 * conf, 0.8) : 0.4 + 0.6 * conf).toFixed(2); ch *= calc.conf_mult; }
     const mm = MINMAG[sev] || 0;
-    if (mm && ch !== 0 && Math.abs(ch) < mm) { ch = Math.sign(ch) * mm; calc.floored = true; }      // ขั้นต่ำตามความรุนแรง
+    if (mm && ch !== 0 && !lowOnly && Math.abs(ch) < mm) { ch = Math.sign(ch) * mm; calc.floored = true; }      // ขั้นต่ำตามความรุนแรง
     ch = Math.max(ch, -90);
     if (sev === "collapse") ch = Math.min(ch, 0);
   }
@@ -284,6 +362,10 @@ function explainFields(x) {
   const srcs = Array.isArray(f.sources) ? f.sources : [];
   if (srcs.length) {
     const blocks = srcs.map(s => `**ประเด็นที่ ${s.i ?? "-"}: ${s.headline || s.h || "-"}** (${s.direct ? "กระทบโดยตรง" : "กระทบทางอ้อม"})\nผู้ให้ข้อมูล: ${SRC_TH[s.src] || s.src || "-"}${s.by ? ` (${s.by})` : ""}${s.cred != null ? ` · ความน่าเชื่อถือ ${s.cred}` : ""}` +
+      (s.rz ? `\nสถานะ: ${REAL_TH[s.rz] || s.rz}${s.ev && s.ev !== "-" ? ` · หลักฐาน: ${String(s.ev).slice(0, 120)}` : ""}` : "") +
+      (s.pn?.views?.length ? `\nความเห็นคณะวิเคราะห์: ${s.pn.views.slice(0, 3).map(v => String(v).slice(0, 110)).join(" | ")}` : "") +
+      (s.pn?.rt ? `\nผู้ตรวจสอบเชิงโต้แย้ง: ${String(s.pn.rt).slice(0, 140)}` : "") +
+      (s.pn?.hz || s.pn?.an ? `\nระยะเวลาของผล: ${s.pn.hz || "-"}${s.pn.an ? ` · เหตุการณ์อ้างอิง: ${String(s.pn.an).slice(0, 120)}` : ""}` : "") +
       (s.msgs || []).map(m => `\nข้อความ #${m.n} โดย ${m.a || "-"} ช่อง ${m.c || "-"}${m.t ? ` (${String(m.t).slice(0, 16)})` : ""}: “${m.x}”`).join(""));
     let buf = "", k = 0;
     for (const b of blocks) { if ((buf + "\n\n" + b).length > 1000 && buf) { out.push({ name: k++ ? "ที่มาของข้อมูล (ต่อ)" : "ที่มาของข้อมูล", value: clip(buf) }); buf = b; } else buf = buf ? buf + "\n\n" + b : b; }
@@ -292,6 +374,7 @@ function explainFields(x) {
   const steps = [];
   if (c.ai != null) {
     steps.push(`AI ประเมินเบื้องต้น ${sgn(c.ai)} (ระดับ ${f.sev || x.severity || "-"})`);
+    if (c.cal && c.cal.before !== c.cal.after) steps.push(`ปรับตามสถานะความเป็นจริงของเหตุการณ์ (ทำแล้ว 100% · กำลังทำ 60% · ประกาศ 25% · คำพูด 8%) และเพดานผลทางอ้อม จาก ${sgn(c.cal.before)} เป็น ${sgn(c.cal.after)}`);
     if (c.capped != null && c.capped !== c.ai) steps.push(`จำกัดตามเพดานของระดับนี้เหลือ ${sgn(c.capped)}`);
     steps.push(f.owner ? "ประกาศโดยเจ้าของสกุลเงิน จึงไม่ลดตามความเชื่อมั่น" : `ปรับตามความเชื่อมั่น ${f.conf ?? x.confidence} (ตัวคูณ ${c.conf_mult})`);
     if (c.floored) steps.push("ยกเป็นขั้นต่ำของระดับความรุนแรง");
@@ -369,4 +452,4 @@ async function announce(payload) {
   } catch (e) { console.error("announce:", e.message); return false; }
 }
 
-export { explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, KIND_BASE, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce };
+export { REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, KIND_BASE, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce };

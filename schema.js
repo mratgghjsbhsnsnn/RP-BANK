@@ -127,6 +127,52 @@ export const SCHEMA = [
    );`,
   `create index if not exists ix_rp_due on rate_phases(status, due_at);`,
   `create index if not exists ix_rp_code on rate_phases(code, status);`,
+  `create table if not exists traders (
+     user_id text primary key, cash real not null, start_cash real not null,
+     status text default 'active',          -- active | review | suspended | closed
+     note text, created_at text default (datetime('now')), closed_at text
+   );`,
+  `create table if not exists trade_lots (
+     id integer primary key autoincrement, user_id text not null, code text not null,
+     qty real not null, price real not null, bought_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_lots_user on trade_lots(user_id, code);`,
+  `create table if not exists trades (
+     id integer primary key autoincrement, user_id text not null, code text not null, side text not null,
+     qty real, price real, usd real, fee real, pnl real, rate_now real, created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_trades_user on trades(user_id, id);`,
+  `create index if not exists ix_trades_code on trades(code, created_at);`,
+  `create table if not exists trade_flags (
+     id integer primary key autoincrement, user_id text not null, code text, kind text not null, detail text,
+     run_id integer default 0, status text default 'open', reviewed_by text, created_at text default (datetime('now')),
+     unique (user_id, code, kind, run_id)
+   );`,
+  `create table if not exists coop_proposals (
+     id integer primary key autoincrement,
+     kind text, title text not null, detail text,
+     proposer_code text not null, target_code text not null, target_owner text,
+     impact_proposer real default 0, impact_target real default 0,
+     status text default 'pending',           -- pending | accepted | declined | expired
+     source text default 'analysis',          -- analysis (ตรวจพบจากข้อความ) | command (/coop propose)
+     run_id integer, reminded integer default 0,
+     expires_at text, decided_at text, created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_coop_target on coop_proposals(target_code, status);`,
+  `create table if not exists drift_state (
+     code text primary key, offset real default 0, decay real default 0,
+     last_active text, updated_at text default (datetime('now'))
+   );`,
+  `create table if not exists user_watch (
+     user_id text not null, code text not null, created_at text default (datetime('now')),
+     primary key (user_id, code)
+   );`,
+  `create table if not exists disputes (
+     id integer primary key autoincrement,
+     user_id text not null, user_tag text, code text not null, run_id integer,
+     reason text not null, status text default 'open', answer text, answered_by text, answered_at text,
+     created_at text default (datetime('now'))
+   );`,
   // เหตุการณ์ระดับโลก: หลายประเทศ (multi) / ทุกประเทศ (all)
   `create table if not exists world_events (
      id integer primary key autoincrement,

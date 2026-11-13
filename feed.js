@@ -42,7 +42,7 @@ const KIND_TH = { rp: "สกุลเงินโลกโรลเพลย์
 let boardTimer = null, boardBusy = false, boardAgain = false;
 
 async function boardData() {
-  const cs = await q(`select c.code,c.name,coalesce(c.kind,'rp') as kind,c.rate,c.locked,
+  const cs = await q(`select c.code,c.name,c.country,coalesce(c.kind,'rp') as kind,c.rate,c.locked,
     coalesce((select h.rate from rate_history h where h.code=c.code and h.created_at<=datetime('now','-1 day') order by h.id desc limit 1),
              (select h.rate from rate_history h where h.code=c.code order by h.id asc limit 1)) as d1
     from currencies c where c.code!='USD' order by c.code`);
@@ -53,7 +53,7 @@ function lineOfRate(c, pend) {
   const p = c.d1 > 0 ? pct(c.rate, c.d1) : 0, ph = pend.get(c.code);
   const arrow = c.rate <= 0 ? "x" : p > 0.005 ? "▲" : p < -0.005 ? "▼" : "■";
   const val = c.rate > 0 ? `${fmt(c.rate)}` : "สูญเสียมูลค่า";
-  return `${arrow} ${c.code.padEnd(4)} ${val.padStart(12)}  ${c.rate > 0 ? sgn(p).padStart(8) : "".padStart(8)}${ph ? `  ⏳${ph.total - ph.left + 1}/${ph.total}` : ""}${c.locked && c.kind === "rp" ? "  (ล็อก)" : ""}`;
+  return `${arrow} ${c.code.padEnd(4)} ${val.padStart(12)}  ${c.rate > 0 ? sgn(p).padStart(8) : "".padStart(8)}${ph ? `  ⏳${ph.total - ph.left + 1}/${ph.total}` : ""}${c.locked && c.kind === "rp" ? "  (ล็อก)" : ""}${c.country ? `  ${String(c.country).slice(0, 16)}` : ""}`;
 }
 async function buildBoard() {
   const { cs, pend } = await boardData();
@@ -177,9 +177,23 @@ export const commands = [
     .addSubcommand(s => s.setName("clear").setDescription("ยกเลิกช่องของหัวข้อ").addStringOption(o => o.setName("topic").setDescription("หัวข้อ").setRequired(true).addChoices(...topicChoices)))
     .addSubcommand(s => s.setName("list").setDescription("แสดงช่องที่ตั้งไว้ทั้งหมด"))
     .addSubcommand(s => s.setName("refresh").setDescription("สร้าง/อัปเดตกระดานอัตราแลกเปลี่ยนทันที")),
+  new SlashCommandBuilder().setName("currencies").setDescription("ดูรายชื่อสกุลเงินทั้งหมดพร้อมประเทศ")
+    .addStringOption(o => o.setName("search").setDescription("ค้นหาจากรหัส ชื่อสกุลเงิน หรือประเทศ (เว้นว่าง = ทั้งหมด)").setMaxLength(40))
+    .addIntegerOption(o => o.setName("page").setDescription("หน้าที่ (หน้าละ 25 สกุล)").setMinValue(1)),
 ];
 
 export async function handle(i, say) {
+  if (i.commandName === "currencies") {
+    const s = (i.options.getString("search") || "").trim().toLowerCase(), page = i.options.getInteger("page") || 1;
+    let rs = await q("select code,name,country,coalesce(kind,'rp') as kind,rate,locked from currencies where code!='USD' order by country,code");
+    if (s) rs = rs.filter(c => [c.code, c.name, c.country].some(v => String(v || "").toLowerCase().includes(s)));
+    if (!rs.length) return say("ไม่พบสกุลเงินที่ตรงกับคำค้นหา");
+    const pages = Math.ceil(rs.length / 25), p = Math.min(page, pages), part = rs.slice((p - 1) * 25, p * 25);
+    const e = new EmbedBuilder().setColor(COL.blue).setTitle(`สกุลเงินและประเทศ${s ? ` · ค้นหา "${s}"` : ""}`)
+      .setDescription(part.map(c => `**${c.code}** · ${c.name || "-"} · ${c.country || "-"}${c.kind !== "rp" ? ` (${KIND_TH[c.kind] || c.kind})` : ""} · ${c.rate > 0 ? fmt(c.rate) + " USD" : "สูญเสียมูลค่า"}${c.locked ? " · ล็อก" : ""}`).join("\n").slice(0, 4000))
+      .setFooter({ text: `หน้า ${p}/${pages} · ทั้งหมด ${rs.length} สกุล${pages > 1 ? " · ใส่ page เพื่อดูหน้าอื่น" : ""}` });
+    return say({ embeds: [e] });
+  }
   if (i.commandName !== "autochannel") return false;
   const sub = i.options.getSubcommand();
   if (sub === "list") {

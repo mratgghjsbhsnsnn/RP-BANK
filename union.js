@@ -5,6 +5,7 @@
 //    บุคคลภายนอกมีน้ำหนักต่ำมาก (เพิ่มได้เล็กน้อยเมื่อสมาชิกรับรอง) เพื่อกันการกลั่นแกล้ง
 //  - การวิเคราะห์เข้มกว่าสกุลเงินปกติ: ถ่วงน้ำหนักสกุลเงินสมาชิก + ประเมินสมาชิกรายประเทศ + สังเคราะห์ระดับสหภาพ
 //    + ตรวจสอบเชิงวิพากษ์ + ตัวปรับตามความสามัคคีของสมาชิก + เพดานการเปลี่ยนแปลงที่เข้มกว่า + องค์ประชุม
+import { roleBlock } from "./trade.js";
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { queueSync } from "./roles.js";
 import { E, q, sq, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, MAX_REACT_MSGS, SUP, OPP, norm, unix, clamp, sleep,
@@ -364,6 +365,7 @@ export async function handle(i, say, deps) {
     if (ccy) { const [c] = await q("select code from currencies where code=? and coalesce(kind,'rp')='rp'", [ccy]); if (!c) return say("ไม่พบรหัสสกุลเงินของประเทศนี้ในโลกโรลเพลย์"); }
     if (sub === "add") {
       if (cur) return say("ผู้ใช้นี้เป็นสมาชิกอยู่แล้ว ใช้ /union member edit เพื่อแก้ไข");
+      { const tb = await roleBlock(user.id); if (tb) return say(tb); }          // ผู้เทรดเป็นสมาชิกสกุลเงินรวมไม่ได้ (แยกบทบาท)
       if ((await getMembers(code)).length >= MEMBER_MAX) return say(`สกุลเงินรวมมีสมาชิกครบ ${MEMBER_MAX} ประเทศแล้ว`);
       deps.noteMember(user, i.options.getMember("user")?.displayName); await deps.flush();
       await q("insert into union_members (union_code,user_id,country,member_code,weight,added_by) values (?,?,?,?,?,?)", [code, user.id, country, ccy || null, w ?? 1, uid]);
