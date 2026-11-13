@@ -61,8 +61,24 @@ const getMeta = async k => (await q("select v from meta where k=?", [k]))[0]?.v;
 const setMeta = (k, v) => q("insert or replace into meta (k,v) values (?,?)", [k, v]);
 
 // ================= กราฟ (QuickChart) =================
-const chartURL = (cfg, w = 640, h = 300) =>
-  `https://quickchart.io/chart?v=4&bkg=white&w=${w}&h=${h}&c=${encodeURIComponent(JSON.stringify(cfg))}`;
+// Discord จำกัดความยาว URL ของรูปไม่เกิน 2048 ตัวอักษร: กราฟเส้นที่มีจุดมากจะถูกลดจำนวนจุดลงครึ่งหนึ่งซ้ำๆ จนพอดี (คงจุดแรกและจุดสุดท้าย)
+const URL_MAX = 1990;
+const buildChart = (cfg, w, h) => `https://quickchart.io/chart?v=4&bkg=white&w=${w}&h=${h}&c=${encodeURIComponent(JSON.stringify(cfg))}`;
+const thinArr = a => (a.length <= 6 ? a : a.filter((_, k) => k % 2 === 0 || k === a.length - 1));
+function chartURL(cfg, w = 640, h = 300) {
+  let c = cfg, url = buildChart(c, w, h);
+  for (let k = 0; k < 8 && url.length > URL_MAX; k++) {
+    if (!Array.isArray(c.data?.datasets) || c.type !== "line") break;
+    const labels = Array.isArray(c.data.labels) ? thinArr(c.data.labels) : c.data.labels;
+    c = { ...c, data: { ...c.data, labels, datasets: c.data.datasets.map(d => ({ ...d, data: Array.isArray(d.data) ? thinArr(d.data) : d.data })) } };
+    url = buildChart(c, w, h);
+  }
+  if (url.length > URL_MAX) {                                        // ยังยาวเกิน: ตัดชื่อกราฟและตำนานออกอีกชั้น
+    const o = { ...c.options, plugins: { legend: { display: false } } };
+    url = buildChart({ ...c, options: o }, w, h);
+  }
+  return url.length <= 2040 ? url : null;                            // ไม่พอดีจริงๆ ให้ไม่ใส่รูป ดีกว่าทำให้คำสั่งล้ม
+}
 function lineURL(pts, up, w, h) {
   if (pts.length < 2) pts = [pts[0] ?? 1, pts[0] ?? 1];
   const col = up ? "#137333" : "#c5221f";
