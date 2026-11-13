@@ -217,7 +217,7 @@ export async function handle(i, say, deps) {
     if (!c || !EDITABLE.has(c.k)) return say("ไม่พบสกุลเงินที่สามารถโอนได้");
     if (c.owner_id !== uid && !isAdmin) return say("เฉพาะเจ้าของสกุลเงินหรือผู้ดูแลระบบเท่านั้นที่สามารถโอนได้");
     if (u.bot || u.id === c.owner_id) return say("ไม่สามารถโอนให้บอทหรือเจ้าของเดิมได้");
-    { const tb = await roleBlock(u.id); if (tb) return say(tb); }               // ผู้เทรดรับโอนสกุลเงินไม่ได้ (แยกบทบาท)
+    { const tb = await roleBlock(u.id, [c.code]); if (tb) return say(tb); }       // ผู้ที่ถือสกุลเงินนี้ในบัญชีเทรด รับโอนไม่ได้จนกว่าจะขายหมด
     const [has] = await q("select code from currencies where owner_id=? and coalesce(kind,'rp')=?", [u.id, c.k]);
     if (has && c.k === "rp") return say(`<@${u.id}> มีสกุลเงิน ${has.code} อยู่แล้ว (1 บัญชีต่อ 1 สกุลเงินโรลเพลย์)`);
     deps.noteMember(u, i.options.getMember("user")?.displayName);

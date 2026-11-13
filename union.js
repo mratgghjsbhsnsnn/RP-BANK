@@ -365,7 +365,7 @@ export async function handle(i, say, deps) {
     if (ccy) { const [c] = await q("select code from currencies where code=? and coalesce(kind,'rp')='rp'", [ccy]); if (!c) return say("ไม่พบรหัสสกุลเงินของประเทศนี้ในโลกโรลเพลย์"); }
     if (sub === "add") {
       if (cur) return say("ผู้ใช้นี้เป็นสมาชิกอยู่แล้ว ใช้ /union member edit เพื่อแก้ไข");
-      { const tb = await roleBlock(user.id); if (tb) return say(tb); }          // ผู้เทรดเป็นสมาชิกสกุลเงินรวมไม่ได้ (แยกบทบาท)
+      { const tb = await roleBlock(user.id, [code, ccy]); if (tb) return say(tb); }          // ผู้ที่ถือสกุลเงินที่เกี่ยวข้อง ต้องขายก่อนเป็นสมาชิก
       if ((await getMembers(code)).length >= MEMBER_MAX) return say(`สกุลเงินรวมมีสมาชิกครบ ${MEMBER_MAX} ประเทศแล้ว`);
       deps.noteMember(user, i.options.getMember("user")?.displayName); await deps.flush();
       await q("insert into union_members (union_code,user_id,country,member_code,weight,added_by) values (?,?,?,?,?,?)", [code, user.id, country, ccy || null, w ?? 1, uid]);

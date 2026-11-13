@@ -533,7 +533,7 @@ async function onCommand(i) {
           { name: "คำสั่งสำหรับผู้ใช้งาน", value: "`/createcurrency` ยื่นคำขอเปิดสกุลเงิน\n`/mycurrency` ข้อมูลสกุลเงิน สถิติ และสถานะสัญญา\n`/rate` อัตราแลกเปลี่ยนและแนวโน้ม\n`/convert` แปลงสกุลเงิน\n`/market` ภาวะตลาด\n`/situation` บันทึกสถานการณ์หรือประกาศ\n`/audit code` ตรวจสอบเหตุผลของการเปลี่ยนแปลง\n`/events` เหตุการณ์ล่าสุด · `/notify` การแจ้งเตือน" },
           { name: "ข้อมูลตลาดเชิงลึกและบริการผู้ใช้", value: "`/currencies` รายชื่อสกุลเงินพร้อมประเทศ · `/top` อันดับแข็งค่า/อ่อนค่า\n`/history` ประวัติและกราฟ · `/compare` เปรียบเทียบหลายสกุล · `/export` ไฟล์ CSV\n`/watchlist` รายการโปรด · `/alert` แจ้งเตือนราคา · `/whatif` จำลองมูลค่า\n`/phases` เฟสที่กำลังปรับ · `/news` ข่าวที่ใช้วิเคราะห์ · `/status` สถานะระบบ\n`/audit why` เหตุผลและที่มาของการเปลี่ยนแปลง · `/dispute submit` ยื่นข้อสงสัยหรืออุทธรณ์" },
           { name: "ความร่วมมือระหว่างประเทศ", value: "`/coop propose` เสนอความร่วมมือ · `/coop list` ดูข้อเสนอ\nความร่วมมือมีผลต่อค่าเงินเมื่ออีกฝ่ายกดยอมรับเท่านั้น การประกาศสนับสนุนฝ่ายเดียวไม่ทำให้ค่าเงินเปลี่ยน" },
-          { name: "ตลาดเทรดจำลอง AWB Exchange", value: "`/trade register` เปิดบัญชี · `/trade buy` `/trade sell` · `/trade portfolio` `/trade history` `/trade leaderboard`\n`/trade rules` กติกาและมาตรการกันโกง · `/trade close` ปิดบัญชี\nผู้เทรดแยกจากเจ้าของสกุลเงิน/ผู้แทน/สมาชิกโดยเด็ดขาด การเทรดไม่กระทบอัตราแลกเปลี่ยน" },
+          { name: "ตลาดเทรดจำลอง AWB Exchange", value: "`/trade register` เปิดบัญชี · `/trade buy` `/trade sell` · `/trade portfolio` `/trade history` `/trade leaderboard`\n`/trade rules` กติกาและมาตรการกันโกง · `/trade close` ปิดบัญชี\nเจ้าของสกุลเงินเทรดได้แต่ไม่ใช่สกุลของตนเอง และรับกำไรเพียงส่วนแบ่ง การเทรดไม่กระทบอัตราแลกเปลี่ยน" },
           { name: "สัญญารับรองอัตราแลกเปลี่ยน", value: "ระบบส่งสัญญาทางข้อความส่วนตัว (DM) ผู้ใช้งานต้องกดยอมรับด้วยตนเอง การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์" },
           { name: "เหตุการณ์", value: `ข้อเสนอเหตุการณ์ส่งทางข้อความส่วนตัว ต้องกดยอมรับเป็นรายเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายใน ${OFFER_HOURS} ชั่วโมง เหตุการณ์จะไม่มีผลใดๆ` },
           { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ 3 ระดับ\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`" },
@@ -582,8 +582,6 @@ async function onCommand(i) {
       if (!/^[A-Z]{3}$/.test(code) || code === "USD") return say("รหัสสกุลเงินต้องเป็นอักษรภาษาอังกฤษ 3 ตัว และไม่สามารถใช้รหัส USD ได้");
       const [mine] = await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp'", [uid]);
       if (mine) return say(`ท่านมีสกุลเงิน ${mine.code} อยู่แล้ว (1 บัญชีต่อ 1 สกุลเงิน)`);
-      const tb = await trade.roleBlock(uid);                              // ผู้เทรดเป็นเจ้าของสกุลเงินไม่ได้ (แยกบทบาท)
-      if (tb) return say(tb.replace("ผู้ใช้นี้มี", "ท่านมี").replace("ผู้ใช้นี้เพิ่ง", "ท่านเพิ่ง"));
       const [pend] = await q("select code from contracts where user_id=? and status='pending' and payload is not null", [uid]);
       if (pend) return say(`ท่านมีสัญญารอการยอมรับสำหรับสกุลเงิน ${pend.code} อยู่แล้ว กรุณาตรวจสอบข้อความส่วนตัว หรือใช้คำสั่ง /mycurrency`);
       const [dup] = await q("select code from currencies where code=?", [code]);
@@ -758,7 +756,7 @@ async function onCommand(i) {
       const [c] = await q("select code,coalesce(kind,'rp') as kind from currencies where code=?", [code]);
       if (!c || c.kind !== "rp") return say("ไม่พบสกุลเงินในโลกโรลเพลย์ตามที่ระบุ");
       if (u.bot) return say("ไม่สามารถกำหนดบอทเป็นผู้แทนได้");
-      { const tb = await trade.roleBlock(u.id); if (tb) return say(tb); }
+      { const tb = await trade.roleBlock(u.id, [code]); if (tb) return say(tb); }       // ผู้ที่ถือสกุลเงินนี้ในบัญชีเทรดต้องขายก่อน
       const role = i.options.getString("role") || "rep";
       seen.delete(u.id); noteMember(u, i.options.getMember("user")?.displayName); await flush();
       await q("insert or replace into representatives (user_id,code,role,weight,verified_by) values (?,?,?,?,?)", [u.id, code, role, ROLE_W[role], i.user.id]);

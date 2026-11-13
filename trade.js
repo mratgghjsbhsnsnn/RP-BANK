@@ -3,8 +3,9 @@
 // หลักการกันโกงและกันฮั้ว (ออกแบบให้ตัดช่องทางโกงที่ต้นเหตุ ไม่ใช่แค่ตามจับ)
 //  1. การเทรดไม่กระทบอัตราแลกเปลี่ยนเลย (ราคามาจากการวิเคราะห์โรลเพลย์เท่านั้น) จึงไม่มีใครปั่นราคาด้วยการซื้อขายได้
 //  2. คู่ค้าคือระบบกลาง (AWB Exchange) เสมอ ไม่มีการโอน/ซื้อขายระหว่างผู้เล่น จึงไม่มีการฮั้วส่งต่อกำไรหรือสร้างยอดซื้อขายเทียม
-//  3. แยกบทบาท: เจ้าของสกุลเงิน ผู้แทน สมาชิกสกุลเงินรวม และผู้มีสัญญาค้างอยู่ เปิดบัญชีเทรดไม่ได้ และผู้เทรดเป็นเจ้าของ/ผู้แทน/สมาชิกไม่ได้
-//     (ปิดบัญชีแล้วต้องรอช่วงพักก่อนรับบทบาทอื่น) ผู้ที่เกี่ยวข้องกับสกุลเงินใด เทรดสกุลเงินนั้นไม่ได้เลย
+//  3. เจ้าของสกุลเงิน/ผู้แทน/สมาชิกสกุลเงินรวม เทรดได้ แต่ (ก) เทรดสกุลเงินของตนเองและสกุลเงินที่เกี่ยวข้องไม่ได้ (สกุลเงินที่ตนเป็นเจ้าของ/ผู้แทน/สมาชิก,
+//     สหภาพเดียวกัน, คู่ความร่วมมือที่ตอบรับใน 14 วันหรือยังรอตอบรับ) และ (ข) ได้รับกำไรที่ขายได้เพียงส่วนหนึ่ง (ค่าเริ่มต้น 50%) ส่วนขาดทุนรับเต็ม
+//     เพื่อไม่ให้การเป็นเจ้าของประเทศกลายเป็นข้อได้เปรียบในการหากำไร · ผู้ที่ถือสกุลเงินใดอยู่ รับบทบาทของสกุลเงินนั้นไม่ได้จนกว่าจะขายหมด
 //  4. ราคาที่ใช้ซื้อขาย = อัตรา ณ ปัจจุบัน × เฟสที่ยังค้าง (ราคาเป้าหมาย) จึงไม่มีกำไรจากการรู้ล่วงหน้าว่าค่าเงินกำลังทยอยขึ้น/ลง
 //  5. ระงับการเทรดสกุลเงินที่มีข้อมูลภายในค้างอยู่: ข้อเสนอเหตุการณ์ที่เจ้าของยังไม่ตอบ, ข้อความของเจ้าของ/ผู้แทนที่ยังไม่ถูกวิเคราะห์,
 //     ช่วงที่ระบบกำลังวิเคราะห์, สกุลเงินที่เพิ่งเปิดใหม่
@@ -27,7 +28,8 @@ export const CFG = {
   NEW_CCY_DAYS: num("TRADE_NEW_CURRENCY_DAYS", 3),     // สกุลเงินใหม่ต้องมีอายุก่อนเทรดได้
   MIN_ACCOUNT_DAYS: num("TRADER_MIN_ACCOUNT_DAYS", 14),
   MIN_JOIN_DAYS: num("TRADER_MIN_JOIN_DAYS", 3),
-  ROLE_COOLDOWN_DAYS: num("TRADE_ROLE_COOLDOWN_DAYS", 7),
+  ROLE_PROFIT_SHARE: Math.min(1, Math.max(0.05, num("TRADE_ROLE_PROFIT_PCT", 50) / 100)),   // ส่วนแบ่งกำไรของเจ้าของ/ผู้แทน/สมาชิก
+  PARTNER_DAYS: num("TRADE_PARTNER_DAYS", 14),         // คู่ความร่วมมือที่ตอบรับภายในกี่วัน ห้ามเทรดกัน
   AUDIT_HOURS: num("TRADE_AUDIT_HOURS", 24),           // ตรวจย้อนหลังก่อนค่าเงินขยับกี่ชั่วโมง
   FLAG_USD: num("TRADE_FLAG_MIN_USD", 500),             // ขั้นต่ำของมูลค่ารายการที่จะถูกตรวจ (และอย่างน้อย 10% ของเงินตั้งต้น)
   FLAG_MOVE_PCT: num("TRADE_FLAG_MOVE_PCT", 8),         // ค่าเงินต้องขยับอย่างน้อยกี่ % จึงตรวจย้อนหลัง
@@ -44,36 +46,40 @@ async function withLock(uid, fn) {
   try { return await fn(); } finally { release(); if (locks.get(uid) === gate) locks.delete(uid); }
 }
 
-// ---------- แยกบทบาท ----------
-// เหตุผลที่ "เปิดบัญชีเทรดไม่ได้" (เป็นเจ้าของ/ผู้แทน/สมาชิก/มีสัญญาค้าง) คืน null ถ้าไม่ขัด
-export async function registerBlock(uid) {
-  const [o] = await q("select code from currencies where owner_id=? limit 1", [uid]);
-  if (o) return `ท่านเป็นเจ้าของสกุลเงิน ${o.code} จึงเปิดบัญชีเทรดไม่ได้ (ระบบแยกเจ้าของประเทศออกจากผู้เทรดเพื่อป้องกันการเอื้อประโยชน์)`;
-  const [r] = await q("select code from representatives where user_id=? limit 1", [uid]);
-  if (r) return `ท่านเป็นผู้แทนของสกุลเงิน ${r.code} จึงเปิดบัญชีเทรดไม่ได้`;
-  const [u] = await q("select union_code from union_members where user_id=? and status='active' limit 1", [uid]);
-  if (u) return `ท่านเป็นสมาชิกของสกุลเงินรวม ${u.union_code} จึงเปิดบัญชีเทรดไม่ได้`;
-  const [p] = await q("select code from contracts where user_id=? and status='pending' limit 1", [uid]);
-  if (p) return `ท่านมีสัญญาสกุลเงิน ${p.code} รอดำเนินการ จึงเปิดบัญชีเทรดไม่ได้`;
-  return null;
+// ---------- บทบาทและความเกี่ยวข้อง ----------
+// บทบาทของผู้ใช้ (ใช้ลดส่วนแบ่งกำไร): "เจ้าของ" | "ผู้แทน" | "สมาชิก" | null
+export async function roleKind(uid) {
+  const [o] = await q("select 1 as x from currencies where owner_id=? limit 1", [uid]);
+  if (o) return "เจ้าของ";
+  const [r] = await q("select 1 as x from representatives where user_id=? limit 1", [uid]);
+  if (r) return "ผู้แทน";
+  const [u] = await q("select 1 as x from union_members where user_id=? and status='active' limit 1", [uid]);
+  return u ? "สมาชิก" : null;
 }
-// เหตุผลที่ "รับบทบาทเจ้าของ/ผู้แทน/สมาชิกไม่ได้" เพราะเป็นผู้เทรดอยู่หรือเพิ่งปิดบัญชี คืน null ถ้าไม่ขัด
-export async function roleBlock(uid) {
-  const [t] = await q("select status,closed_at from traders where user_id=?", [uid]);
-  if (!t) return null;
-  if (t.status !== "closed") return "ผู้ใช้นี้มีบัญชีเทรดอยู่ ต้องปิดบัญชีเทรดก่อน (/trade close) จึงจะรับบทบาทเจ้าของสกุลเงิน ผู้แทน หรือสมาชิกได้ (ระบบแยกบทบาทเพื่อป้องกันการเอื้อประโยชน์)";
-  const left = CFG.ROLE_COOLDOWN_DAYS * 86400000 - (Date.now() - new Date(String(t.closed_at).replace(" ", "T") + "Z").getTime());
-  return left > 0 ? `ผู้ใช้นี้เพิ่งปิดบัญชีเทรด ต้องรออีกประมาณ ${Math.ceil(left / 86400000)} วันจึงจะรับบทบาทเจ้าของสกุลเงิน ผู้แทน หรือสมาชิกได้` : null;
+// ผู้ที่ถือสกุลเงินใดอยู่ รับบทบาทของสกุลเงินนั้น (เจ้าของ/ผู้แทน/สมาชิก/รับโอน) ไม่ได้ ต้องขายให้หมดก่อน คืน null ถ้าไม่ขัด
+export async function roleBlock(uid, codes = []) {
+  const cs = [...new Set((codes || []).filter(Boolean).map(c => String(c).toUpperCase()))];
+  if (!cs.length) return null;
+  const [h] = await q(`select code from trade_lots where user_id=? and code in (${cs.map(sq).join(",")}) limit 1`, [uid]);
+  return h ? `ผู้ใช้นี้ถือสกุลเงิน ${h.code} อยู่ในบัญชีเทรด ต้องขายให้หมดก่อนจึงรับบทบาทของสกุลเงินนี้ได้ (กันการเทรดสกุลเงินของตนเอง)` : null;
 }
-// ผู้ใช้เกี่ยวข้องกับสกุลเงินนี้หรือไม่ (เจ้าของ ผู้แทน สมาชิก หรือสกุลเงินรวมที่รวมสกุลนี้)
-async function related(uid, code) {
-  const [a] = await q("select 1 as x from currencies where code=? and owner_id=?", [code, uid]);
-  if (a) return "เจ้าของ";
-  const [b] = await q("select 1 as x from representatives where code=? and user_id=?", [code, uid]);
-  if (b) return "ผู้แทน";
-  const [c] = await q("select 1 as x from union_members where user_id=? and status='active' and (union_code=? or member_code=?)", [uid, code, code]);
-  return c ? "สมาชิก" : null;
+// สกุลเงินทั้งหมดที่ผู้ใช้เกี่ยวข้อง พร้อมเหตุผล: Map(code -> เหตุผล)
+async function linked(uid) {
+  const m = new Map(), add = (c, why) => { if (c && !m.has(c)) m.set(c, why); };
+  for (const r of await q("select code,coalesce(kind,'rp') as kind from currencies where owner_id=?", [uid])) {
+    add(r.code, "ท่านเป็นเจ้าของสกุลเงินนี้");
+    if (r.kind === "union") for (const u of await q("select member_code from union_members where union_code=? and status='active'", [r.code])) add(u.member_code, "ท่านเป็นเจ้าของสกุลเงินรวมที่มีประเทศนี้เป็นสมาชิก");
+  }
+  for (const r of await q("select code from representatives where user_id=?", [uid])) add(r.code, "ท่านเป็นผู้แทนของสกุลเงินนี้");
+  for (const u of await q("select union_code,member_code from union_members where user_id=? and status='active'", [uid])) { add(u.union_code, "ท่านเป็นสมาชิกของสกุลเงินรวมนี้"); add(u.member_code, "ท่านเป็นสมาชิกที่ลงทะเบียนของประเทศนี้"); }
+  // คู่ความร่วมมือ: ตอบรับแล้วภายใน PARTNER_DAYS หรือยังรอตอบรับ
+  for (const c of [...m.keys()]) {
+    for (const p of await q(`select proposer_code,target_code from coop_proposals where (proposer_code=? or target_code=?) and (status='pending' or (status='accepted' and decided_at>=datetime('now','-${Math.floor(CFG.PARTNER_DAYS)} day')))`, [c, c]))
+      add(p.proposer_code === c ? p.target_code : p.proposer_code, `สกุลเงินนี้เป็นคู่ความร่วมมือของ ${c} ซึ่งท่านมีบทบาทเกี่ยวข้อง`);
+  }
+  return m;
 }
+async function related(uid, code) { return (await linked(uid)).get(code) || null; }
 
 // ---------- ราคา ----------
 async function priceMap() {
@@ -149,7 +155,7 @@ export const commands = [
 
 const RULES = [
   `**ตลาดจำลอง** ซื้อขายด้วย USD จำลอง ตั้งต้น ${fmt(CFG.START_CASH)} USD ไม่มีมูลค่าจริงและ **การเทรดไม่ทำให้อัตราแลกเปลี่ยนเปลี่ยน** (ราคามาจากการวิเคราะห์โรลเพลย์เท่านั้น)`,
-  `**แยกบทบาท** เจ้าของสกุลเงิน ผู้แทน และสมาชิกสกุลเงินรวม เปิดบัญชีเทรดไม่ได้ และผู้เทรดรับบทบาทเหล่านี้ไม่ได้ (ปิดบัญชีแล้วรอ ${CFG.ROLE_COOLDOWN_DAYS} วัน) ผู้ที่เกี่ยวข้องกับสกุลเงินใดเทรดสกุลเงินนั้นไม่ได้`,
+  `**เจ้าของประเทศเทรดได้ แต่มีข้อจำกัด** เจ้าของสกุลเงิน ผู้แทน และสมาชิกสกุลเงินรวม เทรดสกุลเงินอื่นได้ แต่เทรดสกุลเงินของตนเองไม่ได้ รวมถึงสกุลเงินที่เกี่ยวข้อง (สหภาพเดียวกัน, คู่ความร่วมมือที่ตอบรับภายใน ${CFG.PARTNER_DAYS} วันหรือยังรอตอบรับ) และ **ได้รับกำไรที่ขายได้ ${Math.round(CFG.ROLE_PROFIT_SHARE * 100)}% ของปกติ** (ขาดทุนรับเต็ม) ผู้ที่ถือสกุลเงินใดอยู่ รับบทบาทของสกุลเงินนั้นไม่ได้จนกว่าจะขายหมด`,
   `**ไม่มีการซื้อขายระหว่างผู้เล่น** คู่ค้าคือระบบกลางเสมอ จึงไม่มีการฮั้วโอนกำไรหรือสร้างยอดเทียม`,
   `**ราคาเป็นธรรม** ใช้ราคาเป้าหมาย (อัตราปัจจุบันรวมเฟสที่กำลังทยอยปรับ) จึงไม่มีกำไรจากการรอเฟส ค่าธรรมเนียม ${CFG.FEE_PCT}% ต่อรายการ`,
   `**ปิดการเทรดชั่วคราว** เมื่อสกุลเงินมีข้อเสนอเหตุการณ์ที่เจ้าของยังไม่ตอบ, เจ้าของ/ผู้แทนมีข้อความที่ยังไม่ถูกวิเคราะห์, ระบบกำลังวิเคราะห์ หรือสกุลเงินอายุไม่ถึง ${CFG.NEW_CCY_DAYS} วัน`,
@@ -169,12 +175,12 @@ export async function handle(i, say) {
   if (sub === "leaderboard") {
     const pm = await priceMap(), ts = await q("select * from traders where status!='closed'");
     const rows = [];
-    for (const t of ts) { const p = await portfolio(t.user_id, pm); rows.push({ id: t.user_id, ret: ((t.cash + p.holdings) / t.start_cash - 1) * 100, eq: t.cash + p.holdings, flag: t.status !== "active" }); }
+    for (const t of ts) { const p = await portfolio(t.user_id, pm); rows.push({ id: t.user_id, role: await roleKind(t.user_id), ret: ((t.cash + p.holdings) / t.start_cash - 1) * 100, eq: t.cash + p.holdings, flag: t.status !== "active" }); }
     rows.sort((a, b) => b.ret - a.ret);
     if (!rows.length) return say("ยังไม่มีผู้เทรด เปิดบัญชีได้ด้วย /trade register");
     const mine = rows.findIndex(r => r.id === uid);
     return say({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("อันดับผู้เทรด AWB Exchange")
-      .setDescription(rows.slice(0, 10).map((r, k) => `${k + 1}. <@${r.id}> · ${sgn(r.ret)} · ${fmt(r.eq)} USD${r.flag ? " · อยู่ระหว่างตรวจสอบ" : ""}`).join("\n"))
+      .setDescription(rows.slice(0, 10).map((r, k) => `${k + 1}. <@${r.id}> · ${sgn(r.ret)} · ${fmt(r.eq)} USD${r.role ? ` · ${r.role}` : ""}${r.flag ? " · อยู่ระหว่างตรวจสอบ" : ""}`).join("\n"))
       .setFooter({ text: mine >= 0 ? `อันดับของท่าน ${mine + 1}/${rows.length}` : `ผู้เทรดทั้งหมด ${rows.length} คน` })] });
   }
 
@@ -182,15 +188,12 @@ export async function handle(i, say) {
     const ex = await trader(uid);
     if (ex && ex.status !== "closed") return say(`ท่านมีบัญชีเทรดอยู่แล้ว (สถานะ ${ex.status}) ดูพอร์ตด้วย /trade portfolio`);
     if (i.user.bot) return say("บอทเปิดบัญชีเทรดไม่ได้");
-    const block = await registerBlock(uid); if (block) return say(block);
-    const rb = ex ? await roleBlock(uid) : null;                                  // เปิดซ้ำหลังปิดบัญชี ต้องพ้นช่วงพักเดียวกัน กันการวนบทบาท
-    if (rb) return say(rb.replace("รับบทบาทเจ้าของสกุลเงิน ผู้แทน หรือสมาชิก", "เปิดบัญชีเทรดอีกครั้ง"));
     const acct = (Date.now() - i.user.createdTimestamp) / 86400000, joined = i.member?.joinedTimestamp ? (Date.now() - i.member.joinedTimestamp) / 86400000 : null;
     if (acct < CFG.MIN_ACCOUNT_DAYS) return say(`บัญชี Discord ต้องมีอายุอย่างน้อย ${CFG.MIN_ACCOUNT_DAYS} วันจึงเปิดบัญชีเทรดได้`);
     if (joined != null && joined < CFG.MIN_JOIN_DAYS) return say(`ต้องอยู่ในเซิร์ฟเวอร์อย่างน้อย ${CFG.MIN_JOIN_DAYS} วันจึงเปิดบัญชีเทรดได้`);
-    if (ex) await q("update traders set status='active', closed_at=null where user_id=?", [uid]);
+    if (ex) await q("update traders set status='active', closed_at=null where user_id=?", [uid]);       // เปิดบัญชีเดิมอีกครั้ง (คงเงินสดเดิม ไม่รีเซ็ตเงินตั้งต้น)
     else await q("insert into traders (user_id,cash,start_cash) values (?,?,?)", [uid, CFG.START_CASH, CFG.START_CASH]);
-    return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("เปิดบัญชีเทรดเรียบร้อย").setDescription(`เงินจำลอง **${fmt(ex ? (await trader(uid)).cash : CFG.START_CASH)} USD**\nซื้อด้วย \`/trade buy\` ดูพอร์ตด้วย \`/trade portfolio\`\n\nโปรดอ่าน \`/trade rules\` ผู้เทรดไม่สามารถเป็นเจ้าของสกุลเงิน ผู้แทน หรือสมาชิกได้ตราบใดที่ยังมีบัญชีนี้`).setFooter(foot())] });
+    return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("เปิดบัญชีเทรดเรียบร้อย").setDescription(`เงินจำลอง **${fmt(ex ? (await trader(uid)).cash : CFG.START_CASH)} USD**\nซื้อด้วย \`/trade buy\` ดูพอร์ตด้วย \`/trade portfolio\`\n\nโปรดอ่าน \`/trade rules\`${(await roleKind(uid)) ? `\nท่านเป็น${await roleKind(uid)}สกุลเงิน จึงเทรดสกุลเงินของตนเองและสกุลเงินที่เกี่ยวข้องไม่ได้ และได้รับส่วนแบ่งกำไรที่ขายได้ ${Math.round(CFG.ROLE_PROFIT_SHARE * 100)}%` : ""}`).setFooter(foot())] });
   }
 
   const t = await trader(uid);
@@ -199,7 +202,7 @@ export async function handle(i, say) {
   if (sub === "portfolio") {
     const { pos, holdings, equity } = await equityOf(uid), ret = (equity / t.start_cash - 1) * 100;
     const e = new EmbedBuilder().setColor(ret >= 0 ? COL.up : COL.down).setTitle("พอร์ตของท่าน")
-      .setDescription(`มูลค่ารวม **${fmt(equity)} USD** (${sgn(ret)} จากเงินตั้งต้น ${fmt(t.start_cash)})\nเงินสด ${fmt(t.cash)} USD · สินทรัพย์ ${fmt(holdings)} USD${t.status !== "active" ? `\n**สถานะบัญชี: ${t.status === "review" ? "อยู่ระหว่างตรวจสอบ (ซื้อไม่ได้)" : "ถูกระงับ"}**` : ""}`).setFooter(foot());
+      .setDescription(`มูลค่ารวม **${fmt(equity)} USD** (${sgn(ret)} จากเงินตั้งต้น ${fmt(t.start_cash)})\nเงินสด ${fmt(t.cash)} USD · สินทรัพย์ ${fmt(holdings)} USD${(await roleKind(uid)) ? `\nท่านเป็น${await roleKind(uid)}สกุลเงิน: กำไรที่ขายได้รับ ${Math.round(CFG.ROLE_PROFIT_SHARE * 100)}% ของปกติ เทรดสกุลเงินของตนเองและที่เกี่ยวข้องไม่ได้` : ""}${t.status !== "active" ? `\n**สถานะบัญชี: ${t.status === "review" ? "อยู่ระหว่างตรวจสอบ (ซื้อไม่ได้)" : "ถูกระงับ"}**` : ""}`).setFooter(foot());
     if (pos.length) e.addFields({ name: "สินทรัพย์", value: pos.map(p => `**${p.code}** ${p.country || ""} · ${fmt(p.qty)} หน่วย · ต้นทุนเฉลี่ย ${fmt(p.avg)} → ราคา ${fmt(p.price)} (${sgn(pct(p.price, p.avg))})${p.locked > 0.0000001 ? `\n   ล็อกอยู่ ${fmt(p.locked)} หน่วย ขายได้ <t:${Math.floor(p.unlock / 1000)}:R>` : ""}`).join("\n").slice(0, 1000) });
     return say({ embeds: [e] });
   }
@@ -218,24 +221,22 @@ export async function handle(i, say) {
       let sold = 0;
       for (const code of [...new Set(lots.map(l => l.code))]) { const r = await doSell(uid, code, null, true); if (r.err && !r.err.startsWith("ถือ")) return say(`ปิดบัญชีไม่สำเร็จ: ${r.err}`); sold += r.usd || 0; }
       await q("update traders set status='closed', closed_at=datetime('now') where user_id=?", [uid]);
-      return say(`ปิดบัญชีเทรดแล้ว ขายสินทรัพย์ทั้งหมด (ได้รับสุทธิ ${fmt(sold)} USD) ท่านจะรับบทบาทเจ้าของสกุลเงินได้หลังพ้น ${CFG.ROLE_COOLDOWN_DAYS} วัน`);
+      return say(`ปิดบัญชีเทรดแล้ว ขายสินทรัพย์ทั้งหมด (ได้รับสุทธิ ${fmt(sold)} USD)`);
     });
   }
 
   // ---------- ซื้อ/ขาย ----------
   if (t.status === "suspended") return say("บัญชีเทรดของท่านถูกระงับ กรุณาติดต่อผู้ดูแลระบบ");
-  const rb = await registerBlock(uid);                                             // กลายเป็นเจ้าของ/ผู้แทน/สมาชิกระหว่างทาง: หยุดทันที
-  if (rb) { await q("update traders set status='suspended', note=? where user_id=?", ["พบความขัดแย้งของบทบาท: " + rb.slice(0, 120), uid]); return say("บัญชีเทรดถูกระงับเพราะท่านมีบทบาทที่ขัดกับการเทรด กรุณาติดต่อผู้ดูแลระบบ"); }
   const code = i.options.getString("code").toUpperCase();
   if (sub === "sell" && !i.options.getBoolean("all") && !(i.options.getNumber("qty") > 0)) return say("ระบุจำนวนหน่วยที่ต้องการขายใน qty หรือเลือก all เป็น true เพื่อขายทั้งหมดที่ขายได้");
   const rel = await related(uid, code);
-  if (rel) return say(`ท่านเป็น${rel}ของสกุลเงิน ${code} จึงไม่สามารถเทรดสกุลเงินนี้ได้`);
+  if (rel) return say(`${rel} จึงไม่สามารถเทรด ${code} ได้`);
   return withLock(uid, async () => {
     const r = sub === "buy" ? await doBuy(uid, code, i.options.getNumber("usd")) : await doSell(uid, code, i.options.getBoolean("all") ? null : i.options.getNumber("qty"), !!i.options.getBoolean("all"));
     if (r.err) return say(r.err);
     const e = await equityOf(uid);
     return say({ embeds: [new EmbedBuilder().setColor(sub === "buy" ? COL.blue : (r.pnl >= 0 ? COL.up : COL.down)).setTitle(`${sub === "buy" ? "ซื้อ" : "ขาย"}สำเร็จ · ${code}`)
-      .setDescription(`${sub === "buy" ? "ซื้อ" : "ขาย"} **${fmt(r.qty)} ${code}** ที่ราคา ${fmt(r.price)} USD${r.pend ? " (ราคาเป้าหมาย รวมเฟสที่ยังค้าง)" : ""}\nมูลค่า ${fmt(r.usd)} USD · ค่าธรรมเนียม ${fmt(r.fee)} USD${sub === "sell" ? `\nกำไรสุทธิจากรายการนี้ ${r.pnl >= 0 ? "+" : ""}${fmt(r.pnl)} USD` : ""}\n\nเงินสดคงเหลือ ${fmt(e.t.cash)} USD · มูลค่าพอร์ต ${fmt(e.equity)} USD`).setFooter({ text: "การเทรดไม่กระทบอัตราแลกเปลี่ยน" })] });
+      .setDescription(`${sub === "buy" ? "ซื้อ" : "ขาย"} **${fmt(r.qty)} ${code}** ที่ราคา ${fmt(r.price)} USD${r.pend ? " (ราคาเป้าหมาย รวมเฟสที่ยังค้าง)" : ""}\nมูลค่า ${fmt(r.usd)} USD · ค่าธรรมเนียม ${fmt(r.fee)} USD${sub === "sell" ? `\nกำไรสุทธิจากรายการนี้ ${r.pnl >= 0 ? "+" : ""}${fmt(r.pnl)} USD${r.cut > 0 ? `\n(หักส่วนต่างกำไรของ${r.role} ${fmt(r.cut)} USD เพราะได้รับกำไร ${Math.round(CFG.ROLE_PROFIT_SHARE * 100)}% ของปกติ)` : ""}` : ""}\n\nเงินสดคงเหลือ ${fmt(e.t.cash)} USD · มูลค่าพอร์ต ${fmt(e.equity)} USD`).setFooter({ text: "การเทรดไม่กระทบอัตราแลกเปลี่ยน" })] });
   });
 }
 
@@ -294,12 +295,15 @@ async function doSell(uid, code, qtyReq, all) {
     const take = Math.min(l.qty, rem); rem -= take; cost += take * l.price;
     st.push(take >= l.qty - 1e-12 ? `delete from trade_lots where id=${l.id};` : `update trade_lots set qty=qty-${take} where id=${l.id};`);
   }
-  const gross = want * c.price, fee = gross * CFG.FEE_PCT / 100, net = gross - fee, pnl = net - cost;
+  const gross = want * c.price, fee = gross * CFG.FEE_PCT / 100;
+  let net = gross - fee, pnl = net - cost, cut = 0;
+  const role = await roleKind(uid);
+  if (role && pnl > 0) { cut = pnl * (1 - CFG.ROLE_PROFIT_SHARE); net -= cut; pnl -= cut; }        // เจ้าของ/ผู้แทน/สมาชิก: กำไรได้เพียงส่วนแบ่ง ขาดทุนรับเต็ม
   st.push(`update traders set cash=cash+${net} where user_id=${sq(uid)};`,
     `insert into trades (user_id,code,side,qty,price,usd,fee,pnl,rate_now) values (${sq(uid)},${sq(code)},'sell',${want},${c.price},${gross},${fee},${pnl},${c.rate});`);
   await q(st.join("\n"));
   concentration(uid).catch(() => {});
-  return { qty: want, price: c.price, usd: net, fee, pnl, pend: c.pend };
+  return { qty: want, price: c.price, usd: net, fee, pnl, pend: c.pend, cut, role };
 }
 
 // ---------- ตรวจจับความผิดปกติ ----------
