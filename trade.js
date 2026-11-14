@@ -77,6 +77,11 @@ async function linked(uid) {
     for (const p of await q(`select proposer_code,target_code from coop_proposals where (proposer_code=? or target_code=?) and (status='pending' or (status='accepted' and decided_at>=datetime('now','-${Math.floor(CFG.PARTNER_DAYS)} day')))`, [c, c]))
       add(p.proposer_code === c ? p.target_code : p.proposer_code, `สกุลเงินนี้เป็นคู่ความร่วมมือของ ${c} ซึ่งท่านมีบทบาทเกี่ยวข้อง`);
   }
+  // ผู้เกี่ยวข้องกับการโจมตีค่าเงินภายใน 7 วัน (ทั้งผู้โจมตีและเป้าหมาย) เทรดสกุลเงินของกันและกันไม่ได้ กันการใช้ข้อมูลล่วงหน้า
+  for (const c of [...m.keys()]) {
+    for (const a of await q("select attacker_code,target_code from attacks where (attacker_code=? or target_code=?) and created_at>=datetime('now','-7 day')", [c, c]))
+      add(a.attacker_code === c ? a.target_code : a.attacker_code, a.attacker_code === c ? "ท่านเพิ่งโจมตีค่าเงินสกุลนี้" : "สกุลเงินนี้เพิ่งโจมตีค่าเงินของท่าน");
+  }
   return m;
 }
 async function related(uid, code) { return (await linked(uid)).get(code) || null; }

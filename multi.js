@@ -56,7 +56,7 @@ export async function handle(i, say, deps) {
     const TH = { accepted: "ที่ได้รับการยอมรับ", declined: "ที่ถูกปฏิเสธ", expired: "ที่สิ้นสุดระยะเวลา", pending: "ที่รอการตอบรับ", all: "ทั้งหมด" };
     if (!rs.length) return say(`ยังไม่มีเหตุการณ์${TH[st]}${whole ? "" : ` ของ ${labelOf(r, input)}`}`);
     return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`เหตุการณ์ล่าสุด${TH[st]}${whole ? "" : ` · ${labelOf(r, input)}`}`)
-      .setDescription(rs.map(x => `${x.code} · ${x.title} (${dir(x.impact)} ${sgn(x.impact)})${x.scope === "multi" ? " [หลายประเทศ]" : x.scope === "all" ? " [ทุกประเทศ]" : ""}${st === "all" ? ` [${x.status}]` : ""} <t:${unix(x.decided_at || x.created_at)}:R>`).join("\n"))
+      .setDescription(rs.map(x => `${x.code} · ${x.title} (${dir(x.impact)} ${sgn(x.impact)})${x.scope === "multi" ? " [หลายประเทศ]" : x.scope === "all" ? " [ทุกประเทศ]" : x.scope === "wb" ? " [ธนาคารโลก]" : ""}${st === "all" ? ` [${x.status}]` : ""} <t:${unix(x.decided_at || x.created_at)}:R>`).join("\n"))
       .setImage(barURL(rs.map(x => x.code), rs.map(x => x.impact))).setFooter(foot()).setTimestamp()] });
   }
 

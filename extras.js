@@ -12,10 +12,12 @@
 import { SlashCommandBuilder, EmbedBuilder, AttachmentBuilder } from "discord.js";
 import { q, sq, dm, COL, foot, fmt, pct, sgn, dir, unix, barURL, lineURL, chartURL, ADMIN, TZN, SRC_TH, aiState, clamp } from "./lib.js";
 import * as phases from "./phases.js";
+import { marketMood } from "./drift.js";
 
 const VERSION = "2.4";
 const codeOpt = (req = true, d = "รหัสสกุลเงิน เช่น THB") => o => o.setName("code").setDescription(d).setRequired(req).setMaxLength(8);
 const periodOpt = o => o.setName("period").setDescription("ช่วงเวลา").setRequired(true).addChoices({ name: "24 ชั่วโมง", value: "1" }, { name: "7 วัน", value: "7" }, { name: "30 วัน", value: "30" });
+const allOpt = o => o.setName("all").setDescription("ดูตลอดกาล (ตั้งแต่เปิดสกุลเงิน) ใช้แทนจำนวนวัน");
 const daysOpt = (d = "จำนวนวันย้อนหลัง", max = 90) => o => o.setName("days").setDescription(d).setMinValue(1).setMaxValue(max);
 
 export const commands = [
@@ -23,10 +25,10 @@ export const commands = [
     .addStringOption(periodOpt)
     .addStringOption(o => o.setName("order").setDescription("เรียงตาม").addChoices({ name: "แข็งค่าที่สุด", value: "up" }, { name: "อ่อนค่าที่สุด", value: "down" })),
   new SlashCommandBuilder().setName("history").setDescription("ประวัติอัตราแลกเปลี่ยนของสกุลเงิน พร้อมสูงสุด ต่ำสุด และกราฟ")
-    .addStringOption(codeOpt()).addIntegerOption(daysOpt("จำนวนวันย้อนหลัง (ค่าเริ่มต้น 7)")),
+    .addStringOption(codeOpt()).addIntegerOption(daysOpt("จำนวนวันย้อนหลัง (ค่าเริ่มต้น 7)")).addBooleanOption(allOpt),
   new SlashCommandBuilder().setName("compare").setDescription("เปรียบเทียบสกุลเงิน 2 ถึง 5 สกุลในกราฟเดียว")
     .addStringOption(o => o.setName("codes").setDescription("รหัสสกุลเงินคั่นด้วยเว้นวรรคหรือจุลภาค เช่น THB JPY EUR").setRequired(true).setMaxLength(60))
-    .addIntegerOption(daysOpt("จำนวนวันย้อนหลัง (ค่าเริ่มต้น 7)", 60)),
+    .addIntegerOption(daysOpt("จำนวนวันย้อนหลัง (ค่าเริ่มต้น 7)", 60)).addBooleanOption(allOpt),
   new SlashCommandBuilder().setName("watchlist").setDescription("รายการสกุลเงินโปรดของท่าน")
     .addSubcommand(s => s.setName("add").setDescription("เพิ่มสกุลเงินในรายการ").addStringOption(codeOpt()))
     .addSubcommand(s => s.setName("remove").setDescription("นำสกุลเงินออกจากรายการ").addStringOption(codeOpt()))
@@ -46,7 +48,7 @@ export const commands = [
       .addIntegerOption(o => o.setName("id").setDescription("เลขเรื่อง").setRequired(true))
       .addStringOption(o => o.setName("answer").setDescription("คำตอบถึงผู้ยื่น").setRequired(true).setMaxLength(1500))),
   new SlashCommandBuilder().setName("export").setDescription("ส่งออกประวัติอัตราแลกเปลี่ยนเป็นไฟล์ CSV")
-    .addStringOption(codeOpt()).addIntegerOption(daysOpt("จำนวนวันย้อนหลัง (ค่าเริ่มต้น 30)", 365)),
+    .addStringOption(codeOpt()).addIntegerOption(daysOpt("จำนวนวันย้อนหลัง (ค่าเริ่มต้น 30)", 365)).addBooleanOption(allOpt),
   new SlashCommandBuilder().setName("whatif").setDescription("จำลองมูลค่าที่ถืออยู่ ถ้าค่าเงินเปลี่ยนตามร้อยละที่กำหนด")
     .addStringOption(codeOpt()).addNumberOption(o => o.setName("amount").setDescription("จำนวนหน่วยที่ถือ").setRequired(true).setMinValue(0))
     .addNumberOption(o => o.setName("percent").setDescription("ร้อยละที่ค่าเงินเปลี่ยน เช่น -10 หรือ 5").setRequired(true).setMinValue(-100).setMaxValue(1000)),
@@ -56,6 +58,15 @@ const cur = async code => (await q("select code,name,country,coalesce(kind,'rp')
 const std = a => { if (a.length < 2) return 0; const m = a.reduce((s, x) => s + x, 0) / a.length; return Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / (a.length - 1)); };
 const rateAt = async (code, days) => (await q("select rate from rate_history where code=? and created_at<=datetime('now',?) order by id desc limit 1", [code, `-${days} day`]))[0]?.rate;
 const firstRate = async code => (await q("select rate from rate_history where code=? order by id asc limit 1", [code]))[0]?.rate;
+// ข้อมูลตลอดกาลแบบย่อเป็นไม่เกิน n จุด (จุดสุดท้ายของแต่ละช่วงเวลาเท่าๆ กัน) ใช้กับกราฟและตาราง
+async function allTime(code, n = 90) {
+  const [st] = await q("select min(created_at) as a, max(created_at) as b, count(*) as n, max(rate) as hi, min(rate) as lo from rate_history where code=?", [code]);
+  if (!st || !st.n) return null;
+  const t0 = new Date(st.a.replace(" ", "T") + "Z").getTime() / 1000, t1 = new Date(st.b.replace(" ", "T") + "Z").getTime() / 1000, step = Math.max(1, Math.ceil((t1 - t0) / n));
+  const rows = await q("select h.rate, h.created_at from rate_history h join (select max(id) as id from rate_history where code=? group by cast((strftime('%s',created_at) - ?) / ? as int)) b on b.id=h.id order by h.id", [code, Math.floor(t0), step]);
+  const [ath] = await q("select created_at from rate_history where code=? and rate=? order by id limit 1", [code, st.hi]), [atl] = await q("select created_at from rate_history where code=? and rate=? order by id limit 1", [code, st.lo]);
+  return { rows, n: st.n, first: st.a, hi: st.hi, lo: st.lo, athAt: ath?.created_at, atlAt: atl?.created_at, spanDays: Math.max(1, Math.round((t1 - t0) / 86400)) };
+}
 const chg = (now, base) => (now > 0 ? (base > 0 ? pct(now, base) : 0) : -100);
 
 export async function handle(i, say) {
@@ -80,30 +91,35 @@ export async function handle(i, say) {
   // ---------- /history ----------
   if (n === "history") {
     const c = await cur(i.options.getString("code")); if (!c) return say("ไม่พบสกุลเงินที่ระบุในระบบ");
-    const days = i.options.getInteger("days") || 7;
-    const hs = await q("select rate,created_at from rate_history where code=? and created_at>=datetime('now',?) order by id", [c.code, `-${days} day`]);
+    const all = !!i.options.getBoolean("all"), days = i.options.getInteger("days") || 7;
+    let hs, extra = null;
+    if (all) { extra = await allTime(c.code, 90); if (!extra) return say(`ยังไม่มีประวัติของ ${c.code}`); hs = extra.rows; }
+    else hs = await q("select rate,created_at from rate_history where code=? and created_at>=datetime('now',?) order by id", [c.code, `-${days} day`]);
     if (hs.length < 1) return say(`ยังไม่มีประวัติของ ${c.code} ในช่วง ${days} วันที่ผ่านมา`);
-    const rates = hs.map(h => h.rate), hi = Math.max(...rates), lo = Math.min(...rates), p = chg(c.rate, rates[0]);
-    const byDay = new Map(); for (const h of hs) byDay.set(h.created_at.slice(0, 10), h.rate);
-    const dl = [...byDay].slice(-14).map(([d, r], k, a) => `${d.slice(5)}  ${fmt(r).padStart(12)}  ${k ? sgn(chg(r, a[k - 1][1])).padStart(8) : "".padStart(8)}`);
-    const pend = (await phases.pendingMap()).get(c.code);
+    const rates = hs.map(h => h.rate), hi = all ? extra.hi : Math.max(...rates), lo = all ? extra.lo : Math.min(...rates), p = chg(c.rate, rates[0]);
+    let dl;
+    if (all) { const k = Math.max(1, Math.floor(hs.length / 11)), pick = hs.filter((_, j) => j % k === 0 || j === hs.length - 1).slice(-12); dl = pick.map((h, j, arr) => `${h.created_at.slice(0, 10)}  ${fmt(h.rate).padStart(12)}  ${j ? sgn(chg(h.rate, arr[j - 1].rate)).padStart(8) : "".padStart(8)}`); }
+    else { const byDay = new Map(); for (const h of hs) byDay.set(h.created_at.slice(0, 10), h.rate); dl = [...byDay].slice(-14).map(([d, r], k, arr) => `${d.slice(5)}  ${fmt(r).padStart(12)}  ${k ? sgn(chg(r, arr[k - 1][1])).padStart(8) : "".padStart(8)}`); }
+    const pend = (await phases.pendingMap()).get(c.code), span = all ? `ตลอดกาล (${extra.spanDays} วัน)` : `${days} วัน`;
     const e = new EmbedBuilder().setColor(p >= 0 ? COL.up : COL.down).setTitle(`ประวัติอัตราแลกเปลี่ยน · ${c.code} · ${c.country || c.name}`)
-      .setDescription(`ปัจจุบัน **${c.rate > 0 ? fmt(c.rate) + " USD" : "สูญเสียมูลค่า"}** · ${dir(p)} ${sgn(p)} ใน ${days} วัน\n\`\`\`\nวันที่   อัตรา(USD)   เปลี่ยน\n${dl.join("\n")}\n\`\`\``)
-      .addFields({ name: "สูงสุด", value: fmt(hi), inline: true }, { name: "ต่ำสุด", value: fmt(lo), inline: true }, { name: "จำนวนครั้งที่เปลี่ยน", value: String(hs.length - 1), inline: true })
-      .setImage(lineURL(rates.length > 80 ? rates.filter((_, k) => k % Math.ceil(rates.length / 80) === 0) : rates, p >= 0, 560, 240)).setFooter(foot());
+      .setDescription(`ปัจจุบัน **${c.rate > 0 ? fmt(c.rate) + " USD" : "สูญเสียมูลค่า"}** · ${dir(p)} ${sgn(p)} ใน${all ? "ตลอดกาล" : ` ${days} วัน`}\n\`\`\`\nวันที่${all ? "       " : "   "}อัตรา(USD)   เปลี่ยน\n${dl.join("\n")}\n\`\`\``)
+      .addFields({ name: all ? "สูงสุดตลอดกาล" : "สูงสุด", value: `${fmt(hi)}${all && extra.athAt ? `\n${extra.athAt.slice(0, 10)}` : ""}`, inline: true }, { name: all ? "ต่ำสุดตลอดกาล" : "ต่ำสุด", value: `${fmt(lo)}${all && extra.atlAt ? `\n${extra.atlAt.slice(0, 10)}` : ""}`, inline: true },
+        { name: all ? "จำนวนบันทึกทั้งหมด" : "จำนวนครั้งที่เปลี่ยน", value: String(all ? extra.n : hs.length - 1), inline: true })
+      .setImage(lineURL(rates.length > 80 ? rates.filter((_, k) => k % Math.ceil(rates.length / 80) === 0) : rates, p >= 0, 560, 240)).setFooter({ text: `ช่วงข้อมูล: ${span}` });
+    if (all) e.addFields({ name: "เริ่มต้น", value: `${extra.first.slice(0, 10)} · ${fmt(rates[0])} USD → ปัจจุบัน ${sgn(p)}` });
     if (pend) e.addFields({ name: "กำลังทยอยปรับ", value: `เหลืออีก ${pend.left} เฟส เป้าหมายรวม ${sgn(pend.pct)}` });
     return say({ embeds: [e] });
   }
 
   // ---------- /compare ----------
   if (n === "compare") {
-    const days = i.options.getInteger("days") || 7;
+    const all = !!i.options.getBoolean("all"), days = i.options.getInteger("days") || 7;
     const codes = [...new Set(i.options.getString("codes").toUpperCase().split(/[\s,]+/).filter(Boolean))].slice(0, 5);
     if (codes.length < 2) return say("ระบุอย่างน้อย 2 สกุลเงิน เช่น THB JPY");
     const cs = []; for (const code of codes) { const c = await cur(code); if (!c) return say(`ไม่พบสกุลเงิน ${code} ในระบบ`); cs.push(c); }
     const colors = ["#1a73e8", "#d93025", "#188038", "#f9ab00", "#9334e6"], sets = [], lines = [];
     for (const [k, c] of cs.entries()) {
-      const rs = (await q("select rate from rate_history where code=? and created_at>=datetime('now',?) order by id", [c.code, `-${days} day`])).map(r => r.rate);
+      const rs = all ? ((await allTime(c.code, 40))?.rows || []).map(r => r.rate) : (await q("select rate from rate_history where code=? and created_at>=datetime('now',?) order by id", [c.code, `-${days} day`])).map(r => r.rate);
       const base = rs.find(x => x > 0) || 1, norm = rs.map(x => +(x / base * 100).toFixed(2));
       const step = Math.max(1, Math.ceil(norm.length / 40)), pts = norm.filter((_, j) => j % step === 0 || j === norm.length - 1);
       sets.push({ label: c.code, data: pts, borderColor: colors[k], borderWidth: 4, pointRadius: 0, fill: false, tension: 0 });
@@ -111,7 +127,7 @@ export async function handle(i, say) {
       lines.push(`${c.code.padEnd(4)} ${fmt(c.rate).padStart(11)}  ${sgn(chg(c.rate, r1 ?? rs[0] ?? 0)).padStart(8)} ${sgn(chg(c.rate, r7 ?? await firstRate(c.code))).padStart(8)} ${sgn(chg(c.rate, r30 ?? await firstRate(c.code))).padStart(8)}  ${std(steps).toFixed(2).padStart(5)}%`);
     }
     const maxLen = Math.max(...sets.map(s => s.data.length));
-    const img = chartURL({ type: "line", data: { labels: Array.from({ length: maxLen }, () => ""), datasets: sets }, options: { plugins: { legend: { labels: { font: { size: 18 } } }, title: { display: true, text: `เทียบเท่ากับ 100 ณ จุดเริ่มต้น (${days} วัน)`, font: { size: 16 } } }, scales: { x: { display: false } } } }, 640, 320);
+    const img = chartURL({ type: "line", data: { labels: Array.from({ length: maxLen }, () => ""), datasets: sets }, options: { plugins: { legend: { labels: { font: { size: 18 } } }, title: { display: true, text: `เทียบเท่ากับ 100 ณ จุดเริ่มต้น (${all ? "ตลอดกาล" : days + " วัน"})`, font: { size: 16 } } }, scales: { x: { display: false } } } }, 640, 320);
     return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`เปรียบเทียบสกุลเงิน · ${codes.join(" · ")}`)
       .setDescription(`\`\`\`\nสกุล      อัตรา(USD)     24ชม.      7วัน     30วัน  ผันผวน\n${lines.join("\n")}\n\`\`\`ผันผวน = ส่วนเบี่ยงเบนมาตรฐานของการเปลี่ยนแปลงแต่ละครั้งในช่วงที่เลือก`).setImage(img).setFooter(foot())] });
   }
@@ -174,6 +190,7 @@ export async function handle(i, say) {
         { name: "AI ที่ใช้ล่าสุด", value: aiState.last ? `${aiState.last}\n<t:${Math.floor(aiState.lastAt / 1000)}:R>` : "ยังไม่ได้เรียกใช้ตั้งแต่เริ่มระบบ", inline: true },
         { name: "สกุลเงินในระบบ", value: kinds.map(k => `${{ rp: "โลกโรลเพลย์", union: "สกุลเงินรวม", real: "สกุลเงินจริง", gold: "ทองคำ" }[k.kind] || k.kind}: ${k.n}`).join("\n") || "-", inline: true },
         { name: "เฟสที่กำลังทยอยปรับ", value: pd.n ? `${pd.c} สกุล (${pd.n} เฟสที่เหลือ)` : "ไม่มี", inline: true },
+        { name: "ภาวะตลาดโลก", value: await marketMood().then(m => `${m.mood}\nความผันผวน: ${m.regime}`).catch(() => "-"), inline: true },
         { name: "ระบบสุ่มเหตุการณ์", value: meta?.v === "0" ? "ปิดอยู่" : "เปิดอยู่", inline: true },
         { name: "ข้อสงสัยที่รอตอบ", value: String(dis?.n ?? 0), inline: true },
         { name: "ออนไลน์มาแล้ว", value: `${Math.floor(process.uptime() / 3600)} ชั่วโมง ${Math.floor(process.uptime() / 60) % 60} นาที`, inline: true })
@@ -214,12 +231,13 @@ export async function handle(i, say) {
   // ---------- /export ----------
   if (n === "export") {
     const c = await cur(i.options.getString("code")); if (!c) return say("ไม่พบสกุลเงินที่ระบุในระบบ");
-    const days = i.options.getInteger("days") || 30;
-    const hs = await q("select created_at,rate,reason,run_id from rate_history where code=? and created_at>=datetime('now',?) order by id limit 5000", [c.code, `-${days} day`]);
+    const all = !!i.options.getBoolean("all"), days = i.options.getInteger("days") || 30;
+    const hs = all ? await q("select created_at,rate,reason,run_id from rate_history where code=? order by id limit 20000", [c.code])
+      : await q("select created_at,rate,reason,run_id from rate_history where code=? and created_at>=datetime('now',?) order by id limit 5000", [c.code, `-${days} day`]);
     if (!hs.length) return say("ไม่มีข้อมูลในช่วงที่เลือก");
     const esc = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const csv = "\ufeff" + ["เวลา(UTC),อัตรา(USD),รอบที่,เหตุผล", ...hs.map(h => `${h.created_at},${h.rate},${h.run_id ?? ""},${esc(h.reason)}`)].join("\n");
-    return say({ content: `ประวัติอัตรา ${c.code} ย้อนหลัง ${days} วัน (${hs.length} รายการ)`, files: [new AttachmentBuilder(Buffer.from(csv, "utf8"), { name: `${c.code}-${days}d.csv` })] });
+    return say({ content: `ประวัติอัตรา ${c.code} ${all ? "ตลอดกาล" : `ย้อนหลัง ${days} วัน`} (${hs.length} รายการ)`, files: [new AttachmentBuilder(Buffer.from(csv, "utf8"), { name: `${c.code}-${all ? "all" : days + "d"}.csv` })] });
   }
 
   // ---------- /whatif ----------

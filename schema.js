@@ -148,6 +148,35 @@ export const SCHEMA = [
      run_id integer default 0, status text default 'open', reviewed_by text, created_at text default (datetime('now')),
      unique (user_id, code, kind, run_id)
    );`,
+  `create table if not exists attacks (
+     id integer primary key autoincrement,
+     attacker_code text not null, attacker_owner text, target_code text not null,
+     tier text, stake_pct real, p real, success integer default 0, damage_pct real default 0,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_attacks_target on attacks(target_code, created_at);`,
+  `create index if not exists ix_attacks_attacker on attacks(attacker_code, created_at);`,
+  `create table if not exists wb_log (
+     id integer primary key autoincrement, code text not null, score integer, parts text,
+     strong integer default 0, impact real, event_id integer, sent integer default 0,
+     created_at text default (datetime('now'))
+   );`,
+  `create table if not exists pressures (
+     id integer primary key autoincrement,
+     code text not null, headline text, kind text,
+     units real not null, units0 real not null, drag_pct real not null,   -- units = รอบที่เหลือ (ทศนิยมได้) · drag_pct = แรงกดต่อรอบขณะหน่วยเต็ม (ติดลบ)
+     status text default 'active',                                          -- active | resolved
+     created_run integer default 0, updated_run integer, last_relief_run integer,
+     source_issue text, created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_pressures_code on pressures(code, status);`,
+  `create table if not exists pressure_log (
+     id integer primary key autoincrement, pressure_id integer, code text, run_id integer,
+     kind text, delta_units real, note text, created_at text default (datetime('now'))
+   );`,
+  `create table if not exists pressure_state (
+     code text primary key, idle_rounds integer default 0, next_review_run integer default 0, bursts integer default 0
+   );`,
   `create table if not exists coop_proposals (
      id integer primary key autoincrement,
      kind text, title text not null, detail text,

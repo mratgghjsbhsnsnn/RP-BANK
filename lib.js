@@ -278,6 +278,7 @@ const REAL_CAP = { done: 100, in_progress: 12, announced: 2, rhetoric: 0.5 };   
 const REAL_TH = { done: "เกิดขึ้นแล้ว", in_progress: "กำลังดำเนินการ", announced: "ประกาศหรือสัญญา ยังไม่ลงมือทำ", rhetoric: "คำพูด ยังไม่มีการลงมือทำ" };
 const REAL_ORDER = ["rhetoric", "announced", "in_progress", "done"];
 const stricterReal = (a, b) => REAL_ORDER[Math.min(REAL_ORDER.indexOf(a) < 0 ? 2 : REAL_ORDER.indexOf(a), REAL_ORDER.indexOf(b) < 0 ? 2 : REAL_ORDER.indexOf(b))];
+const DAMP_MAX = Number(E.PRESSURE_DAMP_MAX) || 0.4;
 const INDIRECT_CAP = Number(E.INDIRECT_CAP_PCT) || 3;                                     // ผลทางอ้อมต่อหนึ่งปัจจัย
 const INDIRECT_TOTAL = Number(E.INDIRECT_TOTAL_PCT) || 6;                                 // ผลทางอ้อมรวมต่อหนึ่งสกุลเงินต่อรอบ
 
@@ -342,7 +343,7 @@ function decide(c, x, issues) {
   let ch = Number(x.change_pct); if (!isFinite(ch)) ch = 0;
   const calc = { ai: +ch.toFixed(2), capped: null, conf_mult: 1, floored: false, fb: !!x._fb, cal: null };
   let lowOnly = false;
-  const cal = calibrate(x, issues, c.code);
+  const cal = x._bypass ? null : calibrate(x, issues, c.code);         // ผลสะสมจากแรงกดดัน (ฟองสบู่) ไม่ผ่านการปรับตามสถานะของประเด็น
   if (cal) {                                                                              // ใช้ค่าที่ระมัดระวังกว่าระหว่างผลของ AI กับผลที่คำนวณจากปัจจัยตามสถานะความเป็นจริง
     const before = ch;
     ch = cal.ch === 0 ? 0 : Math.sign(before) === Math.sign(cal.ch) ? Math.sign(cal.ch) * Math.min(Math.abs(cal.ch), Math.abs(before)) : cal.ch;
@@ -359,6 +360,8 @@ function decide(c, x, issues) {
     ch = Math.max(ch, -90);
     if (sev === "collapse") ch = Math.min(ch, 0);
   }
+  // ข่าวดีระหว่างวิกฤตที่ยังไม่คลี่คลาย ตลาดเชื่อมั่นไม่เต็มที่: ลดน้ำหนักตามแรงกดดันตกค้างของประเทศ
+  if (ch > 0 && c.pressureU > 0) { const f = 1 - Math.min(DAMP_MAX, c.pressureU / 80); ch *= f; calc.damp = +f.toFixed(2); }
   return { ch: +ch.toFixed(3), zero, sev, conf: +conf.toFixed(2), owner, reason: String(x.reason || "").slice(0, 700), factors, calc };
 }
 
@@ -396,6 +399,8 @@ function explainFields(x) {
     if (c.floored) steps.push("ยกเป็นขั้นต่ำของระดับความรุนแรง");
     if (c.fb) steps.push("ระบบยกตามเกณฑ์มาตรฐานของประเด็น เพราะผลที่ AI ประเมินต่ำเกินไป");
   }
+  if (c.damp != null && c.damp < 1) steps.push(`ปรับน้ำหนักข่าวดีเป็น ${Math.round(c.damp * 100)}% ตามปัจจัยเบื้องหลังของระบบ`);
+  if (c.bg) steps.push(`ปรับตามปัจจัยเบื้องหลังของระบบ ${sgn(c.bg)}`);
   if (n != null && o > 0) steps.push(`ผลสุดท้าย ${n > 0 ? sgn(pct(n, o)) : "สูญเสียมูลค่าทั้งหมด"} จาก ${fmt(o)} เป็น ${fmt(n)} USD`);
   if (f.phases) steps.push(`ทยอยปรับเป็น ${f.phases} เฟส ห่างกันเฟสละ ${PHASE_MIN} นาที`);
   if (steps.length) out.push({ name: "วิธีคำนวณขนาดการเปลี่ยนแปลง", value: clip(steps.map((t, k) => `${k + 1}. ${t}`).join("\n")) });

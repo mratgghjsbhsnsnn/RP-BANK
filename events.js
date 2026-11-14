@@ -58,7 +58,7 @@ export const ALL_EVENTS = [
   { id: "a_cyber", w: 3, imp: [-9, -4], title: "การโจมตีทางไซเบอร์ต่อระบบการเงินโลก", desc: "ระบบชำระเงินระหว่างประเทศถูกโจมตี การโอนเงินและการค้าทั่วโลกหยุดชะงักชั่วคราว" },
 ];
 const CATALOG = { state: STATE_EVENTS, multi: MULTI_EVENTS, all: ALL_EVENTS };
-const SCOPE_TH = { state: "ระดับรัฐ", multi: "ระดับโลก · หลายประเทศ", all: "ระดับโลก · ทุกประเทศ" };
+const SCOPE_TH = { state: "ระดับรัฐ", multi: "ระดับโลก · หลายประเทศ", all: "ระดับโลก · ทุกประเทศ", wb: "คำแนะนำของธนาคารโลก" };
 
 const pickWeighted = list => { let r = Math.random() * list.reduce((s, e) => s + e.w, 0); return list.find(e => (r -= e.w) < 0) || list[0]; };
 const between = ([a, b]) => Math.round((a + Math.random() * (b - a)) * 10) / 10;
@@ -120,7 +120,7 @@ const btn = (id, label, style) => new ButtonBuilder().setCustomId(id).setLabel(l
 async function offerPayload(ev, c) {
   const pts = (await histPts(c.code, 30)).map(h => h.rate), nr = p8(c.rate * (1 + ev.impact / 100)), scope = ev.scope || "state";
   const e = new EmbedBuilder().setColor(scope === "state" ? COL.gold : COL.blue)
-    .setTitle(`${scope === "state" ? "ข้อเสนอเหตุการณ์" : "ข้อเสนอเหตุการณ์ระดับโลก"} · ${c.code}`)
+    .setTitle(`${scope === "state" ? "ข้อเสนอเหตุการณ์" : scope === "wb" ? "ข้อเสนอจากธนาคารโลก" : "ข้อเสนอเหตุการณ์ระดับโลก"} · ${c.code}`)
     .setDescription(`## ${ev.title}\n${ev.body}`)
     .addFields(
       { name: "ผลต่ออัตราแลกเปลี่ยนหากยอมรับเหตุการณ์", value: `${dir(ev.impact)} ${sgn(ev.impact)}\n${fmt(c.rate)} USD เป็น ${fmt(nr)} USD (ทยอยปรับเป็นเฟส)`, inline: true },
@@ -285,9 +285,9 @@ export async function onButton(i, act, id) {
     .setTitle(`${ev.title} · ${c.code}`)
     .setDescription(`${ev.body}\n\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(now.rate)} USD\nเป้าหมายของเหตุการณ์: ${dir(ev.impact)} ${sgn(ev.impact)} เป็น ${fmt(tgt)} USD\nค่าเงินจะทยอยปรับเป็น **${nPh || 1} เฟส** ห่างกันราว 10 นาที ติดตามสดที่กระดานอัตราแลกเปลี่ยน`)
     .setImage(lineURL(pts, up, 560, 220)).setFooter(foot())] });
-  if ((ev.scope || "state") === "state") {                           // เหตุการณ์ระดับโลกโพสต์เป็นสรุปรวมเมื่อทุกประเทศตอบแล้ว
+  if (!["multi", "all"].includes(ev.scope || "state")) {            // เหตุการณ์ระดับโลกโพสต์เป็นสรุปรวมเมื่อทุกประเทศตอบแล้ว
     await feed.post("events", { embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)
-      .setTitle(`ประกาศเหตุการณ์ระดับรัฐ · ${ev.title}`)
+      .setTitle(`${ev.scope === "wb" ? "ประกาศจากธนาคารโลก" : "ประกาศเหตุการณ์ระดับรัฐ"} · ${ev.title}`)
       .setDescription(`**${c.name} (${c.code})** · ${c.country}\n${ev.body}\n\nเป้าหมายอัตราแลกเปลี่ยน ${dir(ev.impact)} ${sgn(ev.impact)} เป็น **${fmt(tgt)} USD** (กำลังทยอยปรับ ${nPh || 1} เฟส)`)
       .setImage(lineURL(pts, up, 560, 220)).setFooter(foot()).setTimestamp()] });
   }
