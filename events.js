@@ -139,6 +139,7 @@ export async function createOffer(c, opts = {}) {
     [c.code, c.owner_id, e.id, e.title, body, impact, sqlTime(Date.now() + OFFER_HOURS * 3600e3), scope, opts.group_id ?? null]);
   const [ev] = await q("select * from awb_events where code=? order by id desc limit 1", [c.code]);
   const payload = await offerPayload(ev, c);
+  console.log(`[event] ข้อเสนอ ${scope} ${c.code} "${e.title}" ${sgn(impact)} (id ${ev.id})`);
   if (await dm(c.owner_id, payload)) return "dm";
   try {
     const id = await feed.channelOf("events") || await getMeta("announce");
@@ -255,6 +256,7 @@ export async function onButton(i, act, id) {
     await q("update awb_events set status='expired', decided_at=datetime('now') where id=?", [id]);
     return i.editReply({ content: "ข้อเสนอนี้สิ้นสุดระยะเวลาตอบรับแล้ว ไม่มีผลต่ออัตราแลกเปลี่ยน", embeds: old, components: [] });
   }
+  console.log(`[event] ${i.user.tag || i.user.id} ${act === "a" ? "ยอมรับ" : "ปฏิเสธ"}เหตุการณ์ #${id} ${ev.code} "${ev.title}" ${sgn(ev.impact)}`);
   if (act === "d") {
     await q("update awb_events set status='declined', decided_at=datetime('now') where id=?", [id]);
     return i.editReply({ content: "ท่านได้ปฏิเสธเหตุการณ์นี้ ไม่มีผลต่ออัตราแลกเปลี่ยน", embeds: old, components: [] });

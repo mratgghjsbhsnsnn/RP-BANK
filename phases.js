@@ -52,6 +52,7 @@ export async function tick() {
     }
   } catch (e) { console.error("phases.tick:", e.message); }
   finally { running = false; }
+  if (done.length) console.log(`[phase] ปรับเฟส ${done.length} รายการ: ${done.slice(0, 10).map(d => `${d.code} ${d.n}/${d.total}`).join(", ")}${done.length > 10 ? " ..." : ""}`);
   if (done.length) for (const fn of listeners) { try { await fn(done); } catch (e) { console.error("phase listener:", e.message); } }
   return done;
 }

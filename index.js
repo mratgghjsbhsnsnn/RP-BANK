@@ -22,6 +22,8 @@ import * as drift from "./drift.js";
 import * as pressure from "./pressure.js";
 import * as worldbank from "./worldbank.js";
 import * as attack from "./attack.js";
+import * as logger from "./logger.js";
+logger.install();                                                    // ส่งทุกอย่างที่บอทบันทึกไปช่อง log (เปิดใช้งานเมื่อตั้งช่อง)
 import { autocomplete as acHandler, multiOpt } from "./targets.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
 const CONTRACT_TEXT = `**สัญญารับรองอัตราแลกเปลี่ยนสำหรับการโรลเพลย์ · ธนาคารโลกอนิจิน (AWB)**
@@ -244,6 +246,7 @@ async function runPanel(issues, world, overview) {
 }
 
 async function processRun(run) {
+  console.log(`[analysis] เริ่มรอบที่ ${run.id} (${run.key || ""})`);
   const all = await q("select code,name,country,rate,locked,coalesce(kind,'rp') as kind from currencies order by code");
   const done = new Set((await q("select code from analysis_log where run_id=?", [run.id])).map(r => r.code));
   const todo = all.filter(c => !c.locked && c.rate > 0 && !done.has(c.code) && c.kind === "rp" && c.code !== "USD");
@@ -268,6 +271,7 @@ async function processRun(run) {
       issues = issues.map(s => ({ ...s, realization: s.realization in REAL_MULT ? s.realization : "in_progress", evidence: String(s.evidence || "-").slice(0, 160),
         parties: (Array.isArray(s.parties) ? s.parties : []).map(a => String(a).toUpperCase()).slice(0, 8), accepted_by: (Array.isArray(s.accepted_by) ? s.accepted_by : []).map(a => String(a).toUpperCase()).slice(0, 8), proposer: s.proposer ? String(s.proposer).toUpperCase() : undefined }));
       if (issues.length) { await sleep(2000); issues = await runPanel(issues, String(o.summary || world), overview); }        // ขั้นคณะผู้วิเคราะห์
+      console.log(`[analysis] รอบ ${run.id}: สกัดและประเมินประเด็นได้ ${issues.length} ประเด็น${issues.length ? " · " + issues.slice(0, 6).map(s => `#${s.i} ${String(s.headline || "").slice(0, 40)} [${s.realization}]`).join(" | ") : ""}`);
       issues = await coop.processIssues(run, issues);                 // ความร่วมมือที่อีกฝ่ายยังไม่ตอบรับ: ยังไม่มีผล ส่งข้อเสนอให้ตอบรับก่อน
       { // แรงกดดันตกค้าง: สร้างจากเหตุการณ์ที่เกิดแล้ว และลดลงเมื่อประเทศลงมือแก้ไขจริง (ทำงานเบื้องหลัง ไม่แจ้งผล)
         const act = await pressure.activeCodesFor((inp.kept || []).map(z => z.author_id));
@@ -309,6 +313,7 @@ async function processRun(run) {
       }).join("\n"));
     } catch (e) { failed++; console.error("ชุดที่", k / 8 + 1, e.message); }
   }
+  console.log(`[analysis] รอบ ${run.id}: ประมวลผลสกุลเงิน ${todo.length} สกุล · ล้มเหลว ${failed} ชุด`);
   await pressure.endRound(run, pressureRelief);                       // นับรอบที่ยังไม่มีการแก้ไข (ใช้กับเพดานฟองสบู่)
   { const U = await union.analyzeUnions(run, { issues, world, done }); failed += U.failed; }
   await phases.tick();                                                // เฟสแรกของทุกสกุลมีผลทันที เฟสถัดไปทยอยตามเวลา   // สกุลเงินรวม: วิเคราะห์หลังสกุลเงินปกติ เพื่อใช้ผลของประเทศสมาชิกในรอบเดียวกัน
@@ -512,11 +517,11 @@ const commands = [
     .addSubcommand(s => s.setName("ignore").setDescription("ยกเว้นห้องหรือหมวดหมู่นี้ (มีผลเหนือการอ่านทั้งหมวด)").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("remove").setDescription("นำออกจากรายการ").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
-  ...feed.commands, ...extras.commands, ...trade.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...attack.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
+  ...feed.commands, ...extras.commands, ...trade.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...attack.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
 ].map(c => c.setDMPermission(false));
 
-const ADMIN_CMDS = new Set(["roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "autochannel", "event", "watch", "rep", "contract", "tradeadmin", "pressure"]);
-const EPH = new Set(["roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "coop", "pressure", "attack"]);
+const ADMIN_CMDS = new Set(["roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "autochannel", "event", "watch", "rep", "contract", "tradeadmin", "pressure", "logs"]);
+const EPH = new Set(["roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "coop", "pressure", "attack", "logs"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -537,7 +542,7 @@ async function onCommand(i) {
     : { content: null, ...c, allowedMentions: { parse: [] } });
   try {
     const deps = { sendContract, noteMember, flush, rateEmbed, createOffer: events.createOffer };
-    for (const m of [events, feed, extras, trade, coop, pressure, worldbank, attack, multi, gold, union, admin, roles]) if ((await m.handle(i, say, deps)) !== false) return;
+    for (const m of [events, feed, logger, extras, trade, coop, pressure, worldbank, attack, multi, gold, union, admin, roles]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
         .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ")
@@ -851,6 +856,7 @@ bot = new Client({
 ctx.bot = bot;
 
 bot.once(Events.ClientReady, async () => {
+  logger.start();
   try {
     for (const g of bot.guilds.cache.values()) if (g.id !== E.GUILD_ID) g.leave();
     const g = await bot.guilds.fetch(E.GUILD_ID);
@@ -913,6 +919,7 @@ bot.on(Events.InteractionCreate, async i => {
   try {
     if (i.isButton()) {
       const [kind, act, arg] = i.customId.split(":");
+      console.log(`[btn] ${i.user?.tag || i.user?.id} (${i.user?.id}) ${i.customId}`);
       if (kind === "ev") return await events.onButton(i, act, arg);
       if (kind === "coop") return await coop.onButton(i, act, arg);
       if (kind === "ct" && (i.guildId === E.GUILD_ID || !i.guildId)) return await onContract(i, act, arg);
@@ -920,7 +927,11 @@ bot.on(Events.InteractionCreate, async i => {
     }
     if (i.isAutocomplete?.()) { if (i.guildId === E.GUILD_ID) await acHandler(i); return; }
     if (!i.isChatInputCommand() || i.guildId !== E.GUILD_ID) return;
+    const t0 = Date.now(), sub = (() => { try { return i.options.getSubcommand(false) || ""; } catch { return ""; } })();
+    const opts = (i.options?.data || []).flatMap(o => o.options ? o.options : [o]).map(o => `${o.name}=${String(o.value ?? "").replace(/\s+/g, " ").slice(0, 60)}`).join(" ");
+    console.log(`[cmd] ${i.user?.tag || i.user?.id} (${i.user?.id}) /${i.commandName}${sub ? " " + sub : ""}${opts ? " " + opts : ""}`);
     await onCommand(i);
+    console.log(`[cmd] /${i.commandName}${sub ? " " + sub : ""} เสร็จใน ${Date.now() - t0}ms`);
   } catch (e) {
     console.error("interaction:", e.message);
     if (i.isButton?.()) i.followUp({ content: "ระบบไม่สามารถดำเนินการได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง หรือแจ้งผู้ดูแลระบบ", ...eph }).catch(() => {});

@@ -272,6 +272,7 @@ async function doBuy(uid, code, usd) {
   const qty = net / c.price;
   await q([`insert into trade_lots (user_id,code,qty,price) values (${sq(uid)},${sq(code)},${qty},${c.price});`,
     `insert into trades (user_id,code,side,qty,price,usd,fee,pnl,rate_now) values (${sq(uid)},${sq(code)},'buy',${qty},${c.price},${usd},${fee},0,${c.rate});`].join("\n"));
+  console.log(`[trade] ซื้อ ${uid} ${code} ${qty.toFixed(4)} หน่วย @ ${c.price} = ${usd} USD (ค่าธรรมเนียม ${fee.toFixed(2)})`);
   return { qty, price: c.price, usd, fee, pend: c.pend };
 }
 
@@ -307,6 +308,7 @@ async function doSell(uid, code, qtyReq, all) {
   st.push(`update traders set cash=cash+${net} where user_id=${sq(uid)};`,
     `insert into trades (user_id,code,side,qty,price,usd,fee,pnl,rate_now) values (${sq(uid)},${sq(code)},'sell',${want},${c.price},${gross},${fee},${pnl},${c.rate});`);
   await q(st.join("\n"));
+  console.log(`[trade] ขาย ${uid} ${code} ${want.toFixed(4)} หน่วย @ ${c.price} ได้สุทธิ ${net.toFixed(2)} USD กำไร ${pnl.toFixed(2)}${cut > 0 ? ` (หักส่วนต่างกำไรบทบาท ${cut.toFixed(2)})` : ""}`);
   concentration(uid).catch(() => {});
   return { qty: want, price: c.price, usd: net, fee, pnl, pend: c.pend, cut, role };
 }

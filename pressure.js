@@ -102,6 +102,7 @@ export async function assess(run, issues, activeCodes) {
       await q("insert into pressures (code,headline,kind,units,units0,drag_pct,created_run,source_issue) values (?,?,?,?,?,?,?,?)", [code, head, s.kind, r2(units), r2(units), drag, run.id, String(s.headline || "").slice(0, 200)]);
       const [p] = await q("select id from pressures order by id desc limit 1");
       await q("insert into pressure_log (pressure_id,code,run_id,kind,delta_units,note) values (?,?,?,?,?,?)", [p.id, code, run.id, "create", r2(units), String(n.reason || "").slice(0, 300)]);
+      console.log(`[pressure] ${code} เพิ่มแรงกดดัน "${head}" ${r2(units)} หน่วย แรงกด ${drag}/รอบ (รอบ ${run.id})`);
       out.created++; out.units += units;
     }
     // ลดแรงกดดัน
@@ -118,6 +119,7 @@ export async function assess(run, issues, activeCodes) {
       const nu = r2(p.units - rel);
       await q("update pressures set units=?, status=?, updated_run=?, last_relief_run=? where id=?", [Math.max(0, nu), nu <= 0.05 ? "resolved" : "active", run.id, run.id, p.id]);
       await q("insert into pressure_log (pressure_id,code,run_id,kind,delta_units,note) values (?,?,?,?,?,?)", [p.id, p.code, run.id, "relief", -r2(rel), String(r.reason || "").slice(0, 300)]);
+      console.log(`[pressure] ${p.code} ลดแรงกดดัน #${p.id} -${r2(rel)} เหลือ ${Math.max(0, nu)} หน่วย (รอบ ${run.id})`);
       reliefBy.set(p.code, (reliefBy.get(p.code) || 0) + rel); out.relieved += rel;
     }
     out.reliefCodes = new Set(reliefBy.keys());
@@ -180,6 +182,7 @@ export async function reviewBubbles(run) {
           await q("update pressures set units=?, drag_pct=?, updated_run=? where id=?", [nu, p.drag_pct * 0.5, run.id, p.id]);
           await q("insert into pressure_log (pressure_id,code,run_id,kind,delta_units,note) values (?,?,?,?,?,?)", [p.id, code, run.id, "burst", r2(nu - p.units), `ฟองสบู่แตก ${sgn(sev)} (ความเชื่อมั่น ${conf})`]);
         }
+        console.log(`[pressure] ${code} ฟองสบู่แตก ${sev}% (ความเชื่อมั่น ${conf}) แรงกดดันรวมเดิม ${r2(e.U)} หน่วย`);
         await q("update pressure_state set idle_rounds=0, bursts=bursts+1, next_review_run=? where code=?", [run.id + PCFG.REVIEW_COOLDOWN, code]);
       } else {
         await q("update pressure_state set next_review_run=? where code=?", [run.id + PCFG.REVIEW_COOLDOWN, code]);

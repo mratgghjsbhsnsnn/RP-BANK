@@ -63,6 +63,7 @@ export async function runReview({ count } = {}) {
     const how = await events.createOffer(c, { event: ev, scope: "wb", impact, body }).catch(() => "none");
     const [e] = await q("select id from awb_events where code=? order by id desc limit 1", [c.code]);
     await q("insert into wb_log (code,score,parts,strong,impact,event_id,sent) values (?,?,?,?,?,?,?)", [c.code, f.score, JSON.stringify(f.parts), strong ? 1 : 0, impact, e?.id ?? null, how !== "none" ? 1 : 0]);
+    console.log(`[worldbank] ${c.code} คะแนน ${f.score}/100 โอกาส ${(p * 100).toFixed(0)}% ผล ${strong ? "ตอบรับเต็มที่" : "ตอบรับน้อย"} ${sgn(impact)} ส่งข้อเสนอ ${how}`);
     if (how !== "none") sent.push({ code: c.code, score: f.score, impact, strong });
   }
   return { sent: sent.length, items: sent };

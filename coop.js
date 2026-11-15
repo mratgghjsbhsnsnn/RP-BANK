@@ -46,6 +46,7 @@ async function create({ kind, title, detail, proposer, target, impT, impP, sourc
   await q("insert into coop_proposals (kind,title,detail,proposer_code,target_code,target_owner,impact_proposer,impact_target,source,run_id,expires_at) values (?,?,?,?,?,?,?,?,?,?,?)",
     [kind || "policy", String(title).slice(0, 120), String(detail || "").slice(0, 600), U(proposer), tg.code, tg.owner_id, Number(impP) || 0, Number(impT) || 0, source || "analysis", runId ?? null, sqlTime(Date.now() + OFFER_HOURS * 3600e3)]);
   const [p] = await q("select * from coop_proposals order by id desc limit 1");
+  console.log(`[coop] ข้อเสนอ #${p.id} ${p.proposer_code} -> ${p.target_code} "${p.title}" (${p.source}) ผลที่คาด ${p.impact_target}%`);
   await sendOffer(p);
   return p.id;
 }
@@ -85,6 +86,7 @@ export async function onButton(i, act, id) {
   if (p.status !== "pending") return i.followUp({ content: "ข้อเสนอนี้ได้รับการดำเนินการแล้ว", ...eph() });
   const old = i.message.embeds.map(e => EmbedBuilder.from(e));
   if (p.late) { await q("update coop_proposals set status='expired', decided_at=datetime('now') where id=?", [id]); return i.editReply({ content: "ข้อเสนอนี้สิ้นสุดระยะเวลาตอบรับแล้ว ไม่มีผลต่ออัตราแลกเปลี่ยน", embeds: old, components: [] }); }
+  console.log(`[coop] ${i.user.tag || i.user.id} ${act === "a" ? "ยอมรับ" : "ปฏิเสธ"}ข้อเสนอ #${id} ${p.proposer_code} -> ${p.target_code}`);
   if (act === "d") {
     await q("update coop_proposals set status='declined', decided_at=datetime('now') where id=?", [id]);
     const [pr] = await q("select owner_id from currencies where code=?", [p.proposer_code]);

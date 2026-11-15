@@ -206,6 +206,7 @@ export async function handle(i, say) {
       if (k.n >= 5) return say("ท่านมีข้อสงสัยที่รอตอบอยู่ 5 เรื่องแล้ว กรุณารอการตอบกลับก่อน");
       await q("insert into disputes (user_id,user_tag,code,run_id,reason) values (?,?,?,?,?)", [i.user.id, i.user.tag || i.user.username, c.code, i.options.getInteger("run") ?? null, i.options.getString("reason")]);
       const [d] = await q("select id from disputes where user_id=? order by id desc limit 1", [i.user.id]);
+      console.log(`[dispute] #${d.id} ${i.user.tag || i.user.id} ยื่นข้อสงสัยเรื่อง ${c.code}`);
       return say(`รับเรื่องแล้ว หมายเลข **${d.id}** (สกุลเงิน ${c.code}) ผู้ดูแลระบบจะตอบกลับทางข้อความส่วนตัว ตรวจสอบเหตุผลของรอบได้ด้วย /audit why`);
     }
     if (sub === "mine") {
@@ -224,6 +225,7 @@ export async function handle(i, say) {
     if (d.status !== "open") return say("เรื่องนี้ตอบกลับแล้ว");
     const ans = i.options.getString("answer");
     await q("update disputes set status='closed', answer=?, answered_by=?, answered_at=datetime('now') where id=?", [ans, i.user.id, id]);
+    console.log(`[dispute] #${id} ${i.user.tag || i.user.id} ตอบข้อสงสัยแล้ว`);
     const ok = await dm(d.user_id, { embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`ผลการพิจารณาข้อสงสัย #${id} · ${d.code}`).setDescription(`ข้อสงสัยของท่าน:\n> ${d.reason.slice(0, 600)}\n\n**คำตอบจากผู้ดูแลระบบ**\n${ans}`).setFooter(foot())] });
     return say(`ตอบเรื่อง #${id} แล้ว${ok ? " และส่งข้อความถึงผู้ยื่นเรียบร้อย" : " แต่ไม่สามารถส่งข้อความส่วนตัวถึงผู้ยื่นได้ (ผู้ใช้ปิดรับข้อความ)"}`);
   }
