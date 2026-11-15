@@ -78,27 +78,21 @@ export async function tick() {
   if (busy) return 0;
   busy = true;
   try {
-    const gs = await loadGlobal(), gstep = stepGlobal(gs);
-    const hourly = gs.ticks % Math.max(1, Math.round(60 / DRIFT_MIN)) === 0;
-    // รอบปกติอ่านเฉพาะตารางสกุลเงินกับ drift_state (เบามาก) · การค้นหาความเคลื่อนไหวล่าสุด (สแกนข้อความ/ผลวิเคราะห์) ทำเพียงชั่วโมงละครั้งเพื่อประหยัดโควตาอ่านของ D1
-    const cs = await q(`select c.code,c.owner_id,c.rate,c.created_at, d.offset as off, d.decay as dec, d.last_active as last_active
+    const cs = await q(`select c.code,c.owner_id,c.rate,c.created_at,
+      (select max(e.created_at) from events e where c.owner_id is not null and (e.author_id=c.owner_id or e.author_id in (select user_id from representatives r where r.code=c.code))) as msg_at,
+      (select max(a.decided_at) from awb_events a where a.code=c.code and a.status='accepted') as ev_at,
+      (select max(p.decided_at) from coop_proposals p where p.status='accepted' and (p.proposer_code=c.code or p.target_code=c.code)) as coop_at,
+      (select max(r.started_at) from analysis_log l join analysis_runs r on r.id=l.run_id where l.code=c.code and l.change_pct!=0 and l.factors like '%"direct":true%') as an_at,
+      d.offset as off, d.decay as dec, d.last_active as last_active
       from currencies c left join drift_state d on d.code=c.code
       where coalesce(c.kind,'rp')='rp' and c.locked=0 and c.rate>0 and c.code!='USD'`);
-    const actMap = new Map();
-    if (hourly || cs.some(c => !c.last_active)) {
-      for (const r of await q(`select c.code,
-        (select max(e.created_at) from events e where c.owner_id is not null and (e.author_id=c.owner_id or e.author_id in (select user_id from representatives r where r.code=c.code))) as msg_at,
-        (select max(a.decided_at) from awb_events a where a.code=c.code and a.status='accepted') as ev_at,
-        (select max(p.decided_at) from coop_proposals p where p.status='accepted' and (p.proposer_code=c.code or p.target_code=c.code)) as coop_at,
-        (select max(r.started_at) from analysis_log l join analysis_runs r on r.id=l.run_id where l.code=c.code and l.change_pct!=0 and l.factors like '%"direct":true%') as an_at
-        from currencies c where coalesce(c.kind,'rp')='rp' and c.locked=0 and c.rate>0 and c.code!='USD'`)) actMap.set(r.code, r);
-    }
+    const gs = await loadGlobal(), gstep = stepGlobal(gs);
     let offs; try { offs = JSON.parse((await getMeta("drift_off")) || "{}"); } catch { offs = {}; }
+    const hourly = gs.ticks % Math.max(1, Math.round(60 / DRIFT_MIN)) === 0;
     const st = []; let n = 0, top = null, sumAbs = 0;
     for (const c of cs) {
       // เวลาที่มีความเคลื่อนไหวล่าสุด (เก็บค่ามากสุดไว้ถาวร เพราะข้อความเก่าถูกลบตามรอบ)
-      const ac = actMap.get(c.code) || {};
-      const act = Math.max(...[c.last_active, ac.msg_at, ac.ev_at, ac.coop_at, ac.an_at, c.created_at].filter(Boolean).map(ms));
+      const act = Math.max(...[c.last_active, c.msg_at, c.ev_at, c.coop_at, c.an_at, c.created_at].filter(Boolean).map(ms));
       const lastActive = new Date(act).toISOString().replace("T", " ").slice(0, 19);
       const idle = (Date.now() - act) / 86400000;
       // 1) ความผันผวนตามตลาดโลก = ตลาดโลกร่วม × beta + แรงสุ่มเฉพาะสกุลเงิน + ข่าวลือกระโดด
