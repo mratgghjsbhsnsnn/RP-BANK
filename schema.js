@@ -202,6 +202,20 @@ export const SCHEMA = [
      reason text not null, status text default 'open', answer text, answered_by text, answered_at text,
      created_at text default (datetime('now'))
    );`,
+  // Ticket สำหรับสอบถาม/แจ้งปัญหา และข้อเสนอแนะ
+  `create table if not exists support_tickets (
+     id text primary key,
+     guild_id text not null,
+     channel_id text,
+     user_id text not null,
+     ticket_type text not null,            -- help | suggestion
+     status text not null default 'creating', -- creating | open | closed | failed
+     created_at text default (datetime('now')),
+     closed_at text,
+     closed_by text
+   );`,
+  `create unique index if not exists ix_support_ticket_active on support_tickets(guild_id,user_id,ticket_type) where status in ('creating','open');`,
+  `create index if not exists ix_support_ticket_channel on support_tickets(channel_id);`,
   // เหตุการณ์ระดับโลก: หลายประเทศ (multi) / ทุกประเทศ (all)
   `create table if not exists world_events (
      id integer primary key autoincrement,

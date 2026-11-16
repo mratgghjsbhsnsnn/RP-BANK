@@ -9,6 +9,7 @@ import { SlashCommandBuilder, EmbedBuilder, ChannelType, PermissionFlagsBits } f
 import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, barURL, lineURL, histPts, SRC_TH, announce } from "./lib.js";
 import * as phases from "./phases.js";
 import { stressIndex } from "./gold.js";
+import * as tickets from "./tickets.js";
 
 export const TOPICS = {
   rates:  { th: "กระดานอัตราแลกเปลี่ยน", about: "ตารางอัตราของทุกสกุลเงิน อัปเดตสด (ข้อความเดียว แก้ไขตลอด)" },
@@ -17,6 +18,8 @@ export const TOPICS = {
   events: { th: "เหตุการณ์", about: "เหตุการณ์ระดับรัฐ หลายประเทศ ทุกประเทศ และผลสรุป" },
   gold:   { th: "ทองคำ", about: "ราคาทองคำตลาดโลกและแนวโน้ม" },
   log:    { th: "บันทึกระบบ (log)", about: "บันทึกการทำงานทุกอย่างของบอทแบบเดียวกับ log บน Render (ควรตั้งเป็นช่องที่เห็นเฉพาะผู้ดูแลระบบ)" },
+  tickets: { th: "แผงเปิด Ticket", about: "ช่องข้อความสำหรับแสดงปุ่มเปิด Ticket 2 ประเภท" },
+  ticket_category: { th: "หมวดหมู่ Ticket", about: "หมวดหมู่ Discord ที่ใช้เก็บห้อง Ticket ส่วนตัว (ตั้งสิทธิ์ทีมงานที่หมวดหมู่นี้)" },
 };
 const LEGACY_TOPICS = new Set(["market", "events"]);        // หัวข้อที่ระบบเดิม (/announce) เคยรับ
 
@@ -174,7 +177,7 @@ const topicChoices = Object.entries(TOPICS).map(([v, t]) => ({ name: `${v} · ${
 export const commands = [
   new SlashCommandBuilder().setName("autochannel").setDescription("ตั้งค่าช่องอัตโนมัติแยกตามหัวข้อ (ผู้ดูแลระบบ)").setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addSubcommand(s => s.setName("set").setDescription("กำหนดช่องของหัวข้อ").addStringOption(o => o.setName("topic").setDescription("หัวข้อ").setRequired(true).addChoices(...topicChoices))
-      .addChannelOption(o => o.setName("channel").setDescription("ช่องที่จะโพสต์").setRequired(true).addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)))
+      .addChannelOption(o => o.setName("channel").setDescription("ช่องหรือหมวดหมู่ที่จะใช้").setRequired(true).addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildCategory)))
     .addSubcommand(s => s.setName("clear").setDescription("ยกเลิกช่องของหัวข้อ").addStringOption(o => o.setName("topic").setDescription("หัวข้อ").setRequired(true).addChoices(...topicChoices)))
     .addSubcommand(s => s.setName("list").setDescription("แสดงช่องที่ตั้งไว้ทั้งหมด"))
     .addSubcommand(s => s.setName("refresh").setDescription("สร้าง/อัปเดตกระดานอัตราแลกเปลี่ยนทันที")),
@@ -209,13 +212,37 @@ export async function handle(i, say) {
   }
   const topic = i.options.getString("topic");
   if (sub === "clear") {
+    if (topic === "tickets") await tickets.removePanel().catch(e => console.error("ticket.removePanel:", e.message));
     await q("delete from meta where k=?", ["ch:" + topic]);
     if (topic === "rates") await q("delete from meta where k='board:rates'");
-    return say(`ยกเลิกช่องของหัวข้อ ${TOPICS[topic].th} เรียบร้อยแล้ว`);
+    return say(`ยกเลิกการตั้งค่า${TOPICS[topic].th}เรียบร้อยแล้ว`);
   }
-  const ch = i.options.getChannel("channel");
+  const selected = i.options.getChannel("channel");
+  const ch = await i.guild.channels.fetch(selected.id).catch(() => null);
+  if (!ch) return say("ไม่พบช่องหรือหมวดหมู่ที่เลือก กรุณาลองใหม่");
+  if (topic === "ticket_category") {
+    if (ch.type !== ChannelType.GuildCategory) return say("หัวข้อ ticket_category ต้องเลือกหมวดหมู่ Discord (Category) เท่านั้น");
+    await setMeta("ch:" + topic, ch.id);
+    return say(`กำหนดหมวดหมู่ Ticket เป็น **${ch.name}** เรียบร้อยแล้ว
+ห้อง Ticket ใหม่จะถูกสร้างภายในหมวดหมู่นี้ โดยคัดลอกสิทธิ์ของ Role จากหมวดหมู่มาใช้ กรุณาตั้งสิทธิ์ทีมงานที่หมวดหมู่นี้ด้วย`);
+  }
+  if (![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(ch.type)) {
+    return say(topic === "tickets" ? "หัวข้อ tickets ต้องเลือก Text Channel หรือ Announcement Channel สำหรับแสดงแผงปุ่ม" : "หัวข้อนี้ต้องเลือก Text Channel หรือ Announcement Channel เท่านั้น");
+  }
+  if (topic === "tickets") {
+    try {
+      await tickets.publishPanel(ch);
+      await setMeta("ch:tickets", ch.id);
+      return say(`กำหนดช่องแผง Ticket เป็น <#${ch.id}> และเผยแพร่ปุ่มเปิด Ticket เรียบร้อยแล้ว
+ประเภท: **สอบถามและแจ้งปัญหา** และ **ข้อเสนอแนะ**
+อย่าลืมใช้ /autochannel set หัวข้อ ticket_category เพื่อกำหนดหมวดหมู่สำหรับสร้างห้องส่วนตัว`);
+    } catch (e) {
+      console.error("ticket.publishPanel:", e.message);
+      return say(`ไม่สามารถเผยแพร่แผง Ticket ใน <#${ch.id}> ได้ กรุณาตรวจสอบสิทธิ์ View Channel, Send Messages, Embed Links แล้วลองใหม่: ${String(e.message).slice(0, 160)}`);
+    }
+  }
   try {
-    await (await i.guild.channels.fetch(ch.id)).send({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`ช่อง${TOPICS[topic].th} พร้อมใช้งาน`).setDescription(TOPICS[topic].about).setFooter(foot())] });
+    await ch.send({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`ช่อง${TOPICS[topic].th} พร้อมใช้งาน`).setDescription(TOPICS[topic].about).setFooter(foot())] });
   } catch { return say(`ไม่สามารถส่งข้อความในช่อง <#${ch.id}> ได้ กรุณาให้บอทมีสิทธิ์ View Channel, Send Messages, Embed Links (และ Read Message History สำหรับช่อง rates) เฉพาะช่องนี้ แล้วลองใหม่`); }
   await setMeta("ch:" + topic, ch.id);
   if (topic === "rates") { await q("delete from meta where k='board:rates'"); await refreshBoardNow().catch(e => console.error("board:", e.message)); }

@@ -23,6 +23,7 @@ import * as pressure from "./pressure.js";
 import * as worldbank from "./worldbank.js";
 import * as attack from "./attack.js";
 import * as logger from "./logger.js";
+import * as tickets from "./tickets.js";
 logger.install();                                                    // ส่งทุกอย่างที่บอทบันทึกไปช่อง log (เปิดใช้งานเมื่อตั้งช่อง)
 import { autocomplete as acHandler, multiOpt } from "./targets.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
@@ -86,6 +87,7 @@ async function loadWatch() {
 function isWatched(m) {
   const ch = m.channel, th = ch.isThread(), base = th ? ch.parent : ch;
   const ids = [m.channelId, th ? ch.parentId : null, base?.parentId].filter(Boolean);
+  if (String(base?.topic || "").startsWith("AWB-TICKET:")) return false;
   if (ids.some(id => ignore.has(id))) return false;
   return ids.some(id => watch.has(id));
 }
@@ -922,6 +924,7 @@ bot.on(Events.InteractionCreate, async i => {
       console.log(`[btn] ${i.user?.tag || i.user?.id} (${i.user?.id}) ${i.customId}`);
       if (kind === "ev") return await events.onButton(i, act, arg);
       if (kind === "coop") return await coop.onButton(i, act, arg);
+      if (kind === "tk") return await tickets.onButton(i, act, arg);
       if (kind === "ct" && (i.guildId === E.GUILD_ID || !i.guildId)) return await onContract(i, act, arg);
       return;
     }

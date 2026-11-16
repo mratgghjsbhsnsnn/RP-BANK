@@ -39,7 +39,7 @@ export async function syncCode(code, { dry = false } = {}) {
     if (!role) {
       rep.created.push(spec.name);
       if (dry) { rep.added += spec.users.size; continue; }
-      try { role = await g.roles.create({ name: spec.name, color: COLORS[kind], mentionable: false, reason: why }); }
+      try { role = await g.roles.create({ name: spec.name, colors: { primaryColor: COLORS[kind] }, mentionable: false, reason: why }); }
       catch (e) { rep.created.pop(); rep.errors.push(`สร้างยศ ${spec.name}: ${e.message}`); continue; }
       await q("insert or replace into currency_roles (code,kind,role_id) values (?,?,?)", [code, kind, role.id]);
     } else if (role.name !== spec.name) {
