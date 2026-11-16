@@ -214,8 +214,6 @@ export const SCHEMA = [
      closed_at text,
      closed_by text
    );`,
-  `create unique index if not exists ix_support_ticket_active on support_tickets(guild_id,user_id,ticket_type) where status in ('creating','open');`,
-  `create index if not exists ix_support_ticket_channel on support_tickets(channel_id);`,
   // เหตุการณ์ระดับโลก: หลายประเทศ (multi) / ทุกประเทศ (all)
   `create table if not exists world_events (
      id integer primary key autoincrement,
@@ -237,8 +235,31 @@ const ALTERS = [
   "alter table awb_events add column group_id integer",                // world_events.id (ถ้าเป็นเหตุการณ์ระดับโลก)
 ];
 
+// ตรวจและเพิ่มคอลัมน์ให้ตาราง Ticket ที่มีอยู่ก่อนหน้า โดยไม่ลบหรือสร้างตารางทับข้อมูลเดิม
+async function ensureSupportTicketColumns() {
+  const columns = await q("pragma table_info(support_tickets)");
+  const names = new Set(columns.map(c => c.name));
+
+  // ฐานข้อมูลบางชุดมี support_tickets จากรุ่นก่อนที่ยังไม่มี ticket_type
+  // กำหนดข้อมูลเดิมเป็น help เพื่อให้แถวเก่ายังคงอ่านได้และไม่ถูกลบทิ้ง
+  if (!names.has("ticket_type")) {
+    try {
+      await q("alter table support_tickets add column ticket_type text not null default 'help'");
+    } catch (e) {
+      // ป้องกันกรณีที่อีก instance เพิ่มคอลัมน์พร้อมกันระหว่างตรวจและ ALTER
+      const refreshed = await q("pragma table_info(support_tickets)").catch(() => []);
+      if (!refreshed.some(c => c.name === "ticket_type")) throw e;
+    }
+  }
+}
+
 export async function ensureSchema() {
+  // สร้างตารางก่อน จากนั้น migrate คอลัมน์เก่า แล้วจึงสร้าง index ที่อ้างถึงคอลัมน์นั้น
   for (const s of SCHEMA) await q(s);
+  await ensureSupportTicketColumns();
+  await q("create unique index if not exists ix_support_ticket_active on support_tickets(guild_id,user_id,ticket_type) where status in ('creating','open')");
+  await q("create index if not exists ix_support_ticket_channel on support_tickets(channel_id)");
+
   for (const a of ALTERS) { try { await q(a); } catch { /* มีคอลัมน์อยู่แล้ว */ } }
   await q("create index if not exists ix_awb_group on awb_events(group_id)").catch(() => {});
 }

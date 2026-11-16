@@ -150,3 +150,8 @@
 - ตั้งค่าช่องแผงปุ่มและหมวดหมู่ Ticket ผ่าน `/autochannel set`
 - สร้างห้องส่วนตัวพร้อมสิทธิ์ผู้เปิดและ Role ทีมงานจากหมวดหมู่ ป้องกัน Ticket ซ้ำประเภทเดิม และรองรับปุ่มปิด Ticket
 - แก้ Warning การสร้างยศของ Discord.js โดยเปลี่ยนจาก `color` เป็น `colors.primaryColor`
+
+## 2.4.1 · Database compatibility fix
+- แก้การเริ่มระบบล้มเหลวเมื่อฐานข้อมูล D1 มีตาราง `support_tickets` จากรุ่นก่อนแต่ยังไม่มีคอลัมน์ `ticket_type`
+- เพิ่ม migration ตรวจ `PRAGMA table_info` และ `ALTER TABLE` เฉพาะเมื่อคอลัมน์ยังไม่มี โดยเก็บข้อมูลเดิมไว้และกำหนด Ticket เดิมเป็นประเภท `help`
+- เลื่อนการสร้าง index ของ Ticket ไปหลัง migration เพื่อไม่ให้ `no such column: ticket_type` หยุด `ensureSchema()`

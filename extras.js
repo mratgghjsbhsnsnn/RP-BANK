@@ -14,7 +14,7 @@ import { q, sq, dm, COL, foot, fmt, pct, sgn, dir, unix, barURL, lineURL, chartU
 import * as phases from "./phases.js";
 import { marketMood } from "./drift.js";
 
-const VERSION = "2.4";
+const VERSION = "2.4.1";
 const codeOpt = (req = true, d = "รหัสสกุลเงิน เช่น THB") => o => o.setName("code").setDescription(d).setRequired(req).setMaxLength(8);
 const periodOpt = o => o.setName("period").setDescription("ช่วงเวลา").setRequired(true).addChoices({ name: "24 ชั่วโมง", value: "1" }, { name: "7 วัน", value: "7" }, { name: "30 วัน", value: "30" });
 const allOpt = o => o.setName("all").setDescription("ดูตลอดกาล (ตั้งแต่เปิดสกุลเงิน) ใช้แทนจำนวนวัน");
