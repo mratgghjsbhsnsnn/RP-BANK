@@ -1,8 +1,8 @@
 // ความเคลื่อนไหวระหว่างรอบวิเคราะห์: จำลองราคาตลาดโลกก่อนมีการวิเคราะห์จริง และการอ่อนตัวเมื่อเงียบนาน
-//  1) ความผันผวนตามตลาดโลก: ทุก DRIFT_MIN นาที (ค่าเริ่มต้น 5) ค่าเงินทุกประเทศขยับตาม "ปัจจัยตลาดโลกร่วม" (ภาวะ risk-on/risk-off ที่มีแนวโน้มต่อเนื่อง
+//  1) ความผันผวนตามตลาดโลก: ทุก 20 นาที ค่าเงินทุกประเทศขยับตาม "ปัจจัยตลาดโลกร่วม" (ภาวะ risk-on/risk-off ที่มีแนวโน้มต่อเนื่อง
 //     และช่วงผันผวนสูง/ต่ำสลับกัน) คูณความไวของแต่ละประเทศ (beta) รวมกับแรงสุ่มเฉพาะสกุลเงิน และข่าวลือ/แรงเก็งกำไรที่กระโดดเป็นครั้งคราว
-//     พารามิเตอร์ทั้งหมดปรับตามความถี่อัตโนมัติ (ขยับถี่ขึ้นแต่ครั้งละน้อยลง) ความผันผวนรายวันจึงคงที่ราว 2% ไม่ว่าตั้ง DRIFT_MIN เท่าใด
-//     ดึงกลับสู่จุดสมดุลเสมอ (ไม่สะสมเป็นแนวโน้มไร้ขอบเขต) ไม่นิ่งที่ 0% แน่นอน ไม่มีรายงานในช่อง แต่บันทึกในประวัติและช่อง log
+//     เพิ่มแรงแกว่งจากค่าเดิมประมาณ 1.6 เท่า เพื่อให้การเปลี่ยนแปลงแต่ละจุดบนกราฟเห็นได้ชัดขึ้น
+//     ยังคงดึงกลับสู่จุดสมดุล ไม่สะสมเป็นแนวโน้มไร้ขอบเขต และบันทึกในประวัติ/ช่อง log โดยไม่รายงานในช่องประกาศ
 //  2) ไม่มีความเคลื่อนไหวในประเทศนาน: เจ้าของ/ผู้แทนไม่โพสต์สถานการณ์ ไม่มีเหตุการณ์ ไม่มีความร่วมมือ
 //     - ไม่เกิน 7 วัน ไม่มีผล · เกิน 7 วัน เริ่มอ่อนเป็นระยะ ("กระตุก" เล็กน้อย) · เกิน 30 วัน ตกหนักขึ้น · สะสมสูงสุดราว 55%
 //     เมื่อกลับมามีความเคลื่อนไหว การตกจะหยุดและนับใหม่
@@ -10,15 +10,15 @@
 import { q, sq, E, clamp, getMeta, setMeta, today, sgn } from "./lib.js";
 import * as feed from "./feed.js";
 
-export const DRIFT_MIN = Number(E.DRIFT_MIN) || 5;
-const DT = DRIFT_MIN / 20;                                  // อัตราส่วนเวลาต่อฐานเดิม 20 นาที ใช้ปรับพารามิเตอร์ให้ผลรายวันคงที่
-const SIGMA = (Number(E.DRIFT_SIGMA_PCT) || 0.22) * Math.sqrt(DT);           // แรงสุ่มเฉพาะสกุลเงินต่อครั้ง (ร้อยละ)
-const G_SIGMA = (Number(E.DRIFT_GLOBAL_SIGMA_PCT) || 0.16) * Math.sqrt(DT);  // แรงสุ่มของตลาดโลกร่วมต่อครั้ง
-const JUMP_P = (Number(E.DRIFT_JUMP_PROB) || 0.006) * DT;  // โอกาสต่อครั้งที่สกุลเงินหนึ่งมีข่าวลือ/แรงเก็งกำไรกระโดด
-const SHOCK_P = 0.004 * DT;                                 // โอกาสต่อครั้งที่ตลาดโลกมีข่าวใหญ่
-const REVERT = 1 - Math.pow(1 - 0.06, DT);                  // แรงดึงกลับสู่จุดสมดุลของแต่ละสกุลเงินต่อครั้ง
-const G_REVERT = 1 - Math.pow(1 - 0.04, DT);                // แรงดึงกลับของตลาดโลกร่วม
-const MOVE_CAP = 4.5 * Math.sqrt(DT);                       // การขยับสูงสุดต่อครั้ง (ร้อยละ)
+export const DRIFT_MIN = 20;                                 // กำหนดรอบคงที่ 20 นาที ไม่ให้ค่า env เดิม 5 นาที override กลับมา
+const DT = DRIFT_MIN / 20;                                  // ฐานการคำนวณ 20 นาที
+const SIGMA = (Number(E.DRIFT_SIGMA_PCT) || 0.22) * 1.6 * Math.sqrt(DT);    // แรงสุ่มเฉพาะสกุลเงิน เพิ่มประมาณ 1.6 เท่า
+const G_SIGMA = (Number(E.DRIFT_GLOBAL_SIGMA_PCT) || 0.16) * 1.625 * Math.sqrt(DT); // แรงสุ่มของตลาดโลกร่วม เพิ่มประมาณ 1.6 เท่า
+const JUMP_P = (Number(E.DRIFT_JUMP_PROB) || 0.006) * 1.5 * DT;             // เพิ่มโอกาสข่าวลือ/แรงเก็งกำไรกระโดด 50%
+const SHOCK_P = 0.006 * DT;                                  // โอกาสต่อครั้งที่ตลาดโลกมีข่าวใหญ่ เพิ่มจาก 0.004
+const REVERT = 1 - Math.pow(1 - 0.06, DT);                   // แรงดึงกลับสู่จุดสมดุลของแต่ละสกุลเงินต่อครั้ง
+const G_REVERT = 1 - Math.pow(1 - 0.04, DT);                 // แรงดึงกลับของตลาดโลกร่วม
+const MOVE_CAP = 6.0 * Math.sqrt(DT);                        // จำกัดการขยับไม่เกิน 6% ต่อรอบ
 const REGIMES = { calm: 0.7, normal: 1, turbulent: 2.2 };  // ตัวคูณความผันผวนของแต่ละภาวะ
 const QUIET_DAYS = Number(E.DECAY_START_DAYS) || 7;
 const MAX_DECAY = 0.55;
@@ -49,10 +49,10 @@ function stepGlobal(st) {
   else if (st.regime === "normal") { if (r < 0.03 * DT) st.regime = "turbulent"; else if (r < 0.07 * DT) st.regime = "calm"; }
   else if (st.regime === "turbulent" && r < 0.12 * DT) st.regime = "normal";
   const vol = REGIMES[st.regime];
-  st.trend = clamp(st.trend * Math.pow(0.97, DT) + 0.014 * Math.sqrt(DT) * gauss(), -0.28, 0.28);   // แนวโน้มค่อยๆ เปลี่ยน ตลาดขึ้นหรือลงต่อเนื่องเป็นช่วงๆ
+  st.trend = clamp(st.trend * Math.pow(0.97, DT) + 0.02 * Math.sqrt(DT) * gauss(), -0.36, 0.36);   // แนวโน้มค่อยๆ เปลี่ยน ตลาดขึ้นหรือลงต่อเนื่องเป็นช่วงๆ
   const g0 = st.g;
   let g1 = g0 * (1 - G_REVERT) + st.trend * DT + G_SIGMA * vol * gauss(), shock = 0;
-  if (Math.random() < SHOCK_P) { shock = (Math.random() < 0.5 ? -1 : 1) * (1 + Math.random() * 1.5); g1 += shock; }   // ข่าวใหญ่ระดับโลก
+  if (Math.random() < SHOCK_P) { shock = (Math.random() < 0.5 ? -1 : 1) * (1.5 + Math.random() * 2); g1 += shock; } // ข่าวใหญ่ระดับโลก: แรงขึ้น
   st.g = clamp(g1, -6, 6); st.ticks = (st.ticks || 0) + 1;
   return { dg: st.g - g0, shock, vol };
 }
@@ -104,7 +104,7 @@ export async function tick() {
       // 1) ความผันผวนตามตลาดโลก = ตลาดโลกร่วม × beta + แรงสุ่มเฉพาะสกุลเงิน + ข่าวลือกระโดด
       const off0 = Number.isFinite(offs[c.code]) ? offs[c.code] : Number(c.off) || 0, beta = betaOf(c.code);
       let off1 = off0 * (1 - REVERT) + gauss() * SIGMA * gstep.vol, jump = 0;
-      if (Math.random() < JUMP_P) { jump = (Math.random() < 0.5 ? -1 : 1) * (1.5 + Math.random() * 2.5); off1 += jump; }
+      if (Math.random() < JUMP_P) { jump = (Math.random() < 0.5 ? -1 : 1) * (2 + Math.random() * 3); off1 += jump; }
       let d = beta * gstep.dg + (off1 - off0);
       if (Math.abs(d) < 0.01) { d = d >= 0 ? 0.01 : -0.01; off1 += d; }                      // ไม่นิ่งสนิท
       d = clamp(d, -MOVE_CAP, MOVE_CAP);
