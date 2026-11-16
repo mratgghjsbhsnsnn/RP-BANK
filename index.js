@@ -21,7 +21,6 @@ import * as coop from "./coop.js";
 import * as drift from "./drift.js";
 import * as pressure from "./pressure.js";
 import * as worldbank from "./worldbank.js";
-import * as attack from "./attack.js";
 import * as logger from "./logger.js";
 import * as tickets from "./tickets.js";
 logger.install();                                                    // ส่งทุกอย่างที่บอทบันทึกไปช่อง log (เปิดใช้งานเมื่อตั้งช่อง)
@@ -247,6 +246,27 @@ async function runPanel(issues, world, overview) {
   return issues;
 }
 
+function worldSituationFromIssues(issues = []) {
+  const rows = (Array.isArray(issues) ? issues : []).filter(x => x && x.headline).slice(0, 30);
+  if (!rows.length) return "";
+  const count = { positive: 0, negative: 0, neutral: 0 };
+  for (const x of rows) count[x.direction in count ? x.direction : "neutral"]++;
+  const trend = [];
+  if (count.positive) trend.push(`แนวโน้มบวก ${count.positive} ประเด็น`);
+  if (count.negative) trend.push(`แนวโน้มลบ ${count.negative} ประเด็น`);
+  if (count.neutral) trend.push(`ยังไม่ชัดเจน ${count.neutral} ประเด็น`);
+  const lines = rows.slice(0, 6).map(x => {
+    const d = x.direction === "positive" ? "แนวโน้มบวก" : x.direction === "negative" ? "แนวโน้มลบ" : "ทิศทางไม่ชัดเจน";
+    const direct = [...new Set((Array.isArray(x.affected) ? x.affected : []).map(v => String(v).toUpperCase()))].slice(0, 5);
+    const indirect = [...new Set((Array.isArray(x.related) ? x.related : []).map(v => String(v).toUpperCase()))].slice(0, 5);
+    const reach = [direct.length ? `โดยตรง ${direct.join(", ")}` : "", indirect.length ? `ทางอ้อม ${indirect.join(", ")}` : ""].filter(Boolean).join(" · ");
+    return `• ${String(x.headline).slice(0, 100)} — ${d}${reach ? ` (${reach})` : ""}`;
+  });
+  if (rows.length > 6) lines.push(`• และอีก ${rows.length - 6} ประเด็น`);
+  return (`ภาพรวมจากประเด็นข่าวชุดเดียวกัน: ${trend.join(" · ")}
+${lines.join("\n")}`).slice(0, 800);
+}
+
 async function processRun(run) {
   console.log(`[analysis] เริ่มรอบที่ ${run.id} (${run.key || ""})`);
   const all = await q("select code,name,country,rate,locked,coalesce(kind,'rp') as kind from currencies order by code");
@@ -254,7 +274,11 @@ async function processRun(run) {
   const todo = all.filter(c => !c.locked && c.rate > 0 && !done.has(c.code) && c.kind === "rp" && c.code !== "USD");
   const overview = all.filter(c => c.kind !== "gold").map(c => `${c.code}:${fmt(c.rate)}`).join(" ");
   let issues = [], world = (await getMeta("world")) || "(ยังไม่มี)", counts = {}, pressureRelief = new Set();
-  if (run.issues) { issues = JSON.parse(run.issues); world = run.world || world; counts = JSON.parse(run.sources || "{}"); }
+  if (run.issues) {
+    try { issues = JSON.parse(run.issues); } catch { issues = []; }
+    counts = JSON.parse(run.sources || "{}");
+    world = worldSituationFromIssues(issues) || run.world || world;
+  }
   else {
     const reps = await loadReps(), inp0 = await filterInput(await collect(run, reps));   // คัดกรองคุยเล่นก่อนสกัดประเด็น
     // ประเมินการสวมบทบาทแก้สถานการณ์หลังเหตุการณ์ ข้อความที่ใช้แล้วถูกตัดออกจากข่าว (ใช้ครั้งเดียว)
@@ -270,16 +294,25 @@ async function processRun(run) {
         const it = (inp.kept || []).find(z => z.n === m);
         return it ? { n: m, a: String(it.author || "").slice(0, 30), c: String(it.channel || "").slice(0, 30), t: it.created_at, x: String(it.content || "").replace(/\s+/g, " ").slice(0, 140) } : null;
       }).filter(Boolean) }));                                       // เก็บหมายเลขประเด็นและข้อความต้นทางไว้อ้างอิงในคำอธิบายเหตุผล
-      issues = issues.map(s => ({ ...s, realization: s.realization in REAL_MULT ? s.realization : "in_progress", evidence: String(s.evidence || "-").slice(0, 160),
-        parties: (Array.isArray(s.parties) ? s.parties : []).map(a => String(a).toUpperCase()).slice(0, 8), accepted_by: (Array.isArray(s.accepted_by) ? s.accepted_by : []).map(a => String(a).toUpperCase()).slice(0, 8), proposer: s.proposer ? String(s.proposer).toUpperCase() : undefined }));
+      issues = issues.map(s => ({ ...s,
+        realization: s.realization in REAL_MULT ? s.realization : "in_progress",
+        direction: ["positive", "negative", "neutral"].includes(String(s.direction).toLowerCase()) ? String(s.direction).toLowerCase() : "neutral",
+        headline: String(s.headline || "ประเด็นข่าว").slice(0, 160), detail: String(s.detail || "").slice(0, 300),
+        affected: [...new Set((Array.isArray(s.affected) ? s.affected : []).map(a => String(a).toUpperCase()).filter(Boolean))].slice(0, 12),
+        related: [...new Set((Array.isArray(s.related) ? s.related : []).map(a => String(a).toUpperCase()).filter(Boolean))].slice(0, 12),
+        evidence: String(s.evidence || "-").slice(0, 160),
+        parties: (Array.isArray(s.parties) ? s.parties : []).map(a => String(a).toUpperCase()).slice(0, 8),
+        accepted_by: (Array.isArray(s.accepted_by) ? s.accepted_by : []).map(a => String(a).toUpperCase()).slice(0, 8),
+        proposer: s.proposer ? String(s.proposer).toUpperCase() : undefined }));
       if (issues.length) { await sleep(2000); issues = await runPanel(issues, String(o.summary || world), overview); }        // ขั้นคณะผู้วิเคราะห์
       console.log(`[analysis] รอบ ${run.id}: สกัดและประเมินประเด็นได้ ${issues.length} ประเด็น${issues.length ? " · " + issues.slice(0, 6).map(s => `#${s.i} ${String(s.headline || "").slice(0, 40)} [${s.realization}]`).join(" | ") : ""}`);
       issues = await coop.processIssues(run, issues);                 // ความร่วมมือที่อีกฝ่ายยังไม่ตอบรับ: ยังไม่มีผล ส่งข้อเสนอให้ตอบรับก่อน
       { // แรงกดดันตกค้าง: สร้างจากเหตุการณ์ที่เกิดแล้ว และลดลงเมื่อประเทศลงมือแก้ไขจริง (ทำงานเบื้องหลัง ไม่แจ้งผล)
         const act = await pressure.activeCodesFor((inp.kept || []).map(z => z.author_id));
         const pa = await pressure.assess(run, issues, act); pressureRelief = pa.reliefCodes || new Set(); }
-      world = String(o.summary || world).slice(0, 800);
-      await setMeta("world", world);
+      // สรุปสถานการณ์โลกประกอบจากประเด็นข่าวชุดเดียวกันโดยตรง เพื่อไม่ให้ทิศทางขัดกับข่าวที่ประกาศ
+      world = worldSituationFromIssues(issues) || "";
+      if (world) await setMeta("world", world);
       await setMeta("issues_ongoing", JSON.stringify(issues.filter(x => x.ongoing).slice(0, 8)));
     }
     await q("update analysis_runs set issues=?, world=?, sources=? where id=?", [JSON.stringify(issues), world, JSON.stringify(counts), run.id]);
@@ -519,11 +552,11 @@ const commands = [
     .addSubcommand(s => s.setName("ignore").setDescription("ยกเว้นห้องหรือหมวดหมู่นี้ (มีผลเหนือการอ่านทั้งหมวด)").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("remove").setDescription("นำออกจากรายการ").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
-  ...feed.commands, ...extras.commands, ...trade.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...attack.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
+  ...feed.commands, ...extras.commands, ...trade.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
 ].map(c => c.setDMPermission(false));
 
 const ADMIN_CMDS = new Set(["roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "autochannel", "event", "watch", "rep", "contract", "tradeadmin", "pressure", "logs"]);
-const EPH = new Set(["roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "coop", "pressure", "attack", "logs"]);
+const EPH = new Set(["roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "coop", "pressure", "logs"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -544,14 +577,14 @@ async function onCommand(i) {
     : { content: null, ...c, allowedMentions: { parse: [] } });
   try {
     const deps = { sendContract, noteMember, flush, rateEmbed, createOffer: events.createOffer };
-    for (const m of [events, feed, logger, extras, trade, coop, pressure, worldbank, attack, multi, gold, union, admin, roles]) if ((await m.handle(i, say, deps)) !== false) return;
+    for (const m of [events, feed, logger, extras, trade, coop, pressure, worldbank, multi, gold, union, admin, roles]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
         .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ")
         .addFields(
           { name: "คำสั่งสำหรับผู้ใช้งาน", value: "`/createcurrency` ยื่นคำขอเปิดสกุลเงิน\n`/mycurrency` ข้อมูลสกุลเงิน สถิติ และสถานะสัญญา\n`/rate` อัตราแลกเปลี่ยนและแนวโน้ม\n`/convert` แปลงสกุลเงิน\n`/market` ภาวะตลาด\n`/situation` บันทึกสถานการณ์หรือประกาศ\n`/audit code` ตรวจสอบเหตุผลของการเปลี่ยนแปลง\n`/events` เหตุการณ์ล่าสุด · `/notify` การแจ้งเตือน" },
           { name: "ข้อมูลตลาดเชิงลึกและบริการผู้ใช้", value: "`/currencies` รายชื่อสกุลเงินพร้อมประเทศ · `/top` อันดับแข็งค่า/อ่อนค่า\n`/history` ประวัติและกราฟ · `/compare` เปรียบเทียบหลายสกุล · `/export` ไฟล์ CSV\n`/watchlist` รายการโปรด · `/alert` แจ้งเตือนราคา · `/whatif` จำลองมูลค่า\n`/phases` เฟสที่กำลังปรับ · `/news` ข่าวที่ใช้วิเคราะห์ · `/status` สถานะระบบ\n`/audit why` เหตุผลและที่มาของการเปลี่ยนแปลง · `/dispute submit` ยื่นข้อสงสัยหรืออุทธรณ์" },
-          { name: "ธนาคารโลกและการโจมตีค่าเงิน", value: "`/worldbank score` คะแนนพื้นฐานเศรษฐกิจ · `/worldbank report` คำแนะนำการลงทุนล่าสุด\n`/attack launch` โจมตีค่าเงินแบบพนัน (เจ้าของสกุลเงิน วางเดิมพันเศรษฐกิจตนเอง สำเร็จหรือเสียฟรี) · `/attack odds` `/attack history`\n`/history` ใส่ all เป็น true เพื่อดูกราฟตลอดกาล" },
+          { name: "ธนาคารโลก", value: "`/worldbank score` คะแนนพื้นฐานเศรษฐกิจ · `/worldbank report` คำแนะนำการลงทุนล่าสุด\n`/history` ใส่ all เป็น true เพื่อดูกราฟตลอดกาล" },
           { name: "ความร่วมมือระหว่างประเทศ", value: "`/coop propose` เสนอความร่วมมือ · `/coop list` ดูข้อเสนอ\nความร่วมมือมีผลต่อค่าเงินเมื่ออีกฝ่ายกดยอมรับเท่านั้น การประกาศสนับสนุนฝ่ายเดียวไม่ทำให้ค่าเงินเปลี่ยน" },
           { name: "ตลาดเทรดจำลอง AWB Exchange", value: "`/trade register` เปิดบัญชี · `/trade buy` `/trade sell` · `/trade portfolio` `/trade history` `/trade leaderboard`\n`/trade rules` กติกาและมาตรการกันโกง · `/trade close` ปิดบัญชี\nเจ้าของสกุลเงินเทรดได้แต่ไม่ใช่สกุลของตนเอง และรับกำไรเพียงส่วนแบ่ง การเทรดไม่กระทบอัตราแลกเปลี่ยน" },
           { name: "สัญญารับรองอัตราแลกเปลี่ยน", value: "ระบบส่งสัญญาทางข้อความส่วนตัว (DM) ผู้ใช้งานต้องกดยอมรับด้วยตนเอง การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์" },

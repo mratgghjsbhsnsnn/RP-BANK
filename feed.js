@@ -2,6 +2,7 @@
 //   rates   กระดานอัตราแลกเปลี่ยน (ข้อความเดียว แก้ไขสดทุกครั้งที่ค่าเงินขยับ ไม่ท่วมช่อง)
 //   market  ภาพรวมตลาดหลังจบรอบวิเคราะห์ (ตัวเลขล้วน: แข็งค่า/อ่อนค่า/ทรงตัว อันดับขึ้น-ลง เฟสที่กำลังปรับ)
 //   news    ข่าวสถานการณ์โลก (เฉพาะประเด็นจริงที่ AI สกัดได้ในรอบนั้น ไม่มีประเด็น = ไม่โพสต์)
+//   world   สรุปสถานการณ์โลกจากประเด็นข่าวชุดเดียวกัน แสดงแนวโน้มและประเทศที่ได้รับผล
 //   events  เหตุการณ์ (ระดับรัฐ / หลายประเทศ / ทุกประเทศ) และผลสรุป
 //   gold    ราคาทองคำ
 // ช่องที่ไม่ได้ตั้งค่าจะไม่ถูกส่ง (ยกเว้นระบบเดิม /announce: ยังรับ ภาพรวมตลาด และ เหตุการณ์ เพื่อให้ผู้ใช้เดิมใช้งานต่อได้)
@@ -14,7 +15,8 @@ import * as tickets from "./tickets.js";
 export const TOPICS = {
   rates:  { th: "กระดานอัตราแลกเปลี่ยน", about: "ตารางอัตราของทุกสกุลเงิน อัปเดตสด (ข้อความเดียว แก้ไขตลอด)" },
   market: { th: "ภาพรวมตลาด", about: "สรุปตัวเลขตลาดหลังจบรอบวิเคราะห์ทุกรอบ" },
-  news:   { th: "ข่าวสถานการณ์โลก", about: "ประเด็นและข่าวที่สกัดจากการโรลเพลย์ในแต่ละรอบ" },
+  news:   { th: "ข่าวสถานการณ์โลก", about: "ประเด็นข่าวและแนวโน้มที่สกัดจากการโรลเพลย์ในแต่ละรอบ" },
+  world:  { th: "สรุปสถานการณ์โลก", about: "สรุปแนวโน้มบวก/ลบจากประเด็นข่าวชุดเดียวกัน พร้อมประเทศที่ได้รับผลโดยตรงและทางอ้อม" },
   events: { th: "เหตุการณ์", about: "เหตุการณ์ระดับรัฐ หลายประเทศ ทุกประเทศ และผลสรุป" },
   gold:   { th: "ทองคำ", about: "ราคาทองคำตลาดโลกและแนวโน้ม" },
   log:    { th: "บันทึกระบบ (log)", about: "บันทึกการทำงานทุกอย่างของบอทแบบเดียวกับ log บน Render (ควรตั้งเป็นช่องที่เห็นเฉพาะผู้ดูแลระบบ)" },
@@ -146,6 +148,30 @@ export function newsEmbed(r, title) {
   return e;
 }
 
+// ================= สรุปสถานการณ์โลก (ใช้ประเด็นชุดเดียวกับ /news) =================
+export function worldEmbed(r, title) {
+  const issues = (r.issues || []).filter(x => x && x.headline);
+  if (!issues.length && !(r.world && String(r.world).trim())) return null;
+  const e = new EmbedBuilder().setColor(COL.blue).setTitle(`สรุปสถานการณ์โลก · ${title}`)
+    .setDescription(String(r.world || "รอบนี้ยังไม่มีประเด็นใหม่ที่ผ่านการตรวจสอบ").slice(0, 1800))
+    .setFooter({ text: "AWB · สรุปจากประเด็นข่าวชุดเดียวกับช่องข่าว" }).setTimestamp();
+  const groups = [
+    ["positive", "แนวโน้มบวก"],
+    ["negative", "แนวโน้มลบ"],
+    ["neutral", "ทิศทางไม่ชัดเจน"],
+  ];
+  for (const [direction, label] of groups) {
+    const list = issues.filter(x => (x.direction || "neutral") === direction).slice(0, 6);
+    if (!list.length) continue;
+    e.addFields({ name: `${label} (${issues.filter(x => (x.direction || "neutral") === direction).length})`,
+      value: list.map(x => {
+        const codes = [...new Set([...(x.affected || []), ...(x.related || [])].map(v => String(v).toUpperCase()))].slice(0, 6);
+        return `• **${String(x.headline).slice(0, 100)}**${codes.length ? ` · ${codes.join(", ")}` : ""}`;
+      }).join("\n").slice(0, 1000) });
+  }
+  return e;
+}
+
 // ================= ทองคำ =================
 export async function goldEmbed() {
   const [g] = await q("select rate from currencies where code='XAU'");
@@ -162,13 +188,28 @@ export async function goldEmbed() {
 // legacyEmbed = รายงานรวมแบบเดิม ใช้เมื่อยังไม่ได้ตั้งช่องหัวข้อใดเลย (ระบบเดิม /announce)
 export async function afterRun(r, title, legacyEmbed) {
   const sent = [];
+  if (!(await anyTopicConfigured())) {
+    if (legacyEmbed) await announce({ embeds: [legacyEmbed] });
+    return sent;
+  }
+  const publish = async (topic, build) => {
+    try {
+      if (!(await channelOf(topic))) return;
+      const payload = await build();
+      if (payload && await post(topic, payload)) sent.push(topic);
+    } catch (e) { console.error(`feed.afterRun(${topic}):`, e.message); }
+  };
+  await publish("market", async () => ({ embeds: [await marketEmbed(r, title)] }));
+  await publish("news", async () => { const n = newsEmbed(r, title); return n ? { embeds: [n] } : null; });
+  await publish("world", async () => { const w = worldEmbed(r, title); return w ? { embeds: [w] } : null; });
+  await publish("gold", async () => { const g = await goldEmbed(); return g ? { embeds: [g] } : null; });
   try {
-    if (!(await anyTopicConfigured())) { if (legacyEmbed) await announce({ embeds: [legacyEmbed] }); return sent; }
-    if (await channelOf("market")) { await post("market", { embeds: [await marketEmbed(r, title)] }); sent.push("market"); }
-    if (await channelOf("news")) { const n = newsEmbed(r, title); if (n) { await post("news", { embeds: [n] }); sent.push("news"); } }
-    if (await channelOf("gold")) { const g = await goldEmbed(); if (g) { await post("gold", { embeds: [g] }); sent.push("gold"); } }
-    if (await channelOf("rates")) { await refreshBoardNow().catch(e => console.error("board:", e.message)); sent.push("rates"); }
-  } catch (e) { console.error("feed.afterRun:", e.message); }
+    if (await channelOf("rates")) {
+      const result = await refreshBoardNow();
+      if (!result?.err) sent.push("rates");
+      else console.error("feed.afterRun(rates):", result.err);
+    }
+  } catch (e) { console.error("feed.afterRun(rates):", e.message); }
   return sent;
 }
 

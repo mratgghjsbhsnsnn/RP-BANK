@@ -103,23 +103,77 @@ const histPts = async (code, n = 30) =>
 // ลำดับความพยายาม: โมเดลหลักของ Groq -> โมเดลสำรองของ Groq (คีย์เดิม ไม่ต้องสมัครเพิ่ม) -> Gemini (ถ้ามี GEMINI_API_KEY) -> OpenRouter (ถ้ามี OPENROUTER_API_KEY)
 // ถ้าตัวใดล้ม (โควตาเต็ม 429, เซิร์ฟเวอร์ล่ม, ตอบ JSON ไม่ได้) ระบบข้ามไปตัวถัดไปทันที และจำไว้ว่าตัวไหนติดโควตาจะพักไม่เรียกซ้ำจนกว่าจะพ้นเวลา
 // ตัวแปรที่ตั้งเองได้ (ไม่บังคับ): GROQ_MODELS (คั่นด้วยจุลภาค), GEMINI_API_KEY, GEMINI_MODEL, OPENROUTER_API_KEY, OPENROUTER_MODEL
-const GROQ_MODELS = (E.GROQ_MODELS || "openai/gpt-oss-20b,openai/gpt-oss-120b,llama-3.3-70b-versatile").split(",").map(x => x.trim()).filter(Boolean);
+const GROQ_MODELS = (E.GROQ_MODELS || "openai/gpt-oss-20b,qwen/qwen3.8-27b,openai/gpt-oss-120b").split(",").map(x => x.trim()).filter(Boolean);
 const cooldown = new Map();                       // ชื่อตัวให้บริการ -> เวลา (ms) ที่กลับมาใช้ได้
 export const aiState = { last: null, lastAt: 0, failures: [] };
 
-const parseJSON = raw => JSON.parse(String(raw).replace(/^[`\s]*(json)?/i, "").replace(/[`\s]+$/, ""));
+// แยก JSON object/array ตัวแรกจากคำตอบที่มี Markdown fence หรือข้อความเกริ่นนำ
+function parseJSON(raw) {
+  const text = String(raw ?? "").replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
+  try { return JSON.parse(text); } catch { /* พยายามแยก JSON ที่ฝังอยู่ในข้อความ */ }
+  const start = text.search(/[\[{]/);
+  if (start < 0) throw new Error("AI ไม่ได้ส่ง JSON กลับมา");
+  const stack = [];
+  let quoted = false, escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') quoted = false;
+      continue;
+    }
+    if (ch === '"') { quoted = true; continue; }
+    if (ch === "{" || ch === "[") stack.push(ch);
+    else if (ch === "}" || ch === "]") {
+      const open = stack.pop();
+      if ((ch === "}" && open !== "{") || (ch === "]" && open !== "[")) throw new Error("โครงสร้าง JSON ไม่ถูกต้อง");
+      if (!stack.length) return JSON.parse(text.slice(start, i + 1));
+    }
+  }
+  throw new Error("JSON จาก AI ไม่สมบูรณ์หรือถูกตัดท้าย");
+}
+
+function durationMs(value) {
+  if (value == null || value === "") return 0;
+  const raw = String(value).trim();
+  if (/^\d+(?:\.\d+)?$/.test(raw)) return Number(raw) * 1000;
+  let total = 0;
+  for (const m of raw.matchAll(/(\d+(?:\.\d+)?)\s*(d|h|m|s)/gi)) {
+    const unit = m[2].toLowerCase();
+    total += Number(m[1]) * ({ d: 86400, h: 3600, m: 60, s: 1 }[unit]) * 1000;
+  }
+  return total;
+}
+
 async function post(url, headers, body) {
   const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
   let j = null; try { j = await r.json(); } catch { /* ไม่ใช่ JSON */ }
-  if (!r.ok) { const e = new Error(`HTTP ${r.status} ${JSON.stringify(j?.error || j || "").slice(0, 200)}`); e.status = r.status; e.retryAfter = Number(r.headers.get("retry-after")) || 0; throw e; }
+  if (!r.ok) {
+    const message = j?.error?.message || j?.message || JSON.stringify(j?.error || j || "");
+    const failed = j?.error?.failed_generation || j?.failed_generation;
+    const e = new Error(`HTTP ${r.status} ${String(message).slice(0, 260)}${failed ? ` · failed_generation: ${String(failed).slice(0, 180)}` : ""}`);
+    e.status = r.status;
+    e.retryAfterMs = Math.max(durationMs(r.headers.get("retry-after")), durationMs(r.headers.get("x-ratelimit-reset-tokens")), durationMs(r.headers.get("x-ratelimit-reset-requests")));
+    throw e;
+  }
   return j;
 }
-// deep = โหมดคิดลึก (ใช้กับขั้นวิเคราะห์หลัก): gpt-oss ใช้ reasoning_effort สูงสุด, Gemini ใช้งบการคิด, ตัวอื่นเพิ่มความยาวคำตอบ
+
+// ลดงบ reasoning และ output ให้เหมาะกับ TPM ของแผนที่มี rate limit ต่ำ
 const openaiStyle = (url, key, model, extra = {}) => async (prompt, json, deep) => {
-  const j = await post(url, { Authorization: `Bearer ${key}` }, { model, messages: [{ role: "user", content: prompt }], max_tokens: deep ? 16384 : 8192, ...(json ? { response_format: { type: "json_object" } } : {}),
-    ...(deep && /gpt-oss/.test(model) ? { reasoning_effort: "high" } : {}), ...extra });
+  const reasoningModel = /(?:gpt-oss|qwen3\.8)/i.test(model);
+  const j = await post(url, { Authorization: `Bearer ${key}` }, {
+    model,
+    messages: [{ role: "user", content: prompt }],
+    max_tokens: deep ? 8192 : 4096,
+    ...(json ? { response_format: { type: "json_object" } } : {}),
+    ...(deep && reasoningModel ? { reasoning_effort: "medium", reasoning_format: "hidden" } : {}),
+    ...extra
+  });
   return j.choices?.[0]?.message?.content;
 };
+
 function providers() {
   const list = [];
   if (E.GROQ_API_KEY) for (const m of GROQ_MODELS) list.push({ name: `groq:${m}`, call: openaiStyle("https://api.groq.com/openai/v1/chat/completions", E.GROQ_API_KEY, m) });
@@ -127,7 +181,7 @@ function providers() {
     const m = E.GEMINI_MODEL || "gemini-2.5-flash";
     list.push({ name: `gemini:${m}`, call: async (prompt, json, deep) => {
       const j = await post(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { "x-goog-api-key": E.GEMINI_API_KEY },
-        { contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { maxOutputTokens: deep ? 16384 : 8192, ...(deep ? { thinkingConfig: { thinkingBudget: 8192 } } : {}), ...(json ? { responseMimeType: "application/json" } : {}) } });
+        { contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { maxOutputTokens: deep ? 8192 : 4096, ...(deep ? { thinkingConfig: { thinkingBudget: 4096 } } : {}), ...(json ? { responseMimeType: "application/json" } : {}) } });
       return j.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("");
     } });
   }
@@ -142,29 +196,54 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
   const errs = [];
   const all = providers();
   if (!all.length) throw new Error("ไม่พบคีย์ AI: ตั้งค่า GROQ_API_KEY (หรือ GEMINI_API_KEY / OPENROUTER_API_KEY)");
-  // รอบแรกข้ามตัวที่กำลังพักโควตา ถ้าไม่เหลือตัวไหนเลยให้ลองทั้งหมดอีกครั้ง
   const now = () => Date.now();
-  let order = all.filter(p => (cooldown.get(p.name) || 0) <= now());
-  if (!order.length) order = all;
+  const order = all.filter(p => (cooldown.get(p.name) || 0) <= now());
+  if (!order.length) {
+    const next = Math.min(...all.map(p => cooldown.get(p.name) || now()));
+    throw new Error(`AI ทุกตัวอยู่ในช่วงพักจาก rate limit อีกประมาณ ${Math.max(1, Math.ceil((next - now()) / 1000))} วินาที`);
+  }
+
   for (const p of order) {
     for (let t = 0; t < 2; t++) {
       try {
-        const raw = await p.call(prompt, json, !!opts.deep);
+        let raw;
+        try {
+          raw = await p.call(prompt, json, !!opts.deep);
+        } catch (e) {
+          // GPT-OSS บางรอบปฏิเสธการบังคับ JSON mode; ให้ลองข้อความปกติที่ยังมีคำสั่ง JSON ใน prompt
+          if (json && e.status === 400 && /json|validat|failed_generation/i.test(e.message)) {
+            errs.push(`${p.name}: JSON mode rejected, retrying without response_format`);
+            raw = await p.call(prompt, false, !!opts.deep);
+          } else throw e;
+        }
         if (!raw) throw new Error("ไม่พบข้อความตอบกลับ");
-        const out = json ? parseJSON(raw) : String(raw).trim();
+        let out;
+        try { out = json ? parseJSON(raw) : String(raw).trim(); }
+        catch (parseErr) {
+          if (!json) throw parseErr;
+          // หาก JSON mode ส่งโครงสร้างไม่ครบ ให้ขอคำตอบใหม่แบบ plain output หนึ่งครั้ง
+          const raw2 = await p.call(prompt, false, !!opts.deep);
+          if (!raw2) throw parseErr;
+          out = parseJSON(raw2);
+        }
         if (aiState.last && aiState.last !== p.name) console.log(`AI: ใช้ ${p.name} (ตัวก่อนหน้า ${aiState.last} ใช้ไม่ได้)`);
-        aiState.last = p.name; aiState.lastAt = now();
+        aiState.last = p.name; aiState.lastAt = now(); aiState.failures = [];
         return out;
       } catch (e) {
-        errs.push(`${p.name}: ${String(e.message).slice(0, 140)}`);
-        if (e.status === 429 || e.status === 413) { cooldown.set(p.name, now() + Math.min(Math.max((e.retryAfter || 60) * 1000, 30000), 15 * 60000)); break; }     // โควตาเต็ม: ไปตัวถัดไปทันที
-        if (e.status === 401 || e.status === 403 || e.status === 404) { cooldown.set(p.name, now() + 60 * 60000); break; }     // คีย์ผิด/ไม่มีสิทธิ์/ไม่มีโมเดล: พักนาน
-        if (t === 0) await sleep(3000);                  // ข้อผิดพลาดชั่วคราว ลองซ้ำหนึ่งครั้งก่อนข้าม
+        errs.push(`${p.name}: ${String(e.message).slice(0, 180)}`);
+        if (e.status === 429 || e.status === 413) {
+          const wait = Math.min(Math.max(e.retryAfterMs || 60000, 30000), 24 * 60 * 60000);
+          cooldown.set(p.name, now() + wait);
+          break;
+        }
+        if (e.status === 401 || e.status === 403 || e.status === 404) { cooldown.set(p.name, now() + 60 * 60000); break; }
+        if (e.status === 400 && /json|validat|failed_generation/i.test(e.message)) { cooldown.set(p.name, now() + 30000); break; }
+        if (t === 0) await sleep(2500);
       }
     }
   }
-  aiState.failures = errs.slice(-6);
-  throw new Error("AI ใช้งานไม่ได้ทุกตัว: " + errs.slice(-4).join(" | "));
+  aiState.failures = errs.slice(-8);
+  throw new Error("AI ใช้งานไม่ได้ทุกตัว: " + errs.slice(-5).join(" | "));
 }
 
 const promptIssues = (world, prev, catalog, roster, story, react) => `คุณคือนักวิเคราะห์ข่าวเศรษฐกิจ การเมือง การค้า และความขัดแย้งของโลกโรลเพลย์สมมติ งานนี้คือ "สกัดประเด็น" จากข้อมูลที่ระบบรวบรวม (ยังไม่ต้องกำหนดอัตราแลกเปลี่ยน) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
