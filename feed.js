@@ -7,7 +7,7 @@
 //   gold    ราคาทองคำ
 // ช่องที่ไม่ได้ตั้งค่าจะไม่ถูกส่ง (ยกเว้นระบบเดิม /announce: ยังรับ ภาพรวมตลาด และ เหตุการณ์ เพื่อให้ผู้ใช้เดิมใช้งานต่อได้)
 import { SlashCommandBuilder, EmbedBuilder, ChannelType, PermissionFlagsBits } from "discord.js";
-import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, barURL, lineURL, histPts, SRC_TH, announce } from "./lib.js";
+import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, barURL, lineURL, histPts, SRC_TH, announce, liteMode } from "./lib.js";
 import * as phases from "./phases.js";
 import { stressIndex } from "./gold.js";
 import * as tickets from "./tickets.js";
@@ -22,6 +22,10 @@ export const TOPICS = {
   log:    { th: "บันทึกระบบ (log)", about: "บันทึกการทำงานทุกอย่างของบอทแบบเดียวกับ log บน Render (ควรตั้งเป็นช่องที่เห็นเฉพาะผู้ดูแลระบบ)" },
   tickets: { th: "แผงเปิด Ticket", about: "ช่องข้อความสำหรับแสดงปุ่มเปิด Ticket 2 ประเภท" },
   ticket_category: { th: "หมวดหมู่ Ticket", about: "หมวดหมู่ Discord ที่ใช้เก็บห้อง Ticket ส่วนตัว (ตั้งสิทธิ์ทีมงานที่หมวดหมู่นี้)" },
+  ticket_ping_role: { th: "Role ที่ถูกแท็กใน Ticket", about: "Role ที่จะถูกแท็กเมื่อมีการเปิด Ticket (ไม่ตั้งก็ได้)" },
+  ticket_ping_user: { th: "ผู้ใช้ที่ถูกแท็กใน Ticket", about: "ผู้ใช้ที่จะถูกแท็กเมื่อมีการเปิด Ticket (ไม่ตั้งก็ได้)" },
+  ticket_access_role: { th: "Role ที่เข้า Ticket ได้", about: "Role เพิ่มเติมที่มองเห็นและตอบในทุก Ticket ได้ (ไม่ตั้งก็ได้)" },
+  ticket_access_user: { th: "ผู้ใช้ที่เข้า Ticket ได้", about: "ผู้ใช้เพิ่มเติมที่มองเห็นและตอบในทุก Ticket ได้ (ไม่ตั้งก็ได้)" },
 };
 const LEGACY_TOPICS = new Set(["market", "events"]);        // หัวข้อที่ระบบเดิม (/announce) เคยรับ
 
@@ -47,11 +51,17 @@ export async function post(topic, payload) {
 const KIND_TH = { rp: "สกุลเงินโลกโรลเพลย์", union: "สกุลเงินรวม", real: "สกุลเงินจริง", gold: "ทองคำ" };
 let boardTimer = null, boardBusy = false, boardAgain = false;
 
+// ค่าเมื่อ 24 ชั่วโมงก่อนเปลี่ยนช้า จึงแคชไว้ 10 นาที (เดิมค้นประวัติทุกสกุลทุกครั้งที่วาดกระดาน ซึ่งเป็นตัวกินโควตาอ่าน D1 หลัก)
+let d1Cache = { t: 0, m: new Map() };
 async function boardData() {
-  const cs = await q(`select c.code,c.name,c.country,coalesce(c.kind,'rp') as kind,c.rate,c.locked,
-    coalesce((select h.rate from rate_history h where h.code=c.code and h.created_at<=datetime('now','-1 day') order by h.id desc limit 1),
-             (select h.rate from rate_history h where h.code=c.code order by h.id asc limit 1)) as d1
-    from currencies c where c.code!='USD' order by c.code`);
+  const cs = await q("select c.code,c.name,c.country,coalesce(c.kind,'rp') as kind,c.rate,c.locked from currencies c where c.code!='USD' order by c.code");
+  if (d1Cache.t < Date.now()) {
+    const rows = await q(`select c.code,
+      coalesce((select h.rate from rate_history h where h.code=c.code and h.created_at<=datetime('now','-1 day') order by h.id desc limit 1),
+               (select h.rate from rate_history h where h.code=c.code order by h.id asc limit 1)) as d1 from currencies c where c.code!='USD'`);
+    d1Cache = { t: Date.now() + 600000, m: new Map(rows.map(r => [r.code, r.d1])) };
+  }
+  for (const c of cs) c.d1 = d1Cache.m.get(c.code) ?? c.rate;
   const pend = await phases.pendingMap();
   return { cs, pend };
 }
@@ -105,7 +115,7 @@ export function refreshBoard(now = false) {
     try { await renderBoard(); } catch (e) { console.error("rates board:", e.message); }
     boardBusy = false;
     if (boardAgain) { boardAgain = false; refreshBoard(); }
-  }, now ? 0 : 45000);
+  }, now ? 0 : liteMode() ? 180000 : 45000);
 }
 export const refreshBoardNow = async () => { boardBusy = true; try { return await renderBoard(); } finally { boardBusy = false; } };
 
@@ -118,13 +128,18 @@ export async function marketEmbed(r, title) {
   const tot = await q("select coalesce(kind,'rp') as kind,count(*) as n from currencies where code!='USD' group by 1");
   const quiet = !(r.issues || []).length && !up.length && !dn.length && !zero.length;
   const e = new EmbedBuilder().setColor(quiet ? COL.gray : avg >= 0 ? COL.up : COL.down).setTitle(`ภาพรวมตลาดสกุลเงิน · ${title}`)
-    .setDescription(quiet ? `วิเคราะห์รอบที่ **${r.run.id}** เรียบร้อยแล้ว ประเมิน **${r.n}** สกุลเงิน\nไม่พบเหตุการณ์ใหม่ในรอบนี้ อัตราแลกเปลี่ยนทรงตัว` : `รอบวิเคราะห์ที่ **${r.run.id}** · ประเมิน **${r.n}** สกุลเงิน\nแข็งค่า **${up.length}** · อ่อนค่า **${dn.length}** · ทรงตัว **${flat}** · สูญเสียมูลค่า **${zero.length}**\nเปลี่ยนแปลงเฉลี่ยตามเป้าหมายของรอบ **${sgn(avg)}**`);
+    .setDescription((quiet ? `วิเคราะห์รอบที่ **${r.run.id}** เรียบร้อยแล้ว ประเมิน **${r.n}** สกุลเงิน\nไม่พบเหตุการณ์ใหม่ในรอบนี้ อัตราแลกเปลี่ยนทรงตัว` : `รอบวิเคราะห์ที่ **${r.run.id}** · ประเมิน **${r.n}** สกุลเงิน\nแข็งค่า **${up.length}** · อ่อนค่า **${dn.length}** · ทรงตัว **${flat}** · สูญเสียมูลค่า **${zero.length}**\nเปลี่ยนแปลงเฉลี่ยตามเป้าหมายของรอบ **${sgn(avg)}**`) + (r.coverage ? `\nสกุลเงิน RP: วิเคราะห์ ${r.coverage.eligible}/${r.coverage.total} · ล็อก ${r.coverage.locked} · มูลค่าเป็นศูนย์ ${r.coverage.zero}\nสกุลเงินรวม: วิเคราะห์ ${r.coverage.unionEligible}/${r.coverage.unionTotal} · ล็อก ${r.coverage.unionLocked} · มูลค่าเป็นศูนย์ ${r.coverage.unionZero} · ทองคำ ${r.coverage.goldTotal} (แยกคำนวณ)` : ""));
   const line = x => `**${x.code}** ${sgn(x.p)} → เป้าหมาย ${x.n > 0 ? fmt(x.n) + " USD" : "0"}${pend.get(x.code) ? ` · กำลังปรับ ${pend.get(x.code).total - pend.get(x.code).left}/${pend.get(x.code).total} เฟส` : ""}`;
   const gain = [...up].sort((a, b) => b.p - a.p).slice(0, 5), lose = [...dn, ...zero].sort((a, b) => a.p - b.p).slice(0, 5);
   if (gain.length) e.addFields({ name: "แข็งค่าสูงสุด", value: gain.map(line).join("\n").slice(0, 1000) });
   if (lose.length) e.addFields({ name: "อ่อนค่าสูงสุด", value: lose.map(line).join("\n").slice(0, 1000) });
   e.addFields({ name: "เฟสที่กำลังทยอยปรับ", value: pend.size ? `${pend.size} สกุลเงิน (ค่าจะขยับต่อเนื่องภายในไม่กี่ชั่วโมง ดูสดได้ที่กระดานอัตรา)` : "ไม่มี", inline: true },
     { name: "สกุลเงินในระบบ", value: tot.map(t => `${KIND_TH[t.kind] || t.kind} ${t.n}`).join("\n").slice(0, 300), inline: true });
+  const linked = (r.impactLinks || []).filter(x => x.currencies?.length).slice(0, 5).map(x => {
+    const codes = x.currencies.slice(0, 6).map(c => c.status === "evaluated" ? `${c.code} ${sgn(c.change_pct)}` : `${c.code} (${c.status === "locked" ? "ล็อก" : c.status === "zero" ? "ศูนย์" : c.status === "not_found" ? "ไม่พบ" : "ไม่ได้ประเมิน"})`);
+    return `• ${String(x.headline).slice(0, 75)}\n  ${codes.join(" · ")}`;
+  });
+  if (linked.length) e.addFields({ name: "ผลกระทบจากข่าวที่เชื่อมกับค่าเงิน", value: linked.join("\n").slice(0, 1000) });
   const top = [...ch].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.05).slice(0, 12);
   if (top.length) e.setImage(barURL(top.map(x => x.code), top.map(x => +Math.max(x.p, -100).toFixed(2))));
   e.setFooter({ text: `AWB · ตรวจสอบละเอียดด้วย /audit run id:${r.run.id}` }).setTimestamp();
@@ -134,17 +149,42 @@ export async function marketEmbed(r, title) {
 // ================= ข่าวสถานการณ์โลก =================
 const KIND_NEWS = { coup: "รัฐประหาร", war: "สงคราม", sanction: "คว่ำบาตร", trade: "การค้า", policy: "นโยบาย", crisis: "วิกฤต", disaster: "ภัยพิบัติ", finance: "การเงิน", politics: "การเมือง", other: "อื่นๆ" };
 const DIR_TH = { positive: "เป็นบวกต่อค่าเงิน", negative: "เป็นลบต่อค่าเงิน", neutral: "ทิศทางไม่ชัดเจน" };
+function impactLine(r, issue) {
+  const row = (r.impactLinks || []).find(x => Number(x.i) === Number(issue.i));
+  if (!row?.currencies?.length) return "";
+  const statusText = { locked: "ไม่ปรับ (ล็อก)", zero: "ไม่ปรับ (มูลค่าเป็นศูนย์)", not_rp: "ไม่ใช่สกุลเงิน RP/สหภาพ", not_found: "ไม่พบในระบบ", not_evaluated: "ยังไม่มีผลประเมินในรอบนี้" };
+  return row.currencies.map(x => {
+    const rel = x.link === "direct" ? "ตรง" : "อ้อม";
+    let result = x.status === "evaluated" && Number.isFinite(x.change_pct) ? `สุทธิ ${sgn(x.change_pct)} · เป้าหมาย ${fmt(x.target_rate)} USD` : (statusText[x.status] || "ไม่ทราบสถานะ");
+    if (x.status === "evaluated" && issue.direction === "positive" && Number(x.change_pct) <= 0.05) result += " · ข่าวบวกถูกปัจจัยอื่นหักล้าง";
+    if (x.status === "evaluated" && issue.direction === "negative" && Number(x.change_pct) >= -0.05) result += " · ข่าวลบถูกปัจจัยอื่นหักล้าง";
+    return `${x.code} ${result} (${rel})`;
+  }).join(" · ").slice(0, 700);
+}
 export function newsEmbed(r, title) {
   const issues = (r.issues || []).filter(x => x.headline);
   if (!issues.length && !(r.world && r.world.trim())) return null;                       // ไม่มีข่าวจริง = ไม่โพสต์
   const e = new EmbedBuilder().setColor(COL.blue).setTitle(`ข่าวสถานการณ์โลก · ${title}`).setTimestamp().setFooter({ text: "AWB · สกัดจากข้อความโรลเพลย์ที่ระบบอ่านในรอบนี้" });
   if (r.world) e.setDescription(String(r.world).slice(0, 1500));
+  // Discord จำกัดข้อความรวมต่อ Embed ไว้ที่ 6,000 ตัวอักษร: กันกรณีข่าวหลายประเด็นทำให้โพสต์ล้มเหลวทั้งชุด
+  let budget = Math.max(0, 5100 - String(r.world || "").slice(0, 1500).length);
+  let shown = 0;
   for (const x of issues.slice(0, 8)) {
-    const aff = [...(x.affected || []), ...(x.related || [])].slice(0, 8).join(", ");
-    e.addFields({ name: `${KIND_NEWS[x.kind] || "ประเด็น"} · ${String(x.headline).slice(0, 80)}`.slice(0, 250),
-      value: `${String(x.detail || "").slice(0, 300)}\nผู้ให้ข้อมูล: ${SRC_TH[x.src] || x.src || "-"}${x.by ? ` (${String(x.by).slice(0, 30)})` : ""}${aff ? `\nสกุลเงินที่เกี่ยวข้อง: ${aff}` : ""}${DIR_TH[x.direction] ? `\nแนวโน้ม: ${DIR_TH[x.direction]}` : ""}`.slice(0, 1000) });
+    const direct = [...new Set((x.affected || []).map(v => String(v).toUpperCase()))].slice(0, 8).join(", ");
+    const indirect = [...new Set((x.related || []).map(v => String(v).toUpperCase()))].slice(0, 8).join(", ");
+    const movement = impactLine(r, x);
+    const name = `${KIND_NEWS[x.kind] || "ประเด็น"} · ${String(x.headline).slice(0, 80)}`.slice(0, 250);
+    const fullValue = `${String(x.detail || "").slice(0, 300)}\nผู้ให้ข้อมูล: ${SRC_TH[x.src] || x.src || "-"}${x.by ? ` (${String(x.by).slice(0, 30)})` : ""}${direct ? `\nผลโดยตรง: ${direct}` : ""}${indirect ? `\nผลทางอ้อม: ${indirect}` : ""}${DIR_TH[x.direction] ? `\nแนวโน้มข่าว: ${DIR_TH[x.direction]}` : ""}${movement ? `\nผลสุทธิของค่าเงินในรอบนี้: ${movement}` : ""}`;
+    const available = Math.min(1000, budget - name.length - 20);
+    if (available < 80) break;
+    const value = fullValue.length > available ? fullValue.slice(0, available - 1) + "…" : fullValue;
+    e.addFields({ name, value });
+    budget -= name.length + value.length + 20; shown++;
   }
-  if (issues.length > 8) e.addFields({ name: "ประเด็นอื่น", value: issues.slice(8).map(x => String(x.headline).slice(0, 50)).join(" · ").slice(0, 900) });
+  if (issues.length > shown && budget > 100) {
+    const rest = issues.slice(shown).map(x => String(x.headline).slice(0, 50)).join(" · ").slice(0, Math.min(900, budget - 30));
+    if (rest) e.addFields({ name: `ประเด็นอื่น (${issues.length - shown})`, value: rest });
+  }
   return e;
 }
 
@@ -218,7 +258,9 @@ const topicChoices = Object.entries(TOPICS).map(([v, t]) => ({ name: `${v} · ${
 export const commands = [
   new SlashCommandBuilder().setName("autochannel").setDescription("ตั้งค่าช่องอัตโนมัติแยกตามหัวข้อ (ผู้ดูแลระบบ)").setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addSubcommand(s => s.setName("set").setDescription("กำหนดช่องของหัวข้อ").addStringOption(o => o.setName("topic").setDescription("หัวข้อ").setRequired(true).addChoices(...topicChoices))
-      .addChannelOption(o => o.setName("channel").setDescription("ช่องหรือหมวดหมู่ที่จะใช้").setRequired(true).addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildCategory)))
+      .addChannelOption(o => o.setName("channel").setDescription("ช่องหรือหมวดหมู่ที่จะใช้ (ใช้กับหัวข้อช่อง)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildCategory))
+      .addRoleOption(o => o.setName("role").setDescription("Role ที่จะกำหนด (ใช้กับหัวข้อ Ticket แบบ Role)"))
+      .addUserOption(o => o.setName("user").setDescription("ผู้ใช้ที่จะกำหนด (ใช้กับหัวข้อ Ticket แบบผู้ใช้)")) )
     .addSubcommand(s => s.setName("clear").setDescription("ยกเลิกช่องของหัวข้อ").addStringOption(o => o.setName("topic").setDescription("หัวข้อ").setRequired(true).addChoices(...topicChoices)))
     .addSubcommand(s => s.setName("list").setDescription("แสดงช่องที่ตั้งไว้ทั้งหมด"))
     .addSubcommand(s => s.setName("refresh").setDescription("สร้าง/อัปเดตกระดานอัตราแลกเปลี่ยนทันที")),
@@ -242,7 +284,12 @@ export async function handle(i, say) {
   if (i.commandName !== "autochannel") return false;
   const sub = i.options.getSubcommand();
   if (sub === "list") {
-    const rows = await Promise.all(Object.entries(TOPICS).map(async ([k, t]) => { const id = await channelOf(k); return `**${k}** · ${t.th}: ${id ? `<#${id}>` : "ยังไม่ได้ตั้ง"}\n   ${t.about}`; }));
+    const rows = await Promise.all(Object.entries(TOPICS).map(async ([k, t]) => {
+      const id = await channelOf(k);
+      const isRole = k.endsWith("_role"), isUser = k.endsWith("_user");
+      const display = !id ? "ยังไม่ได้ตั้ง" : isRole ? `<@&${id}>` : isUser ? `<@${id}>` : k === "ticket_category" ? `<#${id}> (หมวดหมู่)` : `<#${id}>`;
+      return `**${k}** · ${t.th}: ${display}\n   ${t.about}`;
+    }));
     const legacy = await getMeta("announce");
     return say(`${rows.join("\n")}\n\nช่องประกาศแบบเดิม (/announce): ${legacy ? `<#${legacy}>` : "ยังไม่ได้ตั้ง"}${legacy ? "\nช่องนี้รับเฉพาะ ภาพรวมตลาด และ เหตุการณ์ ของหัวข้อที่ยังไม่ได้ตั้งช่อง" : ""}`);
   }
@@ -256,9 +303,20 @@ export async function handle(i, say) {
     if (topic === "tickets") await tickets.removePanel().catch(e => console.error("ticket.removePanel:", e.message));
     await q("delete from meta where k=?", ["ch:" + topic]);
     if (topic === "rates") await q("delete from meta where k='board:rates'");
-    return say(`ยกเลิกการตั้งค่า${TOPICS[topic].th}เรียบร้อยแล้ว`);
+    return say(`ล้างการตั้งค่า${TOPICS[topic].th}เรียบร้อยแล้ว`);
+  }
+  if (["ticket_ping_role", "ticket_ping_user", "ticket_access_role", "ticket_access_user"].includes(topic)) {
+    const isRole = topic.endsWith("_role");
+    const role = i.options.getRole("role");
+    const user = i.options.getUser("user");
+    const selectedId = isRole ? role?.id : user?.id;
+    if (!selectedId) return say(isRole ? "กรุณาเลือก Role ในช่อง role" : "กรุณาเลือกผู้ใช้ในช่อง user");
+    await setMeta("ch:" + topic, selectedId);
+    const action = topic.startsWith("ticket_ping") ? "จะถูกแท็กเมื่อเปิด Ticket" : "จะได้รับสิทธิ์เข้าถึงทุกห้อง Ticket";
+    return say(`ตั้งค่า ${TOPICS[topic].th} เป็น ${isRole ? `<@&${selectedId}>` : `<@${selectedId}>`} แล้ว · ${action}`);
   }
   const selected = i.options.getChannel("channel");
+  if (!selected) return say("กรุณาเลือก channel สำหรับหัวข้อนี้");
   const ch = await i.guild.channels.fetch(selected.id).catch(() => null);
   if (!ch) return say("ไม่พบช่องหรือหมวดหมู่ที่เลือก กรุณาลองใหม่");
   if (topic === "ticket_category") {

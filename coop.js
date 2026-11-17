@@ -7,6 +7,8 @@ import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, But
 import { ctx, q, sq, getMeta, dm, COL, foot, fmt, sgn, dir, unix, sqlTime, OFFER_HOURS, KIND_BASE } from "./lib.js";
 import * as phases from "./phases.js";
 import * as feed from "./feed.js";
+import { pairBlock } from "./contract.js";
+import { regionFactor } from "./lib.js";
 
 const U = x => String(x || "").toUpperCase();
 const row = (...b) => new ActionRowBuilder().addComponents(...b);
@@ -41,6 +43,8 @@ async function sendOffer(p) {
 // สร้างข้อเสนอ (ใช้ทั้งจากการวิเคราะห์และคำสั่ง) คืน id หรือ null ถ้าซ้ำ/ไม่มีเจ้าของ
 async function create({ kind, title, detail, proposer, target, impT, impP, source, runId }) {
   const tg = await owned(target); if (!tg) return null;
+  if (await pairBlock(U(proposer), tg.code)) return null;                 // ทั้งสองฝ่ายต้องยอมรับสัญญาฉบับปัจจุบัน
+  { const rf = 0.55 + 0.45 * regionFactor([U(proposer)], tg.code); impT = impT * rf; impP = impP * rf; }   // ข้ามภูมิภาค ผลของความร่วมมือต่อค่าเงินลดลง
   const [dup] = await q("select id from coop_proposals where proposer_code=? and target_code=? and status='pending' and created_at>=datetime('now','-7 day') limit 1", [U(proposer), tg.code]);
   if (dup) return null;
   await q("insert into coop_proposals (kind,title,detail,proposer_code,target_code,target_owner,impact_proposer,impact_target,source,run_id,expires_at) values (?,?,?,?,?,?,?,?,?,?,?)",
@@ -149,6 +153,7 @@ export async function handle(i, say) {
   const target = U(i.options.getString("target")), k = KIND_CHOICES[i.options.getString("kind")], m = MAG[i.options.getString("size") || "moderate"];
   if (target === mine.code) return say("ไม่สามารถเสนอความร่วมมือกับสกุลเงินของตนเองได้");
   const tg = await owned(target); if (!tg) return say("ไม่พบประเทศปลายทาง หรือประเทศนั้นยังไม่มีเจ้าของ/ถูกล็อก");
+  { const pb = await pairBlock(mine.code, tg.code); if (pb) return say(pb); }
   const [pend] = await q("select count(*) as n from coop_proposals where proposer_code=? and status='pending'", [mine.code]);
   if (pend.n >= 3) return say("ท่านมีข้อเสนอที่รอตอบรับอยู่ 3 รายการแล้ว กรุณารอผลก่อน");
   const id = await create({ kind: k[1], title: `${k[0]}ระหว่าง ${mine.code} และ ${tg.code}`, detail: i.options.getString("detail"), proposer: mine.code, target: tg.code, impT: k[3] * m, impP: k[2] * m, source: "command" });

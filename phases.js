@@ -27,9 +27,11 @@ export async function tick() {
   const done = [];
   try {
     // เฟสที่ถึงกำหนดและเป็นเฟสแรกสุดที่ค้างของสกุลเงินนั้น (หนึ่งเฟสต่อสกุลต่อรอบ)
-    const due = await q(`select p.* from rate_phases p where p.status='pending' and p.due_at<=datetime('now')
-      and not exists (select 1 from rate_phases o where o.code=p.code and o.status in ('pending','applying') and (o.due_at<p.due_at or (o.due_at=p.due_at and o.id<p.id)))
-      order by p.due_at,p.id limit 300`);
+    // ประหยัดโควตา D1: ดึงเฟสที่ถึงกำหนดทั้งหมดด้วยดัชนี (status,due_at) แล้วเลือกเฟสแรกสุดต่อสกุลเงินในหน่วยความจำ
+    // (เดิมใช้ not exists ซ้อนต่อแถว ซึ่งสแกนเฟสค้างซ้ำทุกแถวทุกนาที) · เฟสที่ค้างของสกุลเดียวกันที่ยังไม่ถึงกำหนดไม่มีทางมาก่อนเฟสที่ถึงกำหนดแล้ว
+    const dueAll = await q(`select * from rate_phases where status='pending' and due_at<=datetime('now') order by due_at,id limit 600`);
+    const seen = new Set(), due = [];
+    for (const r of dueAll) { if (seen.has(r.code)) continue; seen.add(r.code); due.push(r); if (due.length >= 300) break; }
     for (const p of due) {
       const claim = await q("update rate_phases set status='applying' where id=? and status='pending' returning id", [p.id]);
       if (!claim.length) continue;

@@ -13,6 +13,7 @@
 //  7. ตรวจจับความผิดปกติอัตโนมัติหลังทุกรอบวิเคราะห์ (ซื้อ/ขายก่อนค่าเงินขยับแรง, หลายคนซื้อพร้อมกัน, กำไรกระจุกสกุลเดียว) แล้วพักบัญชีเพื่อตรวจสอบ
 //  8. อายุบัญชี Discord และระยะเวลาอยู่ในเซิร์ฟเวอร์ขั้นต่ำ กันบัญชีสร้างใหม่เพื่อโกง
 // ข้อจำกัดที่ยอมรับ: ไม่มีระบบใดกันการที่เจ้าของใช้ "บัญชี Discord อื่น" ได้ 100% จึงมีข้อ 7 และเครื่องมือผู้ดูแล /tradeadmin
+import { isCodeSigned } from "./contract.js";
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } from "discord.js";
 import { q, sq, dm, getMeta, COL, foot, fmt, pct, sgn, unix, ADMIN, E } from "./lib.js";
 
@@ -101,6 +102,7 @@ const ageMs = s => Date.now() - new Date(String(s).replace(" ", "T") + "Z").getT
 async function freezeReason(c) {
   if (c.kind !== "rp") return "ตลาดนี้เปิดเทรดเฉพาะสกุลเงินในโลกโรลเพลย์";
   if (c.locked) return "สกุลเงินนี้ถูกล็อกโดยผู้ดูแลระบบ";
+  if (c.owner_id && !(await isCodeSigned(c.code))) return "เจ้าของสกุลเงินนี้ยังไม่ยอมรับสัญญาฉบับปัจจุบัน จึงเทรดสกุลเงินนี้ไม่ได้ (ดู /terms)";
   if (c.rate > 0 && ageMs(c.created_at) < CFG.NEW_CCY_DAYS * 86400000) return `สกุลเงินเปิดใหม่ ต้องมีอายุครบ ${CFG.NEW_CCY_DAYS} วันจึงเทรดได้`;
   const [run] = await q("select id from analysis_runs where status in ('running','partial') limit 1");
   const since = Number(await getMeta("analysis_running")) || 0;                    // เวลาเริ่มวิเคราะห์ (0 = ไม่ได้วิเคราะห์) หมดอายุเอง 15 นาที กันค้างหากระบบล่ม
@@ -109,7 +111,8 @@ async function freezeReason(c) {
   if (ev) return "สกุลเงินนี้มีข้อเสนอเหตุการณ์ที่เจ้าของยังไม่ตอบ จึงปิดการเทรดจนกว่าจะมีผล (กันการใช้ข้อมูลภายใน)";
   const [cp] = await q("select 1 as x from coop_proposals where status='pending' and (target_code=? or proposer_code=?) limit 1", [c.code, c.code]);
   if (cp) return "สกุลเงินนี้มีข้อเสนอความร่วมมือระหว่างประเทศที่ยังรอตอบรับ จึงปิดการเทรดจนกว่าจะมีผล (กันการใช้ข้อมูลภายใน)";
-  const [msg] = await q(`select 1 as x from events where analyzed=0 and author_id is not null and (author_id=? or author_id in (select user_id from representatives where code=?)) limit 1`, [c.owner_id || "", c.code]);
+  const evFloor = Number(await getMeta("ev_floor")) || 0;
+  const [msg] = await q(`select 1 as x from events where analyzed=0 and id>? and author_id is not null and (author_id=? or author_id in (select user_id from representatives where code=?)) limit 1`, [evFloor, c.owner_id || "", c.code]);
   if (msg) return "เจ้าของหรือผู้แทนสกุลเงินนี้มีข้อความที่ระบบยังไม่ได้วิเคราะห์ จึงปิดการเทรดจนกว่ารอบวิเคราะห์จะประมวลผล (กันการใช้ข้อมูลภายใน)";
   return null;
 }

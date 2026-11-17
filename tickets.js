@@ -10,6 +10,10 @@ import {
 } from "discord.js";
 import { ctx, E, q, getMeta, setMeta, COL, foot, eph } from "./lib.js";
 
+const TICKET_COOLDOWN_SECONDS = Math.max(15, Number(E.TICKET_COOLDOWN_SECONDS) || 60);
+const ACCESS_ALLOW = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles, PermissionFlagsBits.EmbedLinks]
+  .reduce((a, b) => a | b, 0n).toString();
+
 const TYPES = {
   help: {
     label: "สอบถามและแจ้งปัญหา",
@@ -72,7 +76,7 @@ export async function removePanel() {
   await q("delete from meta where k='tickets:panel_message'");
 }
 
-function overwritesFor(category, guild, openerId) {
+function overwritesFor(category, guild, openerId, extraRoleId = null, extraUserId = null) {
   const map = new Map();
   const put = (id, type, allow, deny) => map.set(`${type}:${id}`, { id, type, allow, deny });
 
@@ -83,13 +87,9 @@ function overwritesFor(category, guild, openerId) {
   }
 
   put(guild.roles.everyone.id, 0, "0", PermissionFlagsBits.ViewChannel.toString());
-  put(openerId, 1, [
-    PermissionFlagsBits.ViewChannel,
-    PermissionFlagsBits.SendMessages,
-    PermissionFlagsBits.ReadMessageHistory,
-    PermissionFlagsBits.AttachFiles,
-    PermissionFlagsBits.EmbedLinks,
-  ].reduce((a, b) => a | b, 0n).toString(), "0");
+  put(openerId, 1, ACCESS_ALLOW, "0");
+  if (extraRoleId && guild.roles.cache.has(extraRoleId)) put(extraRoleId, 0, ACCESS_ALLOW, "0");
+  if (extraUserId && guild.members.cache.has(extraUserId)) put(extraUserId, 1, ACCESS_ALLOW, "0");
 
   if (ctx.bot.user?.id) {
     put(ctx.bot.user.id, 1, [
@@ -125,6 +125,15 @@ async function openTicket(i, type) {
     return i.editReply({ content: "บอทยังไม่มีสิทธิ์ Manage Channels จึงสร้างห้อง Ticket ไม่ได้ กรุณาให้ผู้ดูแลเพิ่มสิทธิ์นี้แก่บอท" });
   }
 
+  // คูลดาวน์เป็นรายบุคคลเท่านั้น ไม่ใช่คูลดาวน์ทั้งเซิร์ฟเวอร์: ผู้ใช้คนอื่นเปิดพร้อมกันได้ตามปกติ
+  const [recent] = await q(`select created_at, cast(strftime('%s','now') - strftime('%s',created_at) as integer) as elapsed
+    from support_tickets where guild_id=? and user_id=? and status in ('creating','open','closed')
+    order by created_at desc limit 1`, [i.guildId, i.user.id]);
+  if (recent && Number(recent.elapsed) < TICKET_COOLDOWN_SECONDS) {
+    const wait = Math.max(1, TICKET_COOLDOWN_SECONDS - Number(recent.elapsed));
+    return i.editReply({ content: `กรุณารออีก ${wait} วินาทีก่อนเปิด Ticket ใหม่ (คูลดาวน์เฉพาะบัญชีของท่าน)` });
+  }
+
   // ปลดล็อกแถวที่ค้างจากการหยุดทำงานระหว่างสร้างห้อง
   await q("update support_tickets set status='failed' where status='creating' and created_at < datetime('now','-10 minutes')");
   const old = await activeTicket(i.guildId, i.user.id, type);
@@ -142,12 +151,18 @@ async function openTicket(i, type) {
   } catch (e) {
     const current = await activeTicket(i.guildId, i.user.id, type).catch(() => null);
     if (current?.channel_id) return i.editReply({ content: `ท่านมี Ticket ประเภทนี้อยู่แล้ว: <#${current.channel_id}>` });
-    return i.editReply({ content: "กำลังมีคำขอเปิด Ticket ประเภทนี้อยู่ กรุณารอสักครู่แล้วลองอีกครั้ง" });
+    return i.editReply({ content: "ระบบกำลังเปิด Ticket ของท่านอยู่ กรุณารอสักครู่แล้วตรวจสอบอีกครั้ง · ผู้ใช้อื่นยังสามารถเปิด Ticket ประเภทเดียวกันพร้อมกันได้ตามปกติ" });
   }
 
   let channel = null;
   try {
-    const perms = overwritesFor(category, i.guild, i.user.id);
+    const extraRoleId = await getMeta("ch:ticket_access_role");
+    const extraUserId = await getMeta("ch:ticket_access_user");
+    const pingRoleId = await getMeta("ch:ticket_ping_role");
+    const pingUserId = await getMeta("ch:ticket_ping_user");
+    if (extraRoleId) await i.guild.roles.fetch(extraRoleId).catch(() => null);
+    if (extraUserId) await i.guild.members.fetch(extraUserId).catch(() => null);
+    const perms = overwritesFor(category, i.guild, i.user.id, extraRoleId, extraUserId);
     channel = await i.guild.channels.create({
       name: `ticket-${kind.channelPrefix}-${safeName(i.user.username)}`.slice(0, 90),
       type: ChannelType.GuildText,
@@ -166,7 +181,11 @@ async function openTicket(i, type) {
     const closeRow = new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId(`tk:close:${id}`).setLabel("ปิด Ticket").setStyle(ButtonStyle.Secondary),
     );
-    await channel.send({ embeds: [intro], components: [closeRow], allowedMentions: { users: [i.user.id] } });
+    const pingRole = pingRoleId && i.guild.roles.cache.has(pingRoleId) ? pingRoleId : null;
+    const pingUser = pingUserId && i.guild.members.cache.has(pingUserId) ? pingUserId : null;
+    const mentions = [pingRole ? `<@&${pingRole}>` : "", pingUser ? `<@${pingUser}>` : ""].filter(Boolean).join(" ");
+    await channel.send({ content: mentions || undefined, embeds: [intro], components: [closeRow],
+      allowedMentions: { parse: [], users: [i.user.id, ...(pingUser ? [pingUser] : [])], roles: pingRole ? [pingRole] : [] } });
     await q("update support_tickets set channel_id=?,status='open' where id=?", [channel.id, id]);
     return i.editReply({ content: `สร้าง Ticket เรียบร้อยแล้ว: <#${channel.id}>` });
   } catch (e) {

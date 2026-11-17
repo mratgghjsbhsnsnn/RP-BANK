@@ -10,7 +10,7 @@ const FX = "https://api.frankfurter.dev/v2";
 const TZN = E.TZ_NAME || "Asia/Bangkok";
 const EVENT_DAYS = Number(E.EVENT_DAYS) || 10;
 const ALERT_PCT = Number(E.ALERT_PCT) || 8;
-const OFFER_HOURS = 48, CONTRACT_HOURS = 72, CONTRACT_VERSION = "2.0";
+const OFFER_HOURS = 48, CONTRACT_HOURS = 72, CONTRACT_VERSION = "3.0";
 const COL = { up: 0x137333, down: 0xc5221f, blue: 0x1a73e8, gray: 0x5f6368, gold: 0xf9ab00 };
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -47,18 +47,76 @@ const OPP = new Set(["❌", "👎", "🚫", "⛔", "😡", "🤬", "🙅"].map(n
 
 
 // ================= ฐานข้อมูล D1 =================
-async function q(sql, params = []) {
-  const r = await fetch(
-    `https://api.cloudflare.com/client/v4/accounts/${E.CF_ACCOUNT}/d1/database/${E.CF_DB}/query`,
-    { method: "POST",
-      headers: { Authorization: `Bearer ${E.CF_TOKEN}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ sql, params }) });
-  const j = await r.json();
-  if (!j.success) throw new Error("D1: " + JSON.stringify(j.errors));
+// ตัววัดการใช้โควตา: D1 คืน meta.rows_read / rows_written ทุกคำสั่ง เรานับรวมต่อวัน (UTC เหมือนรอบรีเซ็ตของ Cloudflare) และจัดกลุ่มตามต้นทางของคำสั่ง
+// เพื่อให้ /dbusage ชี้ได้ว่าอะไรกินโควตามากที่สุด และเข้าโหมดประหยัด (lite) อัตโนมัติก่อนโควตาหมด
+const D1_WRITE_LIMIT = Number(E.D1_WRITE_LIMIT) || 100000, D1_READ_LIMIT = Number(E.D1_READ_LIMIT) || 5000000;
+const LITE_AT = Number(E.D1_LITE_AT) || 0.7;                              // เข้าโหมดประหยัดเมื่อใช้เกินสัดส่วนนี้ของโควตารายวัน
+const d1 = { day: new Date().toISOString().slice(0, 10), reads: 0, writes: 0, queries: 0, by: new Map(), errors: 0, limited: false, savedAt: 0 };
+function d1Roll() {
+  const day = new Date().toISOString().slice(0, 10);
+  if (day !== d1.day) { d1.day = day; d1.reads = 0; d1.writes = 0; d1.queries = 0; d1.by = new Map(); d1.limited = false; }
+}
+function d1Note(sql, metas) {
+  d1Roll();
+  let r = 0, w = 0;
+  for (const m of metas) { r += Number(m?.rows_read) || 0; w += Number(m?.rows_written) || 0; }
+  d1.queries++; d1.reads += r; d1.writes += w;
+  const tag = String(sql).trim().replace(/\s+/g, " ").slice(0, 60);
+  const t = d1.by.get(tag) || { n: 0, r: 0, w: 0 };
+  t.n++; t.r += r; t.w += w; d1.by.set(tag, t);
+  if (d1.by.size > 400) { const keep = [...d1.by].sort((a, b) => (b[1].r + b[1].w * 50) - (a[1].r + a[1].w * 50)).slice(0, 200); d1.by = new Map(keep); }
+}
+// โหมดประหยัด: ใช้เมื่อโควตาวันนี้ใกล้หมด งานที่ไม่จำเป็นต่อความถูกต้อง (วาดกระดาน ความผันผวนสลับรอบ ราคาทองรายชั่วโมง) จะถูกข้ามเป็นช่วงๆ
+const liteMode = () => { d1Roll(); return d1.limited || d1.writes >= D1_WRITE_LIMIT * LITE_AT || d1.reads >= D1_READ_LIMIT * LITE_AT; };
+const d1Report = () => { d1Roll(); return { ...d1, limitW: D1_WRITE_LIMIT, limitR: D1_READ_LIMIT, lite: liteMode(), top: [...d1.by].map(([k, v]) => ({ k, ...v })).sort((a, b) => (b.r + b.w * 50) - (a.r + a.w * 50)).slice(0, 12) }; };
+
+async function q(sql, params = [], attempt = 0) {
+  let j;
+  try {
+    const r = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${E.CF_ACCOUNT}/d1/database/${E.CF_DB}/query`,
+      { method: "POST",
+        headers: { Authorization: `Bearer ${E.CF_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ sql, params }) });
+    if ((r.status === 429 || r.status >= 500) && attempt < 2) { await new Promise(res => setTimeout(res, 800 * (attempt + 1) + Math.random() * 400)); return q(sql, params, attempt + 1); }
+    j = await r.json();
+  } catch (e) {
+    if (attempt < 2) { await new Promise(res => setTimeout(res, 800 * (attempt + 1))); return q(sql, params, attempt + 1); }
+    d1.errors++; throw e;
+  }
+  if (!j.success) {
+    d1.errors++;
+    const msg = JSON.stringify(j.errors);
+    if (/exceed|limit|quota|too many/i.test(msg)) d1.limited = true;        // โควตา D1 เต็มจริง: เข้าโหมดประหยัดทันที
+    throw new Error("D1: " + msg);
+  }
+  d1Note(sql, (j.result || []).map(x => x.meta));
   return j.result[0]?.results || [];
 }
-const getMeta = async k => (await q("select v from meta where k=?", [k]))[0]?.v;
-const setMeta = (k, v) => q("insert or replace into meta (k,v) values (?,?)", [k, v]);
+// meta อ่านบ่อยมาก (ช่องประกาศ สวิตช์ระบบ ตั้งค่าแจ้งเตือนรายคน) จึงแคชในหน่วยความจำสั้นๆ และอัปเดตทันทีเมื่อเขียน
+const metaCache = new Map(), META_TTL = Number(E.META_CACHE_MS) || 20000;
+const getMeta = async k => {
+  const hit = metaCache.get(k);
+  if (hit && hit.t > Date.now()) return hit.v;
+  const v = (await q("select v from meta where k=?", [k]))[0]?.v;
+  if (metaCache.size > 3000) metaCache.clear();
+  metaCache.set(k, { v, t: Date.now() + META_TTL });
+  return v;
+};
+const setMeta = async (k, v) => { await q("insert or replace into meta (k,v) values (?,?)", [k, v]); metaCache.set(k, { v: String(v), t: Date.now() + META_TTL }); };
+const dropMeta = k => metaCache.delete(k);
+
+// ภูมิภาค: region.js เป็นผู้เติมข้อมูล (code -> region id) ใช้ลดผลทางอ้อมที่ข้ามภูมิภาค
+const REGION = { map: new Map(), cross: Number(E.REGION_CROSS) || 0.45, unset: 0.7, on: false };
+// ตัวคูณผลข้ามภูมิภาค: อยู่ภูมิภาคเดียวกันกับต้นเหตุอย่างน้อยหนึ่งฝ่าย = 1 · คนละภูมิภาค = cross · ยังไม่ระบุภูมิภาค = unset (ลดน้อยกว่า)
+function regionFactor(originCodes, code) {
+  if (!REGION.on) return 1;
+  const mine = REGION.map.get(String(code).toUpperCase());
+  const os = (originCodes || []).map(c => REGION.map.get(String(c).toUpperCase()));
+  if (!os.length) return 1;
+  if (!mine || os.every(x => !x)) return REGION.unset;
+  return os.some(x => x === mine) ? 1 : REGION.cross;
+}
 
 // ================= กราฟ (QuickChart) =================
 // Discord จำกัดความยาว URL ของรูปไม่เกิน 2048 ตัวอักษร: กราฟเส้นที่มีจุดมากจะถูกลดจำนวนจุดลงครึ่งหนึ่งซ้ำๆ จนพอดี (คงจุดแรกและจุดสุดท้าย)
@@ -196,10 +254,13 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
   const errs = [];
   const all = providers();
   if (!all.length) throw new Error("ไม่พบคีย์ AI: ตั้งค่า GROQ_API_KEY (หรือ GEMINI_API_KEY / OPENROUTER_API_KEY)");
+  // โหมดนักวิเคราะห์สำรองจะข้าม Provider แรก และเริ่มจาก Provider ลำดับถัดไป
+  // หากกำหนดไว้เพียง Provider เดียว จะใช้ตัวเดียวนั้นเพื่อไม่ให้ระบบวิเคราะห์หยุดทำงาน
+  const selected = opts.backupOnly && all.length > 1 ? all.slice(1) : all;
   const now = () => Date.now();
-  const order = all.filter(p => (cooldown.get(p.name) || 0) <= now());
+  const order = selected.filter(p => (cooldown.get(p.name) || 0) <= now());
   if (!order.length) {
-    const next = Math.min(...all.map(p => cooldown.get(p.name) || now()));
+    const next = Math.min(...selected.map(p => cooldown.get(p.name) || now()));
     throw new Error(`AI ทุกตัวอยู่ในช่วงพักจาก rate limit อีกประมาณ ${Math.max(1, Math.ceil((next - now()) / 1000))} วินาที`);
   }
 
@@ -317,7 +378,8 @@ const promptBatch = (world, overview, rel, batch) => `คุณคือปร�
 ขั้นตอนการทำงาน (ทำตามลำดับ):
 1) ตรวจว่าแต่ละสกุลเงินมีประเด็นที่เกี่ยวข้องโดยตรงหรือทางอ้อมจริงหรือไม่ ถ้าไม่มีให้ none และ 0
 2) เริ่มจากผลโดยตรง "base" ที่คณะประเมินไว้ในประเด็นนั้น (ถ้าไม่มีให้ใช้เกณฑ์ขนาดด้านล่าง)
-3) คูณด้วยตัวคูณสถานะความเป็นจริง: done = 1.0 · in_progress = 0.6 · announced = 0.25 · rhetoric = 0.08 (นโยบายที่ยังไม่ลงมือทำให้ผลน้อยมาก สิ่งที่เกิดขึ้นแล้วให้น้ำหนักมากที่สุด)
+3) ประเมินผลเต็มของเหตุการณ์ก่อนคูณ realization โดยห้ามคูณตัวคูณสถานะเอง เพราะระบบจะคูณให้หนึ่งครั้งในขั้นตรวจสอบ
+   done = 1.0 · in_progress = 0.6 · announced = 0.25 · rhetoric = 0.08
 4) ผลทางอ้อม: ใช้เฉพาะประเทศที่มีความเชื่อมโยงจริงตามที่คณะระบุ ไม่เกิน ±3% ต่อประเด็น (รุนแรงมากและเชื่อมโยงแน่นไม่เกิน ±6%) ห้ามสร้างผลทางอ้อมจากความ "สัมพัทธ์" ระหว่างสกุลเงิน
 5) ตรวจทานแบบผู้ตรวจสอบเชิงโต้แย้ง: นับซ้ำหรือไม่ ผลที่ตลาดรับรู้ไปแล้วหรือไม่ ตัวเลขสอดคล้องกับเกณฑ์ขนาดหรือไม่ ลดค่าหากเกินสมควร
 6) สรุป change_pct = ผลรวมของ effect_pct ใน factors (ต้องตรงกัน)
@@ -338,7 +400,7 @@ const promptBatch = (world, overview, rel, batch) => `คุณคือปร�
 - สกุลเงินที่เปลี่ยนแปลงต้องเขียน reason 250 ถึง 500 ตัวอักษร ประกอบด้วย (1) เหตุการณ์ต้นเหตุ อ้างหมายเลขประเด็น (i) และข้อความ (#n) (2) ผู้ประกาศหรือแหล่งข้อมูล (3) สถานะความเป็นจริง (ทำแล้ว/กำลังทำ/ประกาศ/พูดลอยๆ) และเหตุผลที่ให้ระดับนั้น (4) กลไกทางเศรษฐศาสตร์ที่ส่งผล เช่น ช่องทางการค้า เงินทุน ความเชื่อมั่น (5) ตรงหรืออ้อม (6) ที่มาของขนาด เทียบเกณฑ์ ตัวคูณ และข้อสังเกตของผู้ตรวจสอบเชิงโต้แย้ง
 - ห้ามเขียนเหตุผลลอยๆ เช่น "ความผันผวนสูง" โดยไม่ระบุเหตุการณ์จริง ถ้าระบุต้นเหตุไม่ได้ให้ตอบ none และ 0
 - สกุลเงินที่ไม่เปลี่ยนแปลง reason สั้นไม่เกิน 60 ตัวอักษร
-- factors แยกตามสาเหตุ (ไม่เกิน 4): issue = หมายเลขประเด็น i, kind = direct หรือ indirect, msgs, mech = กลไกที่ส่งผล 1 ประโยคไม่เกิน 150 ตัวอักษร, effect_pct = ส่วนที่แต่ละสาเหตุมีผล (หลังคูณตัวคูณสถานะแล้ว)
+- factors แยกตามสาเหตุ (ไม่เกิน 4): issue = หมายเลขประเด็น i, kind = direct หรือ indirect, msgs, mech = กลไกที่ส่งผล 1 ประโยคไม่เกิน 150 ตัวอักษร, effect_pct = ผลเต็มของแต่ละสาเหตุก่อนคูณตัวคูณสถานะ (ระบบจะคูณให้หนึ่งครั้ง)
 สกุลเงินที่ต้องประเมิน: ${JSON.stringify(batch)}
 ตอบเป็น JSON array ครบทุกสกุลเงิน:
 [{"code":"XYZ","change_pct":-12.5,"severity":"moderate","confidence":0.8,"reason":"เหตุผลละเอียดตามหลักการข้างบน","factors":[{"src":"owner|rep|public|reaction|system|world","label":"ชื่อสาเหตุสั้นๆ","issue":1,"kind":"direct|indirect","msgs":[3],"mech":"กลไกที่ส่งผล","effect_pct":-10,"weight":0.7}]}]`;
@@ -364,16 +426,29 @@ const INDIRECT_TOTAL = Number(E.INDIRECT_TOTAL_PCT) || 6;                       
 // สอบทานผลของ AI ด้วยกฎในโค้ด: ปรับตามสถานะความเป็นจริง จำกัดผลทางอ้อม และตัดปัจจัยที่อ้างประเด็นไม่มีอยู่จริง
 function calibrate(x, issues, code) {
   const fs = Array.isArray(x.factors) ? x.factors : [];
-  if (!fs.length || !(issues || []).length) return null;
+  if (!(issues || []).length) return null;
   const byI = new Map(issues.map(s => [Number(s.i), s]));
+  const codeKey = String(code).toUpperCase();
   let dirc = 0, ind = 0, low = true, any = false, hasDirect = false; const rows = [];
   for (const f of fs) {
     const s = byI.get(Number(f.issue)); if (!s) continue;                                  // อ้างประเด็นที่ไม่มีอยู่จริง ไม่นับ
+    const directCodes = (Array.isArray(s.affected) ? s.affected : []).map(a => String(a).toUpperCase());
+    const indirectCodes = (Array.isArray(s.related) ? s.related : []).map(a => String(a).toUpperCase());
+    const spillCodes = (Array.isArray(s.panel?.spill) ? s.panel.spill : []).map(v => String(v.code || "").toUpperCase());
+    const isDirect = directCodes.includes(codeKey);
+    const isIndirect = !isDirect && (indirectCodes.includes(codeKey) || spillCodes.includes(codeKey));
+    // ห้าม AI สร้างผลต่อประเทศที่ข่าวไม่ได้ระบุว่าได้รับผลโดยตรง/ทางอ้อม
+    if (!isDirect && !isIndirect) continue;
     const rz = s.realization in REAL_MULT ? s.realization : "in_progress";
     const eff = Number(f.effect_pct) || 0;
     let adj = clamp(eff * REAL_MULT[rz], -REAL_CAP[rz], REAL_CAP[rz]);
-    const isInd = f.kind === "indirect" || !(s.affected || []).some(a => String(a).toUpperCase() === code);
-    if (isInd) { adj = clamp(adj, -INDIRECT_CAP, INDIRECT_CAP); ind += adj; } else { dirc += adj; hasDirect = true; }
+    // ความเชื่อมโยงที่ยืนยันจากรายการข่าวเป็นตัวตัดสินประเภทผล ไม่ใช่ label ที่ AI ตอบ
+    const isInd = isIndirect;
+    // ทิศทางข่าวที่ผ่านการสกัดเป็นหลักอ้างอิงของประเด็นนั้น ไม่ให้ AI กลับเครื่องหมาย
+    const directionSign = s.direction === "positive" ? 1 : s.direction === "negative" ? -1 : 0;
+    if (directionSign && Math.sign(adj) && Math.sign(adj) !== directionSign) continue;
+    if (Math.abs(adj) < 0.001) continue;
+    if (isInd) { adj = clamp(adj * regionFactor(directCodes, code), -INDIRECT_CAP, INDIRECT_CAP); ind += adj; } else { dirc += adj; hasDirect = true; }
     rows.push({ issue: Number(f.issue), rz, before: +eff.toFixed(2), after: +adj.toFixed(2), ind: isInd });
     any = true; if (rz === "done" || rz === "in_progress") low = false;
   }
@@ -384,28 +459,92 @@ function calibrate(x, issues, code) {
 
 // หากประเด็นที่มีผลโดยตรงต่อสกุลเงินนี้สำคัญและเชื่อถือได้ ผลต้องไม่เป็นศูนย์/เศษเสี้ยวของเปอร์เซ็นต์ คืน { min, x } หรือ null
 function fallbackFromIssues(code, issues) {
-  let best = null;
-  for (const s of issues || []) {
-    const hit = (s.affected || []).some(a => String(a).toUpperCase() === code);
-    if (!hit) continue;                                                                    // ยกค่าขั้นต่ำเฉพาะสกุลเงินที่ได้รับผลโดยตรง ผลทางอ้อมไม่ถูกบังคับให้มีค่า
+  // สร้างผลขั้นต่ำจากข่าวทั้งทางตรงและทางอ้อม แม้ AI ชุดสุดท้ายจะไม่ตอบหรือไม่ส่ง factors มา
+  // effect_pct เก็บเป็นผลเต็มก่อนคูณ realization; calibrate() จะคูณตัวคูณนี้เพียงครั้งเดียว
+  const rows = [];
+  const sevByMag = { minor: "minor", moderate: "moderate", major: "major", severe: "severe", collapse: "severe" };
+  for (const s of Array.isArray(issues) ? issues : []) {
+    const affected = (Array.isArray(s.affected) ? s.affected : []).map(v => String(v).toUpperCase());
+    const related = (Array.isArray(s.related) ? s.related : []).map(v => String(v).toUpperCase());
+    const direct = affected.includes(String(code).toUpperCase());
+    const spill = (Array.isArray(s.panel?.spill) ? s.panel.spill : []).find(v => String(v.code).toUpperCase() === String(code).toUpperCase());
+    const indirect = !direct && (related.includes(String(code).toUpperCase()) || !!spill);
+    if (!direct && !indirect) continue;
+
     const strength = clamp((Number(s.credibility) || 0) * (Number(s.relevance) || 0), 0, 1);
-    if (strength < (hit ? 0.3 : 0.5)) continue;
-    const dirn = s.direction === "positive" ? "pos" : s.direction === "negative" ? "neg" : null;
-    if (!dirn) continue;
-    const rzF = s.realization in REAL_MULT ? s.realization : "in_progress";
-    if (rzF === "rhetoric" || rzF === "announced") continue;                              // คำพูดหรือแผนที่ยังไม่ลงมือทำ ไม่ยกค่าขั้นต่ำให้
-    const base = (KIND_BASE[s.kind] || KIND_BASE.other)[dirn], mag = s.magnitude in MAG_F ? s.magnitude : "minor";
-    let ch = base * MAG_F[mag] * (0.6 + 0.4 * strength) * (hit ? 1 : 0.2) * REAL_MULT[rzF];
-    ch = clamp(ch, -DOWNCAP[mag === "collapse" ? "severe" : mag], UPCAP[mag === "collapse" ? "severe" : mag]);
-    if (!best || Math.abs(ch) > Math.abs(best.ch)) best = { ch, mag, s, strength, hit, dirn };
+    if (strength < 0.15) continue;
+    const rz = s.realization in REAL_MULT ? s.realization : "in_progress";
+    const kind = s.kind in KIND_BASE ? s.kind : "other";
+    const mag = s.magnitude in MAG_F ? s.magnitude : "minor";
+    const panelDirect = direct ? s.panel?.direct?.[code] : null;
+    const panelBase = direct ? Number(panelDirect?.base) : Number(spill?.base);
+    const hasPanelBase = Number.isFinite(panelBase) && Math.abs(panelBase) > 0.001;
+    const sign = s.direction === "positive" ? 1 : s.direction === "negative" ? -1 : 0;
+    if (!hasPanelBase && !sign) continue;
+
+    let raw;
+    if (hasPanelBase && (!sign || Math.sign(panelBase) === sign)) {
+      // ใช้ค่ารายประเทศจากคณะผู้วิเคราะห์เมื่อไม่ขัดกับทิศทางข่าว
+      raw = panelBase * (0.7 + 0.3 * strength);
+    } else if (sign) {
+      // หาก panel ให้เครื่องหมายขัดกับข่าว ให้ใช้เกณฑ์กฎที่ตรวจสอบได้แทน
+      const base = KIND_BASE[kind][sign > 0 ? "pos" : "neg"];
+      raw = base * MAG_F[mag] * (0.6 + 0.4 * strength) * (direct ? 1 : 0.25);
+    } else {
+      raw = hasPanelBase ? panelBase * (0.7 + 0.3 * strength) : 0;
+    }
+    // ผลทางอ้อมต้องมีความเชื่อมโยงที่ระบุไว้ และถูกจำกัดขนาดแยกจากผลโดยตรง
+    if (indirect) {
+      raw = clamp(raw * regionFactor(affected, code), -INDIRECT_CAP, INDIRECT_CAP);
+      // สำหรับเหตุการณ์ที่เกิดขึ้นแล้ว/กำลังเกิด ให้ผลทางอ้อมมีขนาดขั้นต่ำที่มองเห็นได้
+      // แต่ไม่ดันข่าวที่ยังเป็นเพียงคำประกาศหรือคำพูดให้แรงเกินจริง
+      if (sign && (rz === "done" || rz === "in_progress")) {
+        const visibleFloor = rz === "done" ? 0.25 : 0.15;
+        raw = Math.sign(sign) * Math.max(Math.abs(raw), visibleFloor / REAL_MULT[rz]);
+      }
+    }
+    if (Math.abs(raw) < 0.05) continue;
+
+    rows.push({
+      src: s.src === "owner" ? "owner" : s.src === "rep" ? "rep" : s.src === "public" ? "public" : "world",
+      label: String(s.headline || "ประเด็นข่าว").slice(0, 80),
+      issue: Number(s.i),
+      kind: direct ? "direct" : "indirect",
+      msgs: (s.msgs || []).slice(0, 4),
+      mech: `${direct ? "ผลโดยตรง" : `ผลทางอ้อม${spill?.link ? ` ผ่าน${spill.link}` : " จากความเชื่อมโยงทางเศรษฐกิจ"}`} · ${s.evidence && s.evidence !== "-" ? String(s.evidence).slice(0, 90) : `ชนิด${kind} ขนาด${mag}`}`,
+      effect_pct: +raw.toFixed(2),
+      weight: +strength.toFixed(2),
+    });
   }
-  if (!best) return null;
-  const owner = best.s.src === "owner" || best.s.src === "rep", K = best.s;
-  const kindTh = { coup: "รัฐประหาร", war: "สงคราม", sanction: "คว่ำบาตร", crisis: "วิกฤต", disaster: "ภัยพิบัติ", finance: "การเงิน", trade: "การค้า", policy: "นโยบาย", politics: "การเมือง", other: "อื่นๆ" }[K.kind] || "อื่นๆ";
-  const why = `ระบบปรับตามเกณฑ์มาตรฐานของประเด็น${best.hit ? "ที่กระทบโดยตรง" : "ที่กระทบทางอ้อม"} "${K.headline || "ประเด็นสำคัญ"}" (ชนิด${kindTh} ทิศทาง${best.dirn === "pos" ? "บวก" : "ลบ"} ขนาด ${best.mag}) ${K.detail ? `รายละเอียด: ${String(K.detail).slice(0, 220)} ` : ""}เนื่องจากความน่าเชื่อถือ×ความเกี่ยวข้อง = ${best.strength.toFixed(2)} สูงพอ จึงไม่ปล่อยให้ผลเป็นศูนย์`;
-  return { min: Math.abs(best.ch) * 0.6, x: { code, change_pct: +best.ch.toFixed(2), severity: best.mag === "collapse" ? "severe" : best.mag, confidence: owner ? 1 : clamp(0.5 + 0.5 * best.strength, 0, 1), _fb: true,
-    reason: why.slice(0, 600),
-    factors: [{ src: K.src === "owner" ? "owner" : K.src === "rep" ? "rep" : "world", label: String(K.headline || "ประเด็นสำคัญ").slice(0, 80), issue: K.i, kind: best.hit ? "direct" : "indirect", msgs: (K.msgs || []).slice(0, 4), mech: `เกณฑ์มาตรฐานชนิด${kindTh} ขนาด ${best.mag}`, effect_pct: +best.ch.toFixed(2), weight: +clamp(best.strength, 0, 1).toFixed(2) }] } };
+  if (!rows.length) return null;
+
+  // หนึ่งปัจจัยต่อหนึ่งประเด็นและหนึ่งช่องทางเท่านั้น ป้องกันการนับข่าวเดียวซ้ำ
+  const unique = new Map();
+  for (const f of rows) unique.set(`${f.issue}:${f.kind}`, f);
+  const factors = [...unique.values()].sort((a, b) => Math.abs(b.effect_pct) - Math.abs(a.effect_pct)).slice(0, 6);
+  const realizationOf = f => {
+    const issue = issues.find(x => Number(x.i) === f.issue);
+    return issue && issue.realization in REAL_MULT ? issue.realization : "in_progress";
+  };
+  const rawDirect = factors.filter(f => f.kind === "direct").reduce((a, f) => a + f.effect_pct * REAL_MULT[realizationOf(f)], 0);
+  const rawIndirect = factors.filter(f => f.kind === "indirect").reduce((a, f) => a + f.effect_pct * REAL_MULT[realizationOf(f)], 0);
+  const predicted = rawDirect + clamp(rawIndirect, -INDIRECT_TOTAL, INDIRECT_TOTAL);
+  if (Math.abs(predicted) < 0.02) return null;
+  const issueRows = factors.map(f => issues.find(x => Number(x.i) === f.issue)).filter(Boolean);
+  const best = [...issueRows].sort((a, b) => (MAG_F[b.magnitude] || 0) - (MAG_F[a.magnitude] || 0))[0];
+  const severity = sevByMag[best?.magnitude] || "minor";
+  const owner = factors.some(f => f.src === "owner" && f.weight >= 0.5);
+  const confidence = owner ? 1 : clamp(0.55 + 0.45 * Math.max(...factors.map(f => f.weight)), 0, 1);
+  const reason = factors.map(f => `${f.label} (${f.kind === "direct" ? "โดยตรง" : "ทางอ้อม"})`).join("; ");
+  return {
+    min: Math.abs(predicted) * 0.6,
+    x: {
+      code, change_pct: +predicted.toFixed(2), severity, confidence,
+      _fb: true,
+      reason: `คำนวณจากประเด็นข่าวที่เชื่อมโยงกับ ${code}: ${reason}`.slice(0, 600),
+      factors,
+    },
+  };
 }
 
 function decide(c, x, issues) {
@@ -528,8 +667,8 @@ function rowSQL(runId, c, d) {
   const muls = planPhases(d.ch, d.zero, `${R}:${c.code}`);
   const detail = sq(JSON.stringify({ sev: d.sev, conf: d.conf, ch: d.ch, owner: !!d.owner, calc: d.calc || null, factors: d.factors, sources: d.sources || [], phases: muls.length }));
   const st = [`insert or ignore into analysis_log (run_id,code,old_rate,change_pct,new_rate,severity,confidence,reason,factors) select ${R},code,rate,${d.ch},${nr},${sq(d.sev)},${d.conf},${sq(d.reason)},${detail} from currencies where code=${C} and locked=0 and rate>0;`];
-  if (!muls.length) {                                   // ไม่มีการเปลี่ยนแปลง: บันทึกจุดทรงตัวในประวัติเหมือนเดิม
-    st.push(`update currencies set rate=(select new_rate from analysis_log where run_id=${R} and code=${C}) where code=${C} and locked=0 and exists (select 1 from analysis_log where run_id=${R} and code=${C});`,
+  if (!muls.length) {                                   // ไม่มีการเปลี่ยนแปลง: บันทึกผลรอบใน analysis_log เท่านั้น (ไม่เขียน rate_history ซ้ำ เพราะความผันผวน 20 นาทีมีจุดกราฟอยู่แล้ว · ประหยัดโควตาเขียน D1)
+    if (d.ch !== 0) st.push(`update currencies set rate=(select new_rate from analysis_log where run_id=${R} and code=${C}) where code=${C} and locked=0 and exists (select 1 from analysis_log where run_id=${R} and code=${C});`,
       `insert into rate_history (code,rate,forecast,reason,detail,run_id) select code,new_rate,new_rate,reason,factors,run_id from analysis_log where run_id=${R} and code=${C} and not exists (select 1 from rate_history h where h.run_id=${R} and h.code=${C});`);
   } else st.push(...phaseSQL(`r:${R}`, c.code, R, muls, "reason", "factors", `from analysis_log where run_id=${R} and code=${C}`));
   return st;
@@ -552,4 +691,4 @@ async function announce(payload) {
   } catch (e) { console.error("announce:", e.message); return false; }
 }
 
-export { REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, KIND_BASE, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce };
+export { d1, d1Report, liteMode, dropMeta, REGION, regionFactor, REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, KIND_BASE, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce };

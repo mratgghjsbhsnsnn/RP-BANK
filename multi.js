@@ -1,7 +1,8 @@
 // คำสั่งที่รองรับหลายสกุลเงิน / ทุกสกุลเงิน: /rate /event trigger /setrate /events /mycurrency (หลายสกุล)
 // ประสิทธิภาพ: ทุกคำสั่งดึงข้อมูลทั้งชุดด้วย SQL เดียว เขียนผลเป็นชุดคำสั่งเดียว (แบ่งทีละ 60) แทนการวนทีละสกุล
 import { EmbedBuilder } from "discord.js";
-import { q, sq, getMeta, p8, pct, sgn, dir, fmt, COL, foot, unix, ADMIN, sleep, barURL } from "./lib.js";
+import { q, sq, getMeta, p8, pct, sgn, dir, fmt, COL, foot, unix, ADMIN, sleep, barURL, CONTRACT_VERSION, REGION } from "./lib.js";
+import { regionOf } from "./region.js";
 import { resolveTargets, problems, labelOf } from "./targets.js";
 
 const inList = rows => rows.map(r => sq(r.code)).join(",");
@@ -81,7 +82,7 @@ export async function handle(i, say, deps) {
     if (!r.rows.length) return say(pb || "ไม่พบสกุลเงินที่ระบุ");
     if (r.rows.length > CONFIRM_OVER && !i.options.getBoolean("confirm")) return say(`จะส่งข้อเสนอเหตุการณ์ถึง ${r.rows.length} สกุลเงิน (${r.rows.slice(0, 12).map(x => x.code).join(", ")}${r.rows.length > 12 ? "…" : ""}) กรุณาระบุ confirm เป็น true เพื่อยืนยัน`);
     const info = await q(`select c.code,
-      exists(select 1 from contracts k where k.user_id=c.owner_id and k.code=c.code and k.status='accepted') as signed,
+      exists(select 1 from contracts k where k.user_id=c.owner_id and k.code=c.code and k.status='accepted' and k.version='${CONTRACT_VERSION}') as signed,
       exists(select 1 from awb_events e where e.code=c.code and e.status='pending') as pend
       from currencies c where c.code in (${inList(r.rows)})`);
     const owners = [...new Set(r.rows.map(x => x.owner_id).filter(Boolean))];
@@ -92,7 +93,8 @@ export async function handle(i, say, deps) {
       const x = inf.get(c.code);
       if (!c.owner_id) { why("ไม่มีเจ้าของ", c.code); continue; }
       if (c.locked || !(c.rate > 0)) { why("ล็อกอัตราหรือสูญเสียมูลค่า", c.code); continue; }
-      if (!x?.signed) { why("เจ้าของยังไม่ยอมรับสัญญา", c.code); continue; }
+      if (!x?.signed) { why("เจ้าของยังไม่ยอมรับสัญญาฉบับปัจจุบัน", c.code); continue; }
+      if (REGION.on && regionOf(c.code) == null) { why("ยังไม่ได้เลือกภูมิภาค", c.code); continue; }
       if (x.pend) { why("มีข้อเสนอรอตอบรับอยู่แล้ว", c.code); continue; }
       if (off.has("dm:" + c.owner_id)) { why("เจ้าของปิดการแจ้งเตือน", c.code); continue; }
       sent[await deps.createOffer(c)]?.push(c.code);

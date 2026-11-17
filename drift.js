@@ -7,7 +7,7 @@
 //     - ไม่เกิน 7 วัน ไม่มีผล · เกิน 7 วัน เริ่มอ่อนเป็นระยะ ("กระตุก" เล็กน้อย) · เกิน 30 วัน ตกหนักขึ้น · สะสมสูงสุดราว 55%
 //     เมื่อกลับมามีความเคลื่อนไหว การตกจะหยุดและนับใหม่
 //  ประหยัดการเขียนฐานข้อมูล: ค่าออฟเซ็ตของทุกสกุลเก็บในแถวเดียว (meta) ตาราง drift_state เขียนเมื่อมีการเปลี่ยนแปลงหรือทุกชั่วโมงเท่านั้น
-import { q, sq, E, clamp, getMeta, setMeta, today, sgn } from "./lib.js";
+import { q, sq, E, clamp, getMeta, setMeta, today, sgn, liteMode, REGION } from "./lib.js";
 import * as feed from "./feed.js";
 
 export const DRIFT_MIN = 20;                                 // กำหนดรอบคงที่ 20 นาที ไม่ให้ค่า env เดิม 5 นาที override กลับมา
@@ -23,6 +23,14 @@ const REGIMES = { calm: 0.7, normal: 1, turbulent: 2.2 };  // ตัวคูณ
 const QUIET_DAYS = Number(E.DECAY_START_DAYS) || 7;
 const MAX_DECAY = 0.55;
 
+// ปัจจัยตลาดระดับภูมิภาค: ประเทศในภูมิภาคเดียวกันขยับไปทางเดียวกันมากขึ้น และตลาดโลกร่วมถูกลดทอนเมื่อสวนทางกับภูมิภาค (ข้ามภูมิภาคผลน้อยลง)
+const regionG = new Map();
+function regionShock(code, gs, gstep) {
+  const r = REGION.map.get(String(code).toUpperCase());
+  if (r == null) return 0;
+  if (!regionG.has(r) || regionG.get(r).tick !== gs.ticks) regionG.set(r, { tick: gs.ticks, v: gauss() * G_SIGMA * 0.8 * gstep.vol });
+  return regionG.get(r).v - (1 - REGION.cross) * 0.25 * gstep.dg;
+}
 function gauss() { let u = 0, v = 0; while (!u) u = Math.random(); while (!v) v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
 const ms = s => new Date(String(s).replace(" ", "T") + (String(s).includes("Z") ? "" : "Z")).getTime();
 const hashN = s => { let h = 2166136261; for (const ch of String(s)) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); } return (h >>> 0) / 4294967296; };
@@ -62,15 +70,17 @@ export async function marketMood() {
 }
 
 // ลบประวัติความผันผวนที่เก่ากว่า 14 วันให้เหลือชั่วโมงละหนึ่งจุด (วันละครั้ง) กันตารางโตเกินไป
+// ประหยัดโควตา D1: สแกนเฉพาะช่วงอายุ 14-16 วัน (ช่วงที่เพิ่งเข้าเกณฑ์) ไม่สแกนทั้งตาราง ไม่นับแถวก่อน/หลัง · ครั้งแรกหลังอัปเกรดล้างย้อนหลังทั้งหมดหนึ่งรอบ
 async function prune() {
   const day = today();
   if ((await getMeta("drift_prune_day")) === day) return;
   await setMeta("drift_prune_day", day);
-  const cond = `detail like '%"drift":true%' and created_at < datetime('now','-14 day')`;
-  const [b] = await q(`select count(*) as n from rate_history where ${cond}`);
-  await q(`delete from rate_history where ${cond} and id not in (select max(id) from rate_history where ${cond} group by code, strftime('%Y-%m-%d %H', created_at))`);
-  const [a] = await q(`select count(*) as n from rate_history where ${cond}`);
-  console.log(`[drift] ลดประวัติความผันผวนเก่า: ${b.n} → ${a.n} แถว`);
+  const first = (await getMeta("drift_prune_v2")) !== "1";
+  const lo = first ? "2000-01-01 00:00:00" : "datetime('now','-16 day')";
+  const win = `detail like '%"drift":true%' and created_at < datetime('now','-14 day') and created_at >= ${first ? sq(lo) : lo}`;
+  await q(`delete from rate_history where ${win} and id not in (select max(id) from rate_history where ${win} group by code, strftime('%Y-%m-%d %H', created_at))`);
+  if (first) await setMeta("drift_prune_v2", "1");
+  console.log(`[drift] ล้างประวัติความผันผวนเก่า${first ? " (ครั้งแรกทั้งหมด)" : ""}`);
 }
 
 let busy = false;
@@ -79,6 +89,7 @@ export async function tick() {
   busy = true;
   try {
     const gs = await loadGlobal(), gstep = stepGlobal(gs);
+    if (liteMode() && gs.ticks % 2 === 1 && gs.ticks % Math.max(1, Math.round(60 / DRIFT_MIN)) !== 0) { await setMeta("mkt_state", JSON.stringify(gs)); return 0; }   // โควตา D1 ใกล้หมด: ข้ามความผันผวนรอบคี่ (ยังเดินสถานะตลาดโลกต่อ)
     const hourly = gs.ticks % Math.max(1, Math.round(60 / DRIFT_MIN)) === 0;
     // รอบปกติอ่านเฉพาะตารางสกุลเงินกับ drift_state (เบามาก) · การค้นหาความเคลื่อนไหวล่าสุด (สแกนข้อความ/ผลวิเคราะห์) ทำเพียงชั่วโมงละครั้งเพื่อประหยัดโควตาอ่านของ D1
     const cs = await q(`select c.code,c.owner_id,c.rate,c.created_at, d.offset as off, d.decay as dec, d.last_active as last_active
@@ -86,12 +97,26 @@ export async function tick() {
       where coalesce(c.kind,'rp')='rp' and c.locked=0 and c.rate>0 and c.code!='USD'`);
     const actMap = new Map();
     if (hourly || cs.some(c => !c.last_active)) {
+      // อ่านเฉพาะสิ่งที่เกิดหลังเวลาเคลื่อนไหวล่าสุดที่บันทึกไว้ (last_active เก็บถาวรอยู่แล้ว) และข้อความใหม่เฉพาะช่วงตั้งแต่รอบที่แล้ว
+      // เดิมสแกนตาราง events/analysis_log ทั้งตารางต่อสกุลเงินทุกชั่วโมง ซึ่งโตตามจำนวนสกุลเงิน × ข้อมูล
+      const evFrom = Number(await getMeta("drift_ev_id")) || 0;
+      const [mx] = await q("select coalesce(max(id),0) as m from events");
+      const lastMsg = new Map();
+      for (const r of await q("select author_id, max(created_at) as t from events where id>? and author_id is not null group by author_id", [evFrom < mx.m ? evFrom : 0])) lastMsg.set(r.author_id, r.t);
+      await setMeta("drift_ev_id", String(mx.m));
+      const reps = new Map();
+      for (const r of await q("select user_id,code from representatives")) (reps.get(r.code) || reps.set(r.code, []).get(r.code)).push(r.user_id);
       for (const r of await q(`select c.code,
-        (select max(e.created_at) from events e where c.owner_id is not null and (e.author_id=c.owner_id or e.author_id in (select user_id from representatives r where r.code=c.code))) as msg_at,
-        (select max(a.decided_at) from awb_events a where a.code=c.code and a.status='accepted') as ev_at,
-        (select max(p.decided_at) from coop_proposals p where p.status='accepted' and (p.proposer_code=c.code or p.target_code=c.code)) as coop_at,
-        (select max(r.started_at) from analysis_log l join analysis_runs r on r.id=l.run_id where l.code=c.code and l.change_pct!=0 and l.factors like '%"direct":true%') as an_at
-        from currencies c where coalesce(c.kind,'rp')='rp' and c.locked=0 and c.rate>0 and c.code!='USD'`)) actMap.set(r.code, r);
+        (select max(a.decided_at) from awb_events a where a.code=c.code and a.status='accepted' and a.decided_at > coalesce(d.last_active,'2000-01-01')) as ev_at,
+        (select max(p.decided_at) from coop_proposals p where p.status='accepted' and (p.proposer_code=c.code or p.target_code=c.code) and p.decided_at > coalesce(d.last_active,'2000-01-01')) as coop_at,
+        (select max(r.started_at) from analysis_log l join analysis_runs r on r.id=l.run_id where l.code=c.code and l.run_id>coalesce((select max(id) from analysis_runs where started_at <= coalesce(d.last_active,'2000-01-01')),0) and l.change_pct!=0 and l.factors like '%"direct":true%') as an_at
+        from currencies c left join drift_state d on d.code=c.code
+        where coalesce(c.kind,'rp')='rp' and c.locked=0 and c.rate>0 and c.code!='USD'`)) {
+        const own = cs.find(c => c.code === r.code)?.owner_id;
+        const ids = [own, ...(reps.get(r.code) || [])].filter(Boolean);
+        const msg = ids.map(id => lastMsg.get(id)).filter(Boolean).sort().pop() || null;
+        actMap.set(r.code, { ...r, msg_at: msg });
+      }
     }
     let offs; try { offs = JSON.parse((await getMeta("drift_off")) || "{}"); } catch { offs = {}; }
     const st = []; let n = 0, top = null, sumAbs = 0;
@@ -105,7 +130,8 @@ export async function tick() {
       const off0 = Number.isFinite(offs[c.code]) ? offs[c.code] : Number(c.off) || 0, beta = betaOf(c.code);
       let off1 = off0 * (1 - REVERT) + gauss() * SIGMA * gstep.vol, jump = 0;
       if (Math.random() < JUMP_P) { jump = (Math.random() < 0.5 ? -1 : 1) * (2 + Math.random() * 3); off1 += jump; }
-      let d = beta * gstep.dg + (off1 - off0);
+      const rs = REGION.on ? regionShock(c.code, gs, gstep) : 0;
+      let d = beta * gstep.dg + rs + (off1 - off0);
       if (Math.abs(d) < 0.01) { d = d >= 0 ? 0.01 : -0.01; off1 += d; }                      // ไม่นิ่งสนิท
       d = clamp(d, -MOVE_CAP, MOVE_CAP);
       // 2) การอ่อนตัวจากความเงียบ (เฉพาะสกุลเงินที่มีเจ้าของ)

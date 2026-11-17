@@ -4,7 +4,10 @@
 //   all    เหตุการณ์ระดับโลกแบบทุกประเทศ  ทุก 2 สัปดาห์ ครั้งละ 1-3 เหตุการณ์ (ทุกประเทศที่มีสิทธิ์)
 // หลักการโลกโรลเพลย์เดิมยังอยู่: ทุกเหตุการณ์ต้องให้เจ้าของสกุลเงินกดยอมรับเอง เมื่อยอมรับแล้วค่าเงินจะทยอยปรับเป็นเฟส
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder } from "discord.js";
-import { ctx, q, sq, getMeta, setMeta, dm, COL, foot, fmt, p8, sgn, dir, unix, sqlTime, histPts, lineURL, statURL, OFFER_HOURS, TZN, sleep, ADMIN, clamp } from "./lib.js";
+import { ctx, q, sq, getMeta, setMeta, dm, COL, foot, fmt, p8, sgn, dir, unix, sqlTime, histPts, lineURL, statURL, OFFER_HOURS, TZN, sleep, ADMIN, clamp, REGION, regionFactor } from "./lib.js";
+import { SIGNED_SQL } from "./contract.js";
+import { regionOf, labelOf, regionNames } from "./region.js";
+import { RULES } from "./rules.js";
 import * as feed from "./feed.js";
 import * as phases from "./phases.js";
 import { multiOpt, resolveTargets, problems } from "./targets.js";
@@ -15,49 +18,60 @@ const eph = () => ({ flags: 64 });
 const STATUS = { accepted: "ได้รับการยอมรับแล้ว", declined: "ถูกปฏิเสธแล้ว", expired: "สิ้นสุดระยะเวลาตอบรับแล้ว" };
 
 // ================= รายการเหตุการณ์ =================
+// ทุกเหตุการณ์ต้องมี "ต้นเหตุ" (cause): ผู้กระทำที่เป็นประเทศจริงในระบบ ({a} = ประเทศผู้ก่อเหตุ/คู่กรณี) หรือเหตุภายในประเทศ/ธรรมชาติที่ระบุชัดว่าไม่มีผู้กระทำ
+//   {c} = ประเทศที่ได้รับข้อเสนอ · {a} = ประเทศต้นเหตุ (ระบบสุ่มจากประเทศที่ยอมรับสัญญาและเลือกภูมิภาคแล้ว ภูมิภาคเดียวกันก่อน) · {r} = ภูมิภาค
+//   af = ผลต่อประเทศต้นเหตุเทียบกับเป้าหมาย (เช่น ขึ้นภาษีใส่ประเทศอื่น ผู้ขึ้นภาษีได้ผลตรงข้ามเล็กน้อย = ค่าติดลบ)
+//   mutual = ประเทศต้นเหตุได้รับข้อเสนอของตนเองด้วย (เฉพาะระดับรัฐ) · ad = คำอธิบายฝั่งประเทศต้นเหตุ
 export const STATE_EVENTS = [
-  { id: "harvest", w: 10, imp: [3, 8], title: "ผลผลิตทางการเกษตรเพิ่มขึ้นเกินความคาดหมาย", desc: "ผลผลิตทางการเกษตรของ {c} เพิ่มขึ้นเกินความคาดหมาย ส่งผลให้ปริมาณการส่งออกสินค้าเกษตรเพิ่มสูงขึ้น" },
-  { id: "resource", w: 5, imp: [6, 14], title: "การค้นพบแหล่งทรัพยากรใหม่", desc: "การสำรวจพบแหล่งแร่และพลังงานขนาดใหญ่ใน {c} ซึ่งได้รับความสนใจจากนักลงทุน" },
-  { id: "trade", w: 8, imp: [4, 10], title: "ข้อตกลงการค้าฉบับใหม่", desc: "{c} บรรลุข้อตกลงการค้ากับหลายประเทศ ส่งผลให้ตลาดส่งออกขยายตัว" },
-  { id: "tourism", w: 8, imp: [3, 7], title: "ภาคการท่องเที่ยวขยายตัว", desc: "จำนวนนักท่องเที่ยวที่เดินทางเข้า {c} เพิ่มขึ้นอย่างมีนัยสำคัญ รายได้จากภาคการท่องเที่ยวเพิ่มสูงขึ้น" },
-  { id: "tech", w: 6, imp: [5, 12], title: "นวัตกรรมเทคโนโลยีครั้งสำคัญ", desc: "ภาคเอกชนชั้นนำของ {c} เปิดตัวนวัตกรรมที่ดึงดูดเงินลงทุนจากต่างประเทศ" },
-  { id: "invest", w: 7, imp: [4, 9], title: "เงินลงทุนต่างชาติไหลเข้า", desc: "นักลงทุนต่างชาติเพิ่มสัดส่วนการถือครองสินทรัพย์ใน {c}" },
-  { id: "reserve", w: 6, imp: [2, 6], title: "ธนาคารกลางเพิ่มทุนสำรองระหว่างประเทศ", desc: "ธนาคารกลางของ {c} ประกาศเพิ่มทุนสำรองระหว่างประเทศ ส่งผลให้ความเชื่อมั่นของตลาดเพิ่มขึ้น" },
-  { id: "disaster", w: 7, imp: [-12, -4], title: "ภัยพิบัติทางธรรมชาติ", desc: "เกิดภัยพิบัติทางธรรมชาติครั้งใหญ่ใน {c} สร้างความเสียหายต่อโครงสร้างพื้นฐานและห่วงโซ่อุปทาน" },
-  { id: "inflation", w: 8, imp: [-9, -3], title: "อัตราเงินเฟ้อปรับตัวสูงขึ้น", desc: "ระดับราคาสินค้าใน {c} เพิ่มขึ้นเร็วกว่าที่คาดการณ์ ส่งผลให้อำนาจซื้อของประชาชนลดลง" },
-  { id: "scandal", w: 5, imp: [-12, -5], title: "การเปิดเผยการทุจริตในหน่วยงานการเงิน", desc: "มีการเปิดเผยการทุจริตในหน่วยงานด้านการเงินของ {c} ส่งผลให้ความเชื่อมั่นลดลง" },
-  { id: "strike", w: 6, imp: [-8, -3], title: "การนัดหยุดงานในวงกว้าง", desc: "แรงงานใน {c} นัดหยุดงานในวงกว้าง ส่งผลให้ภาคการผลิตและการขนส่งหยุดชะงัก" },
-  { id: "plague", w: 4, imp: [-11, -5], title: "การแพร่ระบาดของโรคในภูมิภาค", desc: "เกิดการแพร่ระบาดของโรคใน {c} ส่งผลให้การค้าและการเดินทางถูกจำกัด" },
-  { id: "panic", w: 5, imp: [-14, -6], title: "เงินทุนไหลออกอย่างรวดเร็ว", desc: "นักลงทุนเร่งจำหน่ายสินทรัพย์ใน {c} ส่งผลให้เงินทุนไหลออกอย่างรวดเร็ว" },
-  { id: "cyber", w: 4, imp: [-10, -4], title: "การโจมตีทางไซเบอร์ต่อระบบธนาคาร", desc: "ระบบธนาคารของ {c} ถูกโจมตีทางไซเบอร์ ส่งผลให้การชำระเงินหยุดชะงักชั่วคราว" },
+  { id: "harvest", w: 9, imp: [3, 8], title: "ผลผลิตทางการเกษตรเพิ่มขึ้นเกินความคาดหมาย", desc: "ผลผลิตทางการเกษตรของ {c} เพิ่มขึ้นเกินความคาดหมาย ส่งผลให้ปริมาณการส่งออกสินค้าเกษตรเพิ่มสูงขึ้น", cause: "สภาพอากาศเอื้ออำนวยและโครงการอุดหนุนเกษตรของรัฐบาล {c} เอง (ไม่เกี่ยวกับประเทศอื่น)" },
+  { id: "resource", w: 5, imp: [6, 14], title: "การค้นพบแหล่งทรัพยากรใหม่", desc: "การสำรวจพบแหล่งแร่และพลังงานขนาดใหญ่ใน {c} ซึ่งได้รับความสนใจจากนักลงทุน", cause: "ผลสำรวจของหน่วยงานธรณีวิทยาและบริษัทพลังงานภายใน {c}" },
+  { id: "trade", w: 8, imp: [4, 10], title: "ข้อตกลงการค้าฉบับใหม่", desc: "{c} ลงนามข้อตกลงการค้ากับ {a} ลดภาษีนำเข้าและเปิดตลาดให้กันและกัน ส่งผลให้ตลาดส่งออกของ {c} ขยายตัว", cause: "ข้อตกลงทวิภาคีระหว่าง {c} และ {a}", mutual: true, af: 0.7, ad: "{a} ลงนามข้อตกลงการค้ากับ {c} ลดภาษีนำเข้าและเปิดตลาดให้กันและกัน" },
+  { id: "tourism", w: 7, imp: [3, 7], title: "ภาคการท่องเที่ยวขยายตัว", desc: "จำนวนนักท่องเที่ยวที่เดินทางเข้า {c} เพิ่มขึ้นอย่างมีนัยสำคัญ รายได้จากภาคการท่องเที่ยวเพิ่มสูงขึ้น", cause: "แคมเปญท่องเที่ยวและการผ่อนปรนวีซ่าของรัฐบาล {c}" },
+  { id: "tech", w: 6, imp: [5, 12], title: "นวัตกรรมเทคโนโลยีครั้งสำคัญ", desc: "ภาคเอกชนชั้นนำของ {c} เปิดตัวนวัตกรรมที่ดึงดูดเงินลงทุนจากต่างประเทศ", cause: "ภาคเอกชนใน {c} ได้รับการลดหย่อนภาษีวิจัยและพัฒนาจากรัฐบาล" },
+  { id: "invest", w: 6, imp: [4, 9], title: "เงินลงทุนต่างชาติไหลเข้า", desc: "กองทุนและบริษัทจาก {a} เพิ่มสัดส่วนการถือครองสินทรัพย์ใน {c}", cause: "นักลงทุนจาก {a} ตัดสินใจย้ายเงินทุนเข้า {c}", af: -0.1 },
+  { id: "reserve", w: 6, imp: [2, 6], title: "ธนาคารกลางเพิ่มทุนสำรองระหว่างประเทศ", desc: "ธนาคารกลางของ {c} ประกาศเพิ่มทุนสำรองระหว่างประเทศ ส่งผลให้ความเชื่อมั่นของตลาดเพิ่มขึ้น", cause: "มติคณะกรรมการนโยบายการเงินของ {c} เอง" },
+  { id: "taxcut", w: 5, imp: [2, 6], title: "รัฐบาลลดภาษีนิติบุคคล", desc: "รัฐบาล {c} ประกาศลดภาษีนิติบุคคลเพื่อดึงดูดการลงทุน ภาคธุรกิจขยายกิจการเพิ่มขึ้น", cause: "นโยบายของรัฐบาล {c} เอง (ผู้ตัดสินใจ: รัฐบาลของประเทศนี้)" },
+  { id: "taxhike", w: 5, imp: [-7, -2], title: "รัฐบาลขึ้นภาษีมูลค่าเพิ่ม", desc: "รัฐบาล {c} ประกาศขึ้นภาษีมูลค่าเพิ่มเพื่อลดการขาดดุลงบประมาณ ผู้บริโภคชะลอการใช้จ่าย", cause: "การตัดสินใจของรัฐบาล {c} เองเพื่ออุดการขาดดุลงบประมาณ (ผู้เพิ่มภาษี: รัฐบาลของประเทศนี้)" },
+  { id: "tariff", w: 6, imp: [-9, -3], title: "ถูกขึ้นภาษีนำเข้า", desc: "{a} ประกาศขึ้นภาษีนำเข้าสินค้าจาก {c} ผู้ส่งออกของ {c} เสียความสามารถในการแข่งขัน", cause: "{a} เป็นผู้ประกาศขึ้นภาษีนำเข้าเพื่อปกป้องอุตสาหกรรมในประเทศของตน", mutual: true, af: -0.25, ad: "{a} ประกาศขึ้นภาษีนำเข้าสินค้าจาก {c} เพื่อปกป้องอุตสาหกรรมในประเทศ รายได้ภาษีเพิ่มขึ้นแต่เสี่ยงถูกตอบโต้" },
+  { id: "sanction", w: 4, imp: [-11, -4], title: "ถูกคว่ำบาตรทางการเงิน", desc: "{a} ประกาศมาตรการคว่ำบาตรทางการเงินต่อ {c} จำกัดการเข้าถึงระบบชำระเงินและสินเชื่อ", cause: "{a} เป็นผู้ประกาศคว่ำบาตรจากข้อพิพาทกับ {c}", mutual: true, af: 0.3, ad: "{a} ประกาศคว่ำบาตรทางการเงินต่อ {c} ต้นทุนการค้าและความเสี่ยงตอบโต้ทำให้ค่าเงินของ {a} อ่อนลงเล็กน้อย" },
+  { id: "border", w: 4, imp: [-8, -3], title: "ถูกปิดด่านพรมแดน", desc: "{a} ปิดด่านพรมแดนกับ {c} การขนส่งสินค้าและการท่องเที่ยวชะงัก", cause: "{a} เป็นผู้สั่งปิดด่านจากข้อพิพาทด้านความมั่นคงกับ {c}", mutual: true, af: 0.3, ad: "{a} สั่งปิดด่านพรมแดนกับ {c} การค้าชายแดนของ {a} เองสะดุดตามไปด้วย" },
+  { id: "disaster", w: 6, imp: [-12, -4], title: "ภัยพิบัติทางธรรมชาติ", desc: "เกิดภัยพิบัติทางธรรมชาติครั้งใหญ่ใน {c} สร้างความเสียหายต่อโครงสร้างพื้นฐานและห่วงโซ่อุปทาน", cause: "ภัยธรรมชาติที่เกิดขึ้นเอง ไม่มีประเทศหรือบุคคลใดเป็นผู้ก่อ" },
+  { id: "inflation", w: 7, imp: [-9, -3], title: "อัตราเงินเฟ้อปรับตัวสูงขึ้น", desc: "ระดับราคาสินค้าใน {c} เพิ่มขึ้นเร็วกว่าที่คาดการณ์ ส่งผลให้อำนาจซื้อของประชาชนลดลง", cause: "ธนาคารกลางของ {c} เพิ่มปริมาณเงินเพื่อชดเชยงบประมาณ ร่วมกับต้นทุนนำเข้าที่สูงขึ้น" },
+  { id: "scandal", w: 5, imp: [-12, -5], title: "การเปิดเผยการทุจริตในหน่วยงานการเงิน", desc: "มีการเปิดเผยการทุจริตในหน่วยงานด้านการเงินของ {c} ส่งผลให้ความเชื่อมั่นลดลง", cause: "รายงานของหน่วยงานตรวจสอบภายใน {c} พบหลักฐานการทุจริต" },
+  { id: "strike", w: 6, imp: [-8, -3], title: "การนัดหยุดงานในวงกว้าง", desc: "แรงงานใน {c} นัดหยุดงานในวงกว้าง ส่งผลให้ภาคการผลิตและการขนส่งหยุดชะงัก", cause: "สหภาพแรงงานใน {c} ประท้วงเรื่องค่าจ้างและมาตรการรัดเข็มขัดของรัฐบาล" },
+  { id: "plague", w: 4, imp: [-11, -5], title: "การแพร่ระบาดของโรค", desc: "เกิดการแพร่ระบาดของโรคใน {c} ส่งผลให้การค้าและการเดินทางถูกจำกัด", cause: "การระบาดที่เริ่มขึ้นภายใน {c} เอง" },
+  { id: "panic", w: 5, imp: [-14, -6], title: "เงินทุนไหลออกอย่างรวดเร็ว", desc: "นักลงทุนเร่งจำหน่ายสินทรัพย์ใน {c} ส่งผลให้เงินทุนไหลออกอย่างรวดเร็ว", cause: "ตัวเลขการขาดดุลที่สูงกว่าคาดของ {c} ทำให้นักลงทุนเร่งขาย" },
+  { id: "cyber", w: 4, imp: [-10, -4], title: "การโจมตีทางไซเบอร์ต่อระบบธนาคาร", desc: "ระบบธนาคารของ {c} ถูกโจมตีทางไซเบอร์ ส่งผลให้การชำระเงินหยุดชะงักชั่วคราว", cause: "กลุ่มแฮกเกอร์ที่ไม่ทราบฝ่ายโจมตีระบบธนาคารของ {c} (ยังไม่มีประเทศใดถูกระบุว่าอยู่เบื้องหลัง)" },
 ];
-// ระดับโลกแบบหลายประเทศ: imp = ค่ากลางของเหตุการณ์ (แต่ละประเทศได้ 60%-140% ของค่านี้ จึงไม่เท่ากันทุกประเทศ)
+// ระดับหลายประเทศ: เกิดภายในภูมิภาคเดียวกัน · ประเทศต้นเหตุ {a} อยู่ในกลุ่มและได้ข้อเสนอด้วย (af = ตัวคูณของประเทศต้นเหตุ)
 export const MULTI_EVENTS = [
-  { id: "m_pact", w: 8, imp: [3, 9], title: "ข้อตกลงความร่วมมือเศรษฐกิจระหว่างหลายประเทศ", desc: "กลุ่มประเทศลงนามข้อตกลงความร่วมมือทางเศรษฐกิจ ลดอุปสรรคทางการค้าและดึงดูดเงินลงทุนร่วมกัน" },
-  { id: "m_corridor", w: 6, imp: [4, 10], title: "โครงการเส้นทางคมนาคมข้ามพรมแดน", desc: "โครงการถนน รถไฟ และท่าเรือเชื่อมหลายประเทศเปิดใช้งาน ช่วยให้การขนส่งสินค้าเติบโต" },
-  { id: "m_boom", w: 5, imp: [3, 8], title: "ภาคอุตสาหกรรมของภูมิภาคเติบโตพร้อมกัน", desc: "ความต้องการสินค้าจากภูมิภาคเพิ่มสูงขึ้น ส่งผลดีต่อภาคการผลิตของหลายประเทศ" },
-  { id: "m_drought", w: 7, imp: [-9, -3], title: "ภัยแล้งและภัยพิบัติข้ามพรมแดน", desc: "ภัยธรรมชาติขนาดใหญ่กระทบหลายประเทศในภูมิภาคพร้อมกัน ผลผลิตและการขนส่งเสียหาย" },
-  { id: "m_plague", w: 5, imp: [-11, -4], title: "โรคระบาดแพร่ข้ามประเทศ", desc: "โรคระบาดแพร่กระจายข้ามพรมแดน หลายประเทศจำกัดการค้าและการเดินทาง" },
-  { id: "m_energy", w: 6, imp: [-12, -4], title: "วิกฤตพลังงานในภูมิภาค", desc: "ราคาพลังงานในภูมิภาคพุ่งสูง ต้นทุนการผลิตของหลายประเทศเพิ่มขึ้นอย่างรวดเร็ว" },
-  { id: "m_contagion", w: 5, imp: [-14, -5], title: "ความตื่นตระหนกทางการเงินลุกลามข้ามประเทศ", desc: "ความตื่นตระหนกของนักลงทุนลุกลามจากตลาดหนึ่งไปยังอีกหลายตลาด เงินทุนไหลออกพร้อมกัน" },
-  { id: "m_tension", w: 5, imp: [-10, -4], title: "ความตึงเครียดทางการทูตในภูมิภาค", desc: "ความขัดแย้งทางการทูตและการปิดพรมแดนบางส่วน ทำให้การค้าระหว่างประเทศชะงัก" },
-  { id: "m_refugee", w: 3, imp: [-8, -3], title: "วิกฤตผู้อพยพข้ามพรมแดน", desc: "การอพยพของประชาชนจำนวนมากสร้างแรงกดดันต่องบประมาณและเศรษฐกิจของหลายประเทศ" },
+  { id: "m_pact", w: 8, imp: [3, 9], title: "ข้อตกลงความร่วมมือเศรษฐกิจระหว่างหลายประเทศ", desc: "กลุ่มประเทศในภูมิภาค {r} ลงนามข้อตกลงความร่วมมือทางเศรษฐกิจ ลดอุปสรรคทางการค้าและดึงดูดเงินลงทุนร่วมกัน", cause: "{a} เป็นผู้ริเริ่มและเป็นเจ้าภาพร่างข้อตกลง", af: 1.2 },
+  { id: "m_corridor", w: 6, imp: [4, 10], title: "โครงการเส้นทางคมนาคมข้ามพรมแดน", desc: "โครงการถนน รถไฟ และท่าเรือเชื่อมหลายประเทศในภูมิภาค {r} เปิดใช้งาน ช่วยให้การขนส่งสินค้าเติบโต", cause: "{a} เป็นผู้ลงทุนก่อสร้างหลักและผู้ริเริ่มโครงการ", af: 1.3 },
+  { id: "m_boom", w: 5, imp: [3, 8], title: "ภาคอุตสาหกรรมของภูมิภาคเติบโตพร้อมกัน", desc: "ความต้องการสินค้าจากภูมิภาค {r} เพิ่มสูงขึ้น ส่งผลดีต่อภาคการผลิตของหลายประเทศ", cause: "ความต้องการนำเข้าที่เพิ่มขึ้นจาก {a} ซึ่งเป็นตลาดใหญ่ในภูมิภาค", af: 1.1 },
+  { id: "m_drought", w: 7, imp: [-9, -3], title: "ภัยแล้งและภัยพิบัติข้ามพรมแดน", desc: "ภัยธรรมชาติขนาดใหญ่กระทบหลายประเทศในภูมิภาค {r} พร้อมกัน ผลผลิตและการขนส่งเสียหาย", cause: "ภัยธรรมชาติที่เกิดขึ้นเอง ไม่มีประเทศใดเป็นผู้ก่อ" },
+  { id: "m_plague", w: 5, imp: [-11, -4], title: "โรคระบาดแพร่ข้ามประเทศ", desc: "โรคระบาดแพร่กระจายข้ามพรมแดนในภูมิภาค {r} หลายประเทศจำกัดการค้าและการเดินทาง", cause: "การระบาดเริ่มต้นที่ {a} และแพร่ตามเส้นทางการค้า", af: 1.3 },
+  { id: "m_energy", w: 6, imp: [-12, -4], title: "วิกฤตพลังงานในภูมิภาค", desc: "ราคาพลังงานในภูมิภาค {r} พุ่งสูง ต้นทุนการผลิตของหลายประเทศเพิ่มขึ้นอย่างรวดเร็ว", cause: "{a} ผู้ผลิตพลังงานหลักของภูมิภาค ลดกำลังการผลิตและขึ้นราคาส่งออก", af: -0.3 },
+  { id: "m_contagion", w: 5, imp: [-14, -5], title: "ความตื่นตระหนกทางการเงินลุกลามข้ามประเทศ", desc: "ความตื่นตระหนกของนักลงทุนลุกลามในภูมิภาค {r} เงินทุนไหลออกจากหลายตลาดพร้อมกัน", cause: "การล้มของธนาคารพาณิชย์รายใหญ่ใน {a} ทำให้ความเชื่อมั่นพังลุกลาม", af: 1.3 },
+  { id: "m_tension", w: 5, imp: [-10, -4], title: "ความตึงเครียดทางการทูตในภูมิภาค", desc: "ความขัดแย้งทางการทูตในภูมิภาค {r} และการปิดพรมแดนบางส่วน ทำให้การค้าระหว่างประเทศชะงัก", cause: "{a} เป็นผู้ปิดด่านและประกาศภาษีตอบโต้ในข้อพิพาทกับประเทศเพื่อนบ้าน", af: 0.6 },
+  { id: "m_refugee", w: 3, imp: [-8, -3], title: "วิกฤตผู้อพยพข้ามพรมแดน", desc: "การอพยพของประชาชนจำนวนมากในภูมิภาค {r} สร้างแรงกดดันต่องบประมาณและเศรษฐกิจของหลายประเทศ", cause: "ความไม่สงบภายใน {a} ทำให้ประชาชนอพยพข้ามพรมแดน", af: 1.2 },
 ];
-// ระดับโลกแบบทุกประเทศ
+// ระดับทุกประเทศ: {a} = ประเทศต้นกำเนิดของเหตุการณ์ (ภูมิภาคของ {a} รับผลเต็ม ภูมิภาคอื่นลดลงตามตัวคูณข้ามภูมิภาค)
 export const ALL_EVENTS = [
-  { id: "a_recovery", w: 7, imp: [3, 8], title: "เศรษฐกิจโลกฟื้นตัวทั่วโลก", desc: "ตัวเลขเศรษฐกิจโลกดีกว่าคาด ความเชื่อมั่นของนักลงทุนทั่วโลกเพิ่มขึ้น" },
-  { id: "a_tech", w: 5, imp: [4, 10], title: "การปฏิวัติเทคโนโลยีระดับโลก", desc: "นวัตกรรมใหม่ยกระดับผลิตภาพของเศรษฐกิจทั่วโลก ดึงดูดเงินลงทุนไหลเข้าทุกตลาด" },
-  { id: "a_peace", w: 4, imp: [3, 8], title: "ข้อตกลงสันติภาพและความร่วมมือระดับโลก", desc: "ประชาคมโลกบรรลุข้อตกลงลดความขัดแย้ง ลดความเสี่ยงทางภูมิรัฐศาสตร์ทั่วโลก" },
-  { id: "a_liquidity", w: 5, imp: [3, 7], title: "สภาพคล่องทางการเงินโลกเพิ่มขึ้น", desc: "ธนาคารกลางหลักทั่วโลกผ่อนคลายนโยบาย สภาพคล่องล้นระบบ เงินทุนไหลสู่ทุกตลาด" },
-  { id: "a_recession", w: 7, imp: [-11, -4], title: "เศรษฐกิจโลกถดถอย", desc: "อุปสงค์ทั่วโลกหดตัวลง การค้าและการลงทุนชะลอตัวพร้อมกันทุกภูมิภาค" },
-  { id: "a_crisis", w: 5, imp: [-16, -6], title: "วิกฤตการเงินโลก", desc: "ระบบการเงินโลกสั่นคลอน เงินทุนไหลออกจากทุกตลาด ความเชื่อมั่นลดลงอย่างรวดเร็ว" },
-  { id: "a_oil", w: 6, imp: [-10, -3], title: "ราคาพลังงานโลกพุ่งสูง", desc: "ราคาน้ำมันและพลังงานทั่วโลกพุ่งสูงอย่างรวดเร็ว ต้นทุนการผลิตและการขนส่งเพิ่มขึ้นทุกประเทศ" },
-  { id: "a_pandemic", w: 4, imp: [-13, -5], title: "โรคระบาดใหญ่ทั่วโลก", desc: "โรคระบาดแพร่ไปทั่วโลก การเดินทาง การค้า และการผลิตหยุดชะงักในทุกประเทศ" },
-  { id: "a_tradewar", w: 5, imp: [-10, -4], title: "สงครามการค้าระดับโลก", desc: "ประเทศใหญ่ขึ้นภาษีและกีดกันการค้า ห่วงโซ่อุปทานโลกปั่นป่วน" },
-  { id: "a_climate", w: 4, imp: [-10, -4], title: "ภัยพิบัติด้านภูมิอากาศระดับโลก", desc: "สภาพอากาศสุดขั้วทั่วโลก ผลผลิตทางการเกษตรและโครงสร้างพื้นฐานเสียหายในทุกภูมิภาค" },
-  { id: "a_cyber", w: 3, imp: [-9, -4], title: "การโจมตีทางไซเบอร์ต่อระบบการเงินโลก", desc: "ระบบชำระเงินระหว่างประเทศถูกโจมตี การโอนเงินและการค้าทั่วโลกหยุดชะงักชั่วคราว" },
+  { id: "a_recovery", w: 7, imp: [3, 8], title: "เศรษฐกิจโลกฟื้นตัวทั่วโลก", desc: "ตัวเลขเศรษฐกิจโลกดีกว่าคาด ความเชื่อมั่นของนักลงทุนทั่วโลกเพิ่มขึ้น", cause: "ตัวเลข GDP และการบริโภคของ {a} เกินคาด เป็นจุดเปลี่ยนความเชื่อมั่นระดับโลก", af: 1.3 },
+  { id: "a_tech", w: 5, imp: [4, 10], title: "การปฏิวัติเทคโนโลยีระดับโลก", desc: "นวัตกรรมใหม่ยกระดับผลิตภาพของเศรษฐกิจทั่วโลก ดึงดูดเงินลงทุนไหลเข้าทุกตลาด", cause: "{a} เป็นผู้เปิดตัวนวัตกรรมและเปิดสิทธิ์การใช้งานให้ทั่วโลก", af: 1.4 },
+  { id: "a_peace", w: 4, imp: [3, 8], title: "ข้อตกลงสันติภาพและความร่วมมือระดับโลก", desc: "ประชาคมโลกบรรลุข้อตกลงลดความขัดแย้ง ลดความเสี่ยงทางภูมิรัฐศาสตร์ทั่วโลก", cause: "{a} เป็นเจ้าภาพการประชุมสุดยอดและผู้ไกล่เกลี่ยหลัก", af: 1.2 },
+  { id: "a_liquidity", w: 5, imp: [3, 7], title: "สภาพคล่องทางการเงินโลกเพิ่มขึ้น", desc: "ธนาคารกลางหลักผ่อนคลายนโยบาย สภาพคล่องล้นระบบ เงินทุนไหลสู่ทุกตลาด", cause: "ธนาคารกลางของ {a} ลดอัตราดอกเบี้ยและอัดฉีดสภาพคล่อง ธนาคารกลางอื่นทำตาม", af: 1.2 },
+  { id: "a_recession", w: 7, imp: [-11, -4], title: "เศรษฐกิจโลกถดถอย", desc: "อุปสงค์ทั่วโลกหดตัวลง การค้าและการลงทุนชะลอตัวพร้อมกัน", cause: "การหดตัวของอุปสงค์และการผิดนัดชำระหนี้ภาคเอกชนใน {a} ลุกลามไปทั่วโลก", af: 1.4 },
+  { id: "a_crisis", w: 5, imp: [-16, -6], title: "วิกฤตการเงินโลก", desc: "ระบบการเงินโลกสั่นคลอน เงินทุนไหลออกจากทุกตลาด ความเชื่อมั่นลดลงอย่างรวดเร็ว", cause: "การล้มละลายของสถาบันการเงินรายใหญ่ใน {a} ทำให้ตลาดตื่นตระหนก", af: 1.5 },
+  { id: "a_oil", w: 6, imp: [-10, -3], title: "ราคาพลังงานโลกพุ่งสูง", desc: "ราคาน้ำมันและพลังงานทั่วโลกพุ่งสูงอย่างรวดเร็ว ต้นทุนการผลิตและการขนส่งเพิ่มขึ้นทุกประเทศ", cause: "{a} ผู้ผลิตรายใหญ่ ประกาศลดกำลังผลิตน้ำมัน (ผู้ผลิตได้ประโยชน์จากราคาที่สูงขึ้น)", af: -0.3 },
+  { id: "a_pandemic", w: 4, imp: [-13, -5], title: "โรคระบาดใหญ่ทั่วโลก", desc: "โรคระบาดแพร่ไปทั่วโลก การเดินทาง การค้า และการผลิตหยุดชะงัก", cause: "ตรวจพบต้นตอการระบาดครั้งแรกใน {a} ก่อนแพร่ตามเส้นทางการเดินทางทั่วโลก", af: 1.3 },
+  { id: "a_tradewar", w: 5, imp: [-10, -4], title: "สงครามการค้าระดับโลก", desc: "ภาษีนำเข้าถูกขึ้นเป็นลูกโซ่ ห่วงโซ่อุปทานโลกปั่นป่วน", cause: "{a} ประกาศขึ้นภาษีนำเข้าเป็นวงกว้าง ประเทศคู่ค้าตอบโต้ตามกัน (ผู้ขึ้นภาษีรับผลตอบโต้ด้วย)", af: 0.5 },
+  { id: "a_climate", w: 4, imp: [-10, -4], title: "ภัยพิบัติด้านภูมิอากาศระดับโลก", desc: "สภาพอากาศสุดขั้วทั่วโลก ผลผลิตทางการเกษตรและโครงสร้างพื้นฐานเสียหายในทุกภูมิภาค", cause: "ปรากฏการณ์ภูมิอากาศที่เกิดขึ้นเอง ไม่มีประเทศใดเป็นผู้ก่อ" },
+  { id: "a_cyber", w: 3, imp: [-9, -4], title: "การโจมตีทางไซเบอร์ต่อระบบการเงินโลก", desc: "ระบบชำระเงินระหว่างประเทศถูกโจมตี การโอนเงินและการค้าทั่วโลกหยุดชะงักชั่วคราว", cause: "ผู้โจมตีเจาะผ่านโครงสร้างพื้นฐานชำระเงินที่ตั้งอยู่ใน {a} (ยังไม่ระบุผู้อยู่เบื้องหลัง)", af: 1.2 },
 ];
 const CATALOG = { state: STATE_EVENTS, multi: MULTI_EVENTS, all: ALL_EVENTS };
+const needsActor = e => /\{a\}/.test(`${e.desc} ${e.cause}`);
+const fill = (t, v) => String(t || "").replaceAll("{c}", v.c || "").replaceAll("{a}", v.a || "").replaceAll("{r}", v.r || "");
 const SCOPE_TH = { state: "ระดับรัฐ", multi: "ระดับโลก · หลายประเทศ", all: "ระดับโลก · ทุกประเทศ", wb: "คำแนะนำของธนาคารโลก" };
 
 const pickWeighted = list => { let r = Math.random() * list.reduce((s, e) => s + e.w, 0); return list.find(e => (r -= e.w) < 0) || list[0]; };
@@ -125,44 +139,88 @@ async function offerPayload(ev, c) {
     .addFields(
       { name: "ผลต่ออัตราแลกเปลี่ยนหากยอมรับเหตุการณ์", value: `${dir(ev.impact)} ${sgn(ev.impact)}\n${fmt(c.rate)} USD เป็น ${fmt(nr)} USD (ทยอยปรับเป็นเฟส)`, inline: true },
       { name: "กำหนดตอบรับ", value: `<t:${unix(ev.expires_at)}:R>`, inline: true });
-  if (scope !== "state") e.addFields({ name: "ประเภท", value: SCOPE_TH[scope], inline: true });
+  if (ev.cause) e.addFields({ name: "ต้นเหตุ / ที่มา", value: String(ev.cause).slice(0, 900) });
+  if (scope !== "state") e.addFields({ name: "ประเภท", value: SCOPE_TH[scope] + (ev.region_id ? ` · ภูมิภาค ${labelOf(ev.region_id)}` : ""), inline: true });
   e.setImage(lineURL(pts, ev.impact >= 0, 560, 220))
     .setFooter({ text: "การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายในกำหนด เหตุการณ์จะไม่มีผลใดๆ" });
   return { embeds: [e], components: [row(btn(`ev:a:${ev.id}`, "ยอมรับเหตุการณ์", ButtonStyle.Success), btn(`ev:d:${ev.id}`, "ปฏิเสธ", ButtonStyle.Danger))] };
 }
 
-// สร้างข้อเสนอให้สกุลเงินหนึ่ง: opts = { event (ที่เลือกไว้แล้ว), scope, group_id, impact, body }
-export async function createOffer(c, opts = {}) {
-  const scope = opts.scope || "state", e = opts.event || pickWeighted(STATE_EVENTS);
-  const impact = opts.impact ?? between(e.imp), body = opts.body || e.desc.replace("{c}", c.country);
-  await q("insert into awb_events (code,owner_id,type,title,body,impact,expires_at,scope,group_id) values (?,?,?,?,?,?,?,?,?)",
-    [c.code, c.owner_id, e.id, e.title, body, impact, sqlTime(Date.now() + OFFER_HOURS * 3600e3), scope, opts.group_id ?? null]);
-  const [ev] = await q("select * from awb_events where code=? order by id desc limit 1", [c.code]);
-  const payload = await offerPayload(ev, c);
-  console.log(`[event] ข้อเสนอ ${scope} ${c.code} "${e.title}" ${sgn(impact)} (id ${ev.id})`);
-  if (await dm(c.owner_id, payload)) return "dm";
-  try {
-    const id = await feed.channelOf("events") || await getMeta("announce");
-    if (id) {
-      const ch = await ctx.bot.channels.fetch(id);
-      await ch.send({ content: `<@${c.owner_id}> ขอแจ้งข้อเสนอเหตุการณ์สำหรับสกุลเงิน ${c.code}`, ...payload, allowedMentions: { users: [c.owner_id] } });
-      return "channel";
-    }
-  } catch (err) { console.error("offer channel:", err.message); }
-  return "none";
+// ผู้มีสิทธิ์เป็นประเทศต้นเหตุ/คู่กรณี: ต้องมีเจ้าของที่ยอมรับสัญญาฉบับปัจจุบัน ไม่ล็อก ยังมีมูลค่า และเลือกภูมิภาคแล้ว (ถ้าระบบมีภูมิภาค)
+async function actorPool(excludeCodes = []) {
+  const ex = new Set(excludeCodes.map(x => String(x).toUpperCase()));
+  const rs = await q(`select c.code,c.name,c.country,c.rate,c.owner_id from currencies c
+    where c.owner_id is not null and c.locked=0 and c.rate>0 and coalesce(c.kind,'rp')='rp'
+    and c.created_at <= datetime('now','-${Math.floor(NEW_CURRENCY_DAYS)} day') and ${SIGNED_SQL("c")}`);
+  return rs.filter(c => !ex.has(c.code) && (!REGION.on || regionOf(c.code) != null));
+}
+// เลือกประเทศต้นเหตุ: ภูมิภาคเดียวกับเป้าหมาย 80% (ถ้ามี) ที่เหลือสุ่มข้ามภูมิภาค
+function chooseActor(target, pool) {
+  if (!pool.length) return null;
+  const same = pool.filter(p => REGION.on && regionOf(p.code) != null && regionOf(p.code) === regionOf(target.code));
+  const use = same.length && (Math.random() < 0.8 || same.length === pool.length) ? same : pool;
+  return use[Math.floor(Math.random() * use.length)];
 }
 
-// สกุลเงินที่มีสิทธิ์รับเหตุการณ์: มีเจ้าของ ไม่ล็อก ยังมีมูลค่า เจ้าของยอมรับสัญญาแล้ว ไม่มีข้อเสนอค้าง และเจ้าของไม่ปิดการแจ้งเตือน
+// สร้างข้อเสนอให้สกุลเงินหนึ่ง: opts = { event, scope, group_id, impact, body, actor (แถวสกุลเงิน), cause, regionId, noMutual }
+// ทุกข้อเสนอเก็บ cause และ actor_code ไว้ในฐานข้อมูลและแสดงให้เจ้าของเห็น เหตุการณ์ที่ต้องมีผู้กระทำจะไม่ถูกสร้างถ้าหาผู้กระทำจริงไม่ได้
+export async function createOffer(c, opts = {}) {
+  const scope = opts.scope || "state";
+  let e = opts.event, actor = opts.actor || null;
+  if (!e) {
+    const pool = await actorPool([c.code]);
+    const list = STATE_EVENTS.filter(x => !needsActor(x) || pool.length);
+    e = pickWeighted(list);
+    if (needsActor(e)) actor = chooseActor(c, pool);
+  } else if (needsActor(e) && !actor && e.id !== "wb") {
+    actor = chooseActor(c, await actorPool([c.code]));
+    if (!actor) return "none";                                              // ไม่มีต้นเหตุที่เป็นประเทศจริง จึงไม่สร้างเหตุการณ์ที่อ้างถึงผู้กระทำ
+  }
+  const vars = { c: c.country || c.code, a: actor ? (actor.country || actor.code) : "", r: opts.regionId ? labelOf(opts.regionId) : "" };
+  const impact = opts.impact ?? between(e.imp);
+  const body = opts.body || fill(e.desc, vars);
+  const cause = opts.cause ?? (e.cause ? fill(e.cause, vars) : "");
+  await q("insert into awb_events (code,owner_id,type,title,body,impact,expires_at,scope,group_id,actor_code,cause,region_id) values (?,?,?,?,?,?,?,?,?,?,?,?)",
+    [c.code, c.owner_id, e.id, e.title, body, impact, sqlTime(Date.now() + OFFER_HOURS * 3600e3), scope, opts.group_id ?? null, actor?.code || null, cause || null, opts.regionId ?? null]);
+  const [ev] = await q("select * from awb_events where code=? order by id desc limit 1", [c.code]);
+  const payload = await offerPayload(ev, c);
+  console.log(`[event] ข้อเสนอ ${scope} ${c.code} "${e.title}" ${sgn(impact)} ต้นเหตุ ${actor?.code || "-"} (id ${ev.id})`);
+  let how = "none";
+  if (await dm(c.owner_id, payload)) how = "dm";
+  else {
+    try {
+      const id = await feed.channelOf("events") || await getMeta("announce");
+      if (id) {
+        const ch = await ctx.bot.channels.fetch(id);
+        await ch.send({ content: `<@${c.owner_id}> ขอแจ้งข้อเสนอเหตุการณ์สำหรับสกุลเงิน ${c.code}`, ...payload, allowedMentions: { users: [c.owner_id] } });
+        how = "channel";
+      }
+    } catch (err) { console.error("offer channel:", err.message); }
+  }
+  // เหตุการณ์ระดับรัฐที่มีคู่กรณี: ประเทศต้นเหตุได้ข้อเสนอของตนเองด้วย (ต้องกดยอมรับเอง)
+  if (how !== "none" && scope === "state" && e.mutual && actor && !opts.noMutual) {
+    try {
+      const [pend] = await q("select 1 as x from awb_events where code=? and status='pending' limit 1", [actor.code]);
+      if (!pend) {
+        const aImp = Math.round(impact * (e.af ?? 0.5) * 10) / 10;
+        if (Math.abs(aImp) >= 0.1) await createOffer(actor, { event: { ...e, id: e.id + "_a", title: e.title + " (ฝั่งผู้ดำเนินการ)" }, scope: "state", impact: aImp, body: fill(e.ad || e.desc, { c: c.country || c.code, a: actor.country || actor.code }), cause: fill(e.cause, vars), actor: c, noMutual: true });
+      }
+    } catch (err) { console.error("mutual offer:", err.message); }
+  }
+  return how;
+}
+
+// สกุลเงินที่มีสิทธิ์รับเหตุการณ์: มีเจ้าของ ไม่ล็อก ยังมีมูลค่า เจ้าของยอมรับสัญญาฉบับปัจจุบัน เลือกภูมิภาคแล้ว ไม่มีข้อเสนอค้าง และเจ้าของไม่ปิดการแจ้งเตือน
 async function eligible({ minAgeDays = NEW_CURRENCY_DAYS, cooldownDays = 0 } = {}) {
   const rs = await q(`select c.code,c.name,c.country,c.rate,c.owner_id from currencies c
     where c.owner_id is not null and c.locked=0 and c.rate>0 and coalesce(c.kind,'rp')='rp'
     and c.created_at <= datetime('now','-${Math.floor(minAgeDays)} day')
-    and exists (select 1 from contracts k where k.user_id=c.owner_id and k.code=c.code and k.status='accepted')
+    and ${SIGNED_SQL("c")}
     and not exists (select 1 from awb_events e where e.code=c.code and e.status='pending')
     ${cooldownDays > 0 ? `and not exists (select 1 from awb_events e where e.code=c.code and e.created_at > datetime('now','-${Math.floor(cooldownDays)} day'))` : ""}`);
   if (!rs.length) return [];
   const off = new Set((await q(`select k from meta where v='0' and k like 'dm:%'`)).map(x => x.k));
-  return rs.filter(c => !off.has("dm:" + c.owner_id));
+  return rs.filter(c => !off.has("dm:" + c.owner_id) && (!REGION.on || regionOf(c.code) != null));
 }
 
 // ================= เหตุการณ์ระดับรัฐ =================
@@ -174,32 +232,60 @@ export async function fireState() {
 }
 
 // ================= เหตุการณ์ระดับโลก (หลายประเทศ / ทุกประเทศ) =================
+// multi: เลือกภูมิภาคที่มีประเทศมีสิทธิ์ตั้งแต่ 2 ประเทศ แล้วสุ่ม 2-6 ประเทศจากภูมิภาคนั้น (ถ้าระบบยังไม่มีภูมิภาคจะสุ่มจากทั้งหมด)
+// all: ทุกประเทศที่มีสิทธิ์ · ประเทศต้นกำเนิดรับผลเต็ม ภูมิภาคเดียวกันเต็ม ภูมิภาคอื่นลดตามตัวคูณข้ามภูมิภาค
 // opts: { eventId, codes (เฉพาะ multi), manual }
 export async function fireWorld(scope, opts = {}) {
-  const list = CATALOG[scope], e = (opts.eventId && list.find(x => x.id === opts.eventId)) || pickWeighted(list);
+  const list = CATALOG[scope];
   let pool = await eligible();
   if (opts.codes?.length) { const want = new Set(opts.codes); pool = pool.filter(c => want.has(c.code)); }
+  let regionId = null;
   if (scope === "multi") {
     if (pool.length < 2) return { sent: 0, why: "ต้องมีสกุลเงินที่มีสิทธิ์อย่างน้อย 2 สกุล" };
-    if (!opts.codes?.length) pool = shuffle(pool).slice(0, Math.min(pool.length, 2 + Math.floor(Math.random() * Math.min(5, Math.max(1, Math.ceil(pool.length * 0.4))))));
+    if (!opts.codes?.length) {
+      if (REGION.on) {
+        const groups = new Map();
+        for (const c of pool) { const r = regionOf(c.code); if (r != null) (groups.get(r) || groups.set(r, []).get(r)).push(c); }
+        const ok = [...groups].filter(([, v]) => v.length >= 2);
+        if (!ok.length) return { sent: 0, why: "ไม่มีภูมิภาคที่มีประเทศมีสิทธิ์อย่างน้อย 2 ประเทศ (ตรวจ /region list และการยอมรับสัญญา)" };
+        const total = ok.reduce((a, [, v]) => a + v.length, 0); let r = Math.random() * total, pick = ok[0];
+        for (const g of ok) { r -= g[1].length; if (r < 0) { pick = g; break; } }
+        regionId = pick[0]; pool = shuffle(pick[1]).slice(0, Math.min(pick[1].length, 2 + Math.floor(Math.random() * 5)));
+      } else pool = shuffle(pool).slice(0, Math.min(pool.length, 2 + Math.floor(Math.random() * Math.min(5, Math.max(1, Math.ceil(pool.length * 0.4))))));
+    } else if (REGION.on) {
+      const rs = new Set(pool.map(c => regionOf(c.code))); if (rs.size === 1) regionId = [...rs][0];
+    }
   } else if (!pool.length) return { sent: 0, why: "ไม่มีสกุลเงินที่มีสิทธิ์" };
-  await q("insert into world_events (scope,type,title,body,n_targets) values (?,?,?,?,?)", [scope, e.id, e.title, e.desc, pool.length]);
+
+  // ต้นเหตุ: เลือกประเทศจริง (multi: จากสมาชิกในกลุ่ม · all: จากประเทศที่ยอมรับสัญญา) เหตุการณ์ที่ต้องมีผู้กระทำจะไม่ถูกเลือกถ้าไม่มีผู้กระทำ
+  const actors = scope === "multi" ? pool : await actorPool();
+  const usable = list.filter(x => !needsActor(x) || actors.length);
+  const e = (opts.eventId && list.find(x => x.id === opts.eventId && (!needsActor(x) || actors.length))) || pickWeighted(usable);
+  const actor = needsActor(e) ? actors[Math.floor(Math.random() * actors.length)] : null;
+  const vars = { c: "", a: actor ? (actor.country || actor.code) : "", r: regionId ? labelOf(regionId) : "" };
+  const desc = fill(e.desc, vars), cause = fill(e.cause, vars);
+  await q("insert into world_events (scope,type,title,body,n_targets,origin_code,cause) values (?,?,?,?,?,?,?)", [scope, e.id, e.title, desc, pool.length, actor?.code || null, cause]);
   const [w] = await q("select id from world_events order by id desc limit 1");
   const sent = [], fail = [];
   const head = new EmbedBuilder().setColor(COL.blue).setTitle(`เหตุการณ์${SCOPE_TH[scope]} · ${e.title}`)
-    .setDescription(`${e.desc}\n\n**${scope === "all" ? "ทุกประเทศที่มีสิทธิ์" : "ประเทศที่เกี่ยวข้อง"} (${pool.length})**\n${pool.map(c => `${c.country} (${c.code})`).join(" · ").slice(0, 1500)}\n\nเจ้าของสกุลเงินแต่ละประเทศจะได้รับข้อเสนอ และต้องกดยอมรับเองภายใน ${OFFER_HOURS} ชั่วโมง ผลต่อค่าเงินของแต่ละประเทศไม่เท่ากัน`)
+    .setDescription(`${desc}\n\n**ต้นเหตุ:** ${cause}${regionId ? `\n**ภูมิภาค:** ${labelOf(regionId)}` : ""}\n\n**${scope === "all" ? "ทุกประเทศที่มีสิทธิ์" : "ประเทศที่เกี่ยวข้อง"} (${pool.length})**\n${pool.map(c => `${c.country} (${c.code})`).join(" · ").slice(0, 1400)}\n\nเจ้าของสกุลเงินแต่ละประเทศจะได้รับข้อเสนอ และต้องกดยอมรับเองภายใน ${RULES.offerHours} ชั่วโมง ผลต่อแต่ละประเทศไม่เท่ากัน`)
     .setFooter(foot()).setTimestamp();
   await feed.post("events", { embeds: [head] });
   for (const c of pool) {
+    const isActor = actor && c.code === actor.code;
     const factor = 0.6 + Math.random() * 0.8, base = between(e.imp);
-    let impact = Math.round(base * factor * 10) / 10; if (Math.abs(impact) < 0.5) impact = Math.sign(base) * 0.5;
-    const how = await createOffer(c, { event: e, scope, group_id: w.id, impact, body: `${e.desc} (ผลกระทบต่อ ${c.country})` }).catch(() => "none");
+    // ภูมิภาค: ต้นเหตุและประเทศภูมิภาคเดียวกันรับเต็ม · ภูมิภาคอื่น (เฉพาะเหตุการณ์ทุกประเทศ) ลดลงตามตัวคูณข้ามภูมิภาค
+    const reg = scope === "all" && actor ? 0.5 + 0.5 * regionFactor([actor.code], c.code) : 1;
+    let impact = Math.round(base * factor * (isActor ? (e.af ?? 1) : 1) * reg * 10) / 10;
+    if (Math.abs(impact) < 0.5 && !(isActor && (e.af ?? 1) < 0)) impact = Math.sign(base) * 0.5;
+    const body = isActor ? `${desc} (ผลกระทบต่อ ${c.country} ในฐานะประเทศต้นเหตุ)` : `${desc} (ผลกระทบต่อ ${c.country})`;
+    const how = await createOffer(c, { event: e, scope, group_id: w.id, impact, body, cause, actor: actor && !isActor ? actor : (isActor ? actor : null), regionId }).catch(() => "none");
     (how === "none" ? fail : sent).push(c.code);
     await sleep(500);                                         // เว้นจังหวะ ไม่ชนข้อจำกัดอัตราการส่งข้อความของ Discord
   }
   await q("update world_events set n_targets=? where id=?", [sent.length, w.id]);
   if (!sent.length) await q("update world_events set status='closed', summarized=1 where id=?", [w.id]);
-  return { sent: sent.length, fail, id: w.id, title: e.title, targets: pool.length };
+  return { sent: sent.length, fail, id: w.id, title: e.title, targets: pool.length, actor: actor?.code || null, region: regionId ? labelOf(regionId) : null };
 }
 
 // ปิดเหตุการณ์ระดับโลกเมื่อทุกข้อเสนอมีผลตอบรับหรือหมดเวลาแล้ว แล้วโพสต์สรุปเป็นข้อความเดียว
@@ -272,7 +358,7 @@ export async function onButton(i, act, id) {
   try {
     nPh = await phases.scheduleEvent(ev.id, c.code, ev.impact, ev.title, ev.body);
     const target = p8(c.rate * (1 + ev.impact / 100));
-    const ctxText = `[AWB EVENT] สกุลเงิน ${c.code}: ${ev.title} - ${ev.body} (กำลังทยอยปรับ ${sgn(ev.impact)} เป็น ${nPh} เฟส ใช้เป็นบริบท ไม่ต้องปรับซ้ำ)`;
+    const ctxText = `[AWB EVENT] สกุลเงิน ${c.code}: ${ev.title} - ${ev.body}${ev.cause ? ` ต้นเหตุ: ${ev.cause}` : ""} (กำลังทยอยปรับ ${sgn(ev.impact)} เป็น ${nPh} เฟส ใช้เป็นบริบท ไม่ต้องปรับซ้ำ)`;
     await q(`insert into events (channel,author,content,analyzed) values ('AWB','AWB EVENT',${sq(ctxText)},0);`);
     await phases.tick();                                              // เฟสแรกมีผลทันที เฟสถัดไปตามเวลา
     tgt = target;
@@ -285,7 +371,7 @@ export async function onButton(i, act, id) {
   const pts = (await histPts(c.code, 30)).map(h => h.rate), up = ev.impact >= 0;
   await i.editReply({ content: "", components: [], embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)
     .setTitle(`${ev.title} · ${c.code}`)
-    .setDescription(`${ev.body}\n\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(now.rate)} USD\nเป้าหมายของเหตุการณ์: ${dir(ev.impact)} ${sgn(ev.impact)} เป็น ${fmt(tgt)} USD\nค่าเงินจะทยอยปรับเป็น **${nPh || 1} เฟส** ห่างกันราว 10 นาที ติดตามสดที่กระดานอัตราแลกเปลี่ยน`)
+    .setDescription(`${ev.body}\n\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(now.rate)} USD\nเป้าหมายของเหตุการณ์: ${dir(ev.impact)} ${sgn(ev.impact)} เป็น ${fmt(tgt)} USD\nค่าเงินจะทยอยปรับเป็น **${nPh || 1} เฟส** ห่างกันราว ${RULES.phaseMinutes} นาที ติดตามสดที่กระดานอัตราแลกเปลี่ยน`)
     .setImage(lineURL(pts, up, 560, 220)).setFooter(foot())] });
   if (!["multi", "all"].includes(ev.scope || "state")) {            // เหตุการณ์ระดับโลกโพสต์เป็นสรุปรวมเมื่อทุกประเทศตอบแล้ว
     await feed.post("events", { embeds: [new EmbedBuilder().setColor(up ? COL.up : COL.down)

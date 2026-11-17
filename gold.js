@@ -4,7 +4,7 @@
 //    ส่วนต่างท้องถิ่น (premium) ระบบสุ่มแบบเดินสุ่มที่ดึงกลับสู่ค่ากลาง โดยนำสถานการณ์โลก (ดัชนีความตึงเครียด)
 //    และการเคลื่อนไหวของสกุลเงินนั้นในรอบวิเคราะห์มาประกอบ สกุลเงินจริงและ USD ใช้ราคาแปลงตรง ไม่สุ่ม
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
-import { E, q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, lineURL, barURL, clamp } from "./lib.js";
+import { E, q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, lineURL, barURL, clamp, liteMode } from "./lib.js";
 import { checkAlerts } from "./admin.js";
 import { resolveTargets, problems, multiOpt } from "./targets.js";
 
@@ -74,6 +74,7 @@ export async function stressIndex() {
 // หนึ่งก้าวของการสุ่มราคาทองท้องถิ่น (key ซ้ำจะไม่ทำซ้ำ จึงรันซ้ำหลังเกิดข้อผิดพลาดได้อย่างปลอดภัย)
 export async function goldStep(key, { changes = {}, scale = 1 } = {}) {
   if ((await q("select 1 as x from gold_log where key=? limit 1", [key])).length) return { skipped: true };
+  lastStepAt = Date.now();
   const w = await syncGold();
   if (!(w.usd > 0)) throw new Error("ไม่สามารถดึงราคาทองคำตลาดโลกได้");
   await ensureState();
@@ -99,10 +100,12 @@ export async function goldAfterRun(run, changes) {
   } catch (e) { console.error("goldAfterRun:", e.message); }
 }
 
+let lastStepAt = 0;                                           // ก้าวราคาล่าสุด (หลังรอบวิเคราะห์หรือรายชั่วโมง) กันเขียนซ้ำภายในชั่วโมงเดียวกัน
 export async function tickGold() {
   try {
     await syncGold(true);
-    if ((await getMeta("gold_sim")) !== "0") await goldStep("h:" + new Date().toISOString().slice(0, 13), { scale: 0.35 });
+    const skipStep = liteMode() || Date.now() - lastStepAt < 45 * 60e3;    // โหมดประหยัดโควตา D1 หรือเพิ่งก้าวหลังรอบวิเคราะห์
+    if (!skipStep && (await getMeta("gold_sim")) !== "0") await goldStep("h:" + new Date().toISOString().slice(0, 13), { scale: 0.35 });
     await checkAlerts();
   } catch (e) { console.error("tickGold:", e.message); }
 }

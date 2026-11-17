@@ -5,6 +5,7 @@
 //    บุคคลภายนอกมีน้ำหนักต่ำมาก (เพิ่มได้เล็กน้อยเมื่อสมาชิกรับรอง) เพื่อกันการกลั่นแกล้ง
 //  - การวิเคราะห์เข้มกว่าสกุลเงินปกติ: ถ่วงน้ำหนักสกุลเงินสมาชิก + ประเมินสมาชิกรายประเทศ + สังเคราะห์ระดับสหภาพ
 //    + ตรวจสอบเชิงวิพากษ์ + ตัวปรับตามความสามัคคีของสมาชิก + เพดานการเปลี่ยนแปลงที่เข้มกว่า + องค์ประชุม
+import { isSigned, isCodeSigned, gateText } from "./contract.js";
 import { roleBlock } from "./trade.js";
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { queueSync } from "./roles.js";
@@ -91,7 +92,7 @@ const PST = { open: "กำลังโหวต", passed: "ผ่านมต�
 async function unionSignals(u, members, { toId = null, newOnly = false } = {}) {
   const W = totalW(members), byUser = activeMap(members);
   const T = { re: new RegExp(`(^|[^a-z])${u.code.toLowerCase()}([^a-z]|$)`), words: [u.name, u.country].filter(x => x && x.length >= 3).map(x => x.toLowerCase()) };
-  const evs = newOnly ? await q("select id,author,author_id,channel,content,msg_id,ref_id from events where analyzed=0 and id<=? order by id", [toId])
+  const evs = newOnly ? await q("select id,author,author_id,channel,content,msg_id,ref_id from events where analyzed=0 and id>? and id<=? order by id", [Number(await getMeta("ev_floor")) > toId ? 0 : Number(await getMeta("ev_floor")) || 0, toId])
     : await q("select id,author,author_id,channel,content,msg_id,ref_id from events where created_at > datetime('now','-7 day') order by id");
   const hit = e => { const c = e.content.toLowerCase(); return e.channel === "union:" + u.code || T.re.test(c) || T.words.some(w => c.includes(w)); };
   const rel = new Map(evs.filter(e => e.msg_id && hit(e)).map(e => [e.msg_id, e]));
@@ -365,6 +366,8 @@ export async function handle(i, say, deps) {
     if (ccy) { const [c] = await q("select code from currencies where code=? and coalesce(kind,'rp')='rp'", [ccy]); if (!c) return say("ไม่พบรหัสสกุลเงินของประเทศนี้ในโลกโรลเพลย์"); }
     if (sub === "add") {
       if (cur) return say("ผู้ใช้นี้เป็นสมาชิกอยู่แล้ว ใช้ /union member edit เพื่อแก้ไข");
+      if (!(await isSigned(user.id))) return say("ผู้ใช้นี้ยังไม่ได้ยอมรับสัญญาฉบับปัจจุบัน จึงเป็นสมาชิกสหภาพไม่ได้ (ให้เขาอ่านและยอมรับด้วย /terms)");
+      if (ccy && !(await isCodeSigned(ccy))) return say(`เจ้าของสกุลเงิน ${ccy} ยังไม่ได้ยอมรับสัญญาฉบับปัจจุบัน`);
       { const tb = await roleBlock(user.id, [code, ccy]); if (tb) return say(tb); }          // ผู้ที่ถือสกุลเงินที่เกี่ยวข้อง ต้องขายก่อนเป็นสมาชิก
       if ((await getMembers(code)).length >= MEMBER_MAX) return say(`สกุลเงินรวมมีสมาชิกครบ ${MEMBER_MAX} ประเทศแล้ว`);
       deps.noteMember(user, i.options.getMember("user")?.displayName); await deps.flush();

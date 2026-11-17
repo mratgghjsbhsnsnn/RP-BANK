@@ -156,6 +156,38 @@ export const SCHEMA = [
    );`,
   `create index if not exists ix_attacks_target on attacks(target_code, created_at);`,
   `create index if not exists ix_attacks_attacker on attacks(attacker_code, created_at);`,
+  // ระบบกลยุทธ์โจมตี/ป้องกันค่าเงินในโลก RP ใช้แต้มปฏิบัติการแทนการเดิมพัน
+  `create table if not exists strategic_operations (
+     id integer primary key autoincrement,
+     attacker_code text not null, attacker_owner text not null, target_code text not null,
+     strategy text not null, intensity integer not null,
+     points real not null, impact_pct real not null, profile text,
+     status text default 'creating', created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_strategy_ops_attacker on strategic_operations(attacker_code, created_at);`,
+  `create index if not exists ix_strategy_ops_target on strategic_operations(target_code, created_at);`,
+  `create table if not exists strategy_actions (
+     id integer primary key autoincrement,
+     code text not null, owner_id text not null, action text not null,
+     points real not null, target_code text,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_strategy_actions_code on strategy_actions(code, created_at);`,
+  `create table if not exists strategic_shields (
+     code text primary key, strength real not null default 0.35, shield_type text not null default 'all',
+     expires_at text not null, activated_by text, created_at text default (datetime('now'))
+   );`,
+  `create table if not exists strategic_plans (
+     plan_id text primary key, owner_id text not null, attacker_code text not null,
+     target_code text not null, stage text not null default 'strategy',
+     strategy text, intensity integer, doctrine text, profile text, ai_analysis text,
+     expires_at text not null, created_at text default (datetime('now')),
+     updated_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_strategic_plans_owner on strategic_plans(owner_id,stage,created_at);`,
+  `create table if not exists strategic_shield_locks (
+     code text primary key, locked_until text not null, created_at text default (datetime('now'))
+   );`,
   `create table if not exists wb_log (
      id integer primary key autoincrement, code text not null, score integer, parts text,
      strong integer default 0, impact real, event_id integer, sent integer default 0,
@@ -227,12 +259,64 @@ export const SCHEMA = [
      created_at text default (datetime('now'))
    );`,
 
+  // ===== v2.5.0 ภูมิภาค =====
+  `create table if not exists regions (
+     id integer primary key autoincrement,
+     name text not null unique,
+     emoji text,
+     description text,
+     created_by text,
+     created_at text default (datetime('now'))
+   );`,
+  `create table if not exists currency_regions (
+     code text primary key,
+     region_id integer not null,
+     set_by text,                          -- user id ผู้เลือกเอง หรือ admin:<id> เมื่อผู้ดูแลระบบกำหนดให้
+     set_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_cr_region on currency_regions(region_id);`,
+  // บันทึกการส่งแบบสอบถามภูมิภาคให้ทุกคน (ส่งย้อนหลัง) เพื่อเตือนซ้ำเฉพาะคนที่ยังไม่เลือก
+  `create table if not exists region_prompts (
+     user_id text primary key,
+     sent_at text default (datetime('now')),
+     reminders integer default 0,
+     last_remind text
+   );`,
+  // ===== v2.5.0 สงครามค่าเงิน (เดิมพันด้วยมูลค่าค่าเงินจริง ไม่ใช้แต้ม) =====
+  `create table if not exists war_ops (
+     id integer primary key autoincrement,
+     attacker_code text not null, attacker_owner text not null, target_code text not null,
+     strategy text not null, doctrine text, stake_pct real not null,
+     wins integer default 0, outcome text,
+     target_pct real default 0, attacker_pct real default 0,
+     p_rounds text, detail text,
+     status text default 'creating',        -- creating | applied | failed
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_war_attacker on war_ops(attacker_code, created_at);`,
+  `create index if not exists ix_war_target on war_ops(target_code, created_at);`,
+  `create unique index if not exists ix_war_one_creating on war_ops(attacker_code) where status='creating';`,
+  // ===== v2.5.0 สัญญา: บันทึกว่าผู้ใช้อ่านครบทุกหน้า และข้อกำหนดที่ยอมรับ =====
+  `create table if not exists contract_acks (
+     contract_id integer primary key,
+     user_id text not null,
+     version text not null,
+     accepted_at text default (datetime('now'))
+   );`,
+
 ];
 
 // คอลัมน์ใหม่ของตารางเดิม (เพิ่มได้ครั้งเดียว: ถ้ามีอยู่แล้วให้ข้าม)
 const ALTERS = [
   "alter table awb_events add column scope text default 'state'",      // state | multi | all
   "alter table awb_events add column group_id integer",                // world_events.id (ถ้าเป็นเหตุการณ์ระดับโลก)
+  "alter table awb_events add column actor_code text",                 // ประเทศผู้ก่อเหตุ/ต้นเหตุ (เช่น ประเทศที่ขึ้นภาษี) ถ้ามี
+  "alter table awb_events add column cause text",                      // ที่มา/ต้นเหตุของเหตุการณ์ที่แสดงให้เจ้าของสกุลเงินเห็น
+  "alter table awb_events add column region_id integer",
+  "alter table world_events add column origin_code text",
+  "alter table world_events add column cause text",
+  "alter table strategic_plans add column stake real",
+  "alter table strategic_plans add column scouted integer default 0",
 ];
 
 // ตรวจและเพิ่มคอลัมน์ให้ตาราง Ticket ที่มีอยู่ก่อนหน้า โดยไม่ลบหรือสร้างตารางทับข้อมูลเดิม
@@ -253,13 +337,80 @@ async function ensureSupportTicketColumns() {
   }
 }
 
+async function ensureStrategicShieldColumns() {
+  const columns = await q("pragma table_info(strategic_shields)");
+  if (!columns.some(c => c.name === "shield_type")) {
+    try { await q("alter table strategic_shields add column shield_type text not null default 'all'"); }
+    catch (e) {
+      const refreshed = await q("pragma table_info(strategic_shields)").catch(() => []);
+      if (!refreshed.some(c => c.name === "shield_type")) throw e;
+    }
+  }
+}
+
+
+// ---------- ดัชนีของตารางหลัก (v2.5.0) ----------
+// สาเหตุหลักที่ D1 ติดลิมิตเร็ว: ตารางหลัก (rate_history, events, analysis_log, reactions, awb_events, contracts) ไม่มีดัชนีเลย
+// ทุกคำสั่งที่กรองด้วย code / msg_id / status จึงสแกนทั้งตาราง และ D1 นับทุกแถวที่สแกนเป็น "rows read"
+// ตัวสร้างนี้ตรวจดัชนีที่มีอยู่แล้วก่อน (ไม่สร้างซ้ำ) และข้ามตารางที่ไม่มี โดยไม่ลบข้อมูลใดๆ
+const WANT_INDEXES = [
+  ["rate_history", ["code", "id"], "ix_rh_code_id"],
+  ["events", ["msg_id"], "ix_ev_msg"],
+  ["analysis_log", ["run_id", "code"], "ix_al_run_code"],
+  ["analysis_log", ["code", "run_id"], "ix_al_code_run"],
+  ["reactions", ["msg_id"], "ix_rx_msg"],
+  ["awb_events", ["code", "status"], "ix_awbe_code_status"],
+  ["awb_events", ["status", "expires_at"], "ix_awbe_status_exp"],
+  ["contracts", ["user_id", "code", "status"], "ix_ct_user_code"],
+  ["contracts", ["status", "expires_at"], "ix_ct_status_exp"],
+  ["representatives", ["code"], "ix_rep_code"],
+  ["currencies", ["owner_id"], "ix_cur_owner"],
+  ["gold_log", ["created_at"], "ix_gl_created"],
+];
+async function hasLeadingIndex(table, cols) {
+  const list = await q(`pragma index_list(${table})`);
+  for (const ix of list) {
+    const info = await q(`pragma index_info(${ix.name})`);
+    const names = info.sort((a, b) => a.seqno - b.seqno).map(x => x.name);
+    if (cols.every((c, k) => names[k] === c)) return true;
+  }
+  const pk = (await q(`pragma table_info(${table})`)).filter(c => c.pk).sort((a, b) => a.pk - b.pk).map(c => c.name);
+  return cols.every((c, k) => pk[k] === c);
+}
+export async function ensureIndexes() {
+  const made = [];
+  for (const [table, cols, name] of WANT_INDEXES) {
+    try {
+      const info = await q(`pragma table_info(${table})`);
+      if (!info.length || !cols.every(c => info.some(x => x.name === c))) continue;
+      if (await hasLeadingIndex(table, cols)) continue;
+      await q(`create index if not exists ${name} on ${table}(${cols.join(",")})`);
+      made.push(name);
+    } catch (e) { console.warn(`[schema] ข้ามดัชนี ${name}:`, String(e.message).slice(0, 120)); }
+  }
+  // ดัชนีบางส่วน: เก็บเฉพาะปฏิกิริยาที่ยังไม่ถูกวิเคราะห์ จึงเล็กมากและไม่เพิ่มภาระเขียนเมื่อวิเคราะห์เสร็จ
+  try { await q("create index if not exists ix_rx_pending on reactions(created_at) where analyzed=0"); } catch { /* ไม่มีคอลัมน์ analyzed */ }
+  if (made.length) console.log("[schema] สร้างดัชนีเพื่อลดการสแกน D1:", made.join(", "));
+  return made;
+}
+
 export async function ensureSchema() {
   // สร้างตารางก่อน จากนั้น migrate คอลัมน์เก่า แล้วจึงสร้าง index ที่อ้างถึงคอลัมน์นั้น
   for (const s of SCHEMA) await q(s);
   await ensureSupportTicketColumns();
+  await ensureStrategicShieldColumns();
   await q("create unique index if not exists ix_support_ticket_active on support_tickets(guild_id,user_id,ticket_type) where status in ('creating','open')");
   await q("create index if not exists ix_support_ticket_channel on support_tickets(channel_id)");
+  // ป้องกันคำสั่ง launch ซ้อนกันจากหลาย Interaction หรือหลาย instance ของบอท
+  await q("update strategic_operations set status='failed' where status='creating' and created_at<datetime('now','-10 minutes')");
+  await q(`update strategic_operations set status='failed' where status='creating'
+    and id not in (select max(id) from strategic_operations where status='creating' group by attacker_code)`);
+  await q("create unique index if not exists ix_strategy_one_creating_per_attacker on strategic_operations(attacker_code) where status='creating'");
 
   for (const a of ALTERS) { try { await q(a); } catch { /* มีคอลัมน์อยู่แล้ว */ } }
   await q("create index if not exists ix_awb_group on awb_events(group_id)").catch(() => {});
+  if ((await q("select v from meta where k='schema_idx'").catch(() => []))[0]?.v !== "2.5.0") {
+    await ensureIndexes();
+    await q("insert or replace into meta (k,v) values ('schema_idx','2.5.0')");
+  }
 }

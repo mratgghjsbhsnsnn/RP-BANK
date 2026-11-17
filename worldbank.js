@@ -8,6 +8,9 @@
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } from "discord.js";
 import { q, getMeta, setMeta, COL, foot, fmt, sgn, clamp, ADMIN } from "./lib.js";
 import * as events from "./events.js";
+import { isCodeSigned } from "./contract.js";
+import { regionOf } from "./region.js";
+import { REGION } from "./lib.js";
 import * as feed from "./feed.js";
 
 const MIN_SCORE = Number(process.env.WB_MIN_SCORE) || 60;
@@ -41,6 +44,7 @@ async function eligible() {
     const [rec] = await q(`select 1 as x from wb_log where code=? and created_at>=datetime('now','-${COOLDOWN_DAYS} day') limit 1`, [c.code]);
     const [pd] = await q("select 1 as x from awb_events where code=? and status='pending' limit 1", [c.code]);
     if (rec || pd) continue;
+    if (!(await isCodeSigned(c.code)) || (REGION.on && regionOf(c.code) == null)) continue;
     const f = await fundamentals(c);
     if (!f.disq && f.score >= MIN_SCORE) out.push({ c, f });
   }

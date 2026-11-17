@@ -285,7 +285,7 @@ export async function handle(i, say, deps) {
     st.push("delete from rate_phases;", "delete from world_events;", "delete from analysis_log;", "delete from event_remedy_log;", "delete from analysis_runs;", "delete from awb_events;", "delete from gold_log;", "update gold_state set premium=0;",
       "delete from union_proposals;", "delete from snapshots;",
       "delete from meta where k in ('world','issues_ongoing','test_mode') or k like 'union\\_%\\_seen:%' escape '\\';");
-    if (!i.options.getBoolean("keep_chat")) st.push("delete from events;", "delete from reactions;");
+    if (!i.options.getBoolean("keep_chat")) st.push("delete from events;", "delete from reactions;", "delete from meta where k='ev_floor';");
     else st.push("update events set analyzed=1;", "update reactions set analyzed=1;");      // เก็บไว้แต่ไม่ให้นำกลับมาวิเคราะห์
     // กันรอบวิเคราะห์รายวันของวันนี้ทำงานซ้ำทันทีหลังรีเซ็ต
     st.push(`insert or ignore into analysis_runs (key,kind,to_id,status) values (${sq("d:" + slotKey())},'daily',0,'done');`);
@@ -325,11 +325,11 @@ export async function handle(i, say, deps) {
     }
     if (!keep) st.push(`delete from rate_history where id>${snap.hist} and code in (select code from currencies where coalesce(kind,'rp') in ('rp','union'));`);
     st.push("update rate_phases set status='cancelled' where status in ('pending','applying');", `delete from analysis_log where run_id>${snap.run};`, `delete from event_remedy_log where run_id>${snap.run};`, `delete from analysis_runs where id>${snap.run};`,
-      `delete from awb_events where id>${snap.awb};`, `delete from events where author='AWB EVENT' and id>${snap.ev};`,
+      `delete from awb_events where id>${snap.awb};`, `delete from events where author='AWB EVENT' and id>${snap.ev};`, "delete from meta where k='ev_floor';",
       `update events set analyzed=0 where id>${snap.to_id};`, `update reactions set analyzed=0 where created_at>${sq(snap.started)};`,
       `delete from gold_log where created_at>${sq(row.created_at)};`);
     for (const [code, p] of Object.entries(snap.gold || {})) st.push(`update gold_state set premium=${p} where code=${sq(code)};`);
-    if (purge) st.push(`delete from events where id>${snap.ev};`, `delete from reactions where created_at>${sq(row.created_at)};`);
+    if (purge) st.push("delete from meta where k='ev_floor';", `delete from events where id>${snap.ev};`, `delete from reactions where created_at>${sq(row.created_at)};`);
     if (snap.world != null) st.push(`insert or replace into meta (k,v) values ('world',${sq(snap.world)});`);
     if (snap.issues != null) st.push(`insert or replace into meta (k,v) values ('issues_ongoing',${sq(snap.issues)});`);
     await chunk(st);
