@@ -4,6 +4,8 @@ import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { resolveTargets, problems, multiOpt } from "./targets.js";
 import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, slotKey } from "./lib.js";
 import { queueSync, deleteCurrencyRoles } from "./roles.js";
+import * as contractMod from "./contract.js";
+import * as region from "./region.js";
 import * as phases from "./phases.js";
 import { roleBlock } from "./trade.js";
 
@@ -190,13 +192,21 @@ export async function handle(i, say, deps) {
     for (const [f, o, v] of ch) st.push(`insert into edit_log (code,by_id,field,old_v,new_v) values (${T},${sq(uid)},${sq(f)},${sq(o ?? "")},${sq(v)});`);
     if (ch.some(x => x[0] === "code")) {
       const N = sq(nc);
-      st.unshift(...["currencies", "rate_history", "analysis_log", "representatives", "contracts", "awb_events", "gold_state", "gold_log", "alerts", "edit_log", "currency_roles", "role_grants", "event_remedy_log", "rate_phases"].map(t => `update ${t} set code=${N} where code=${O};`),
+      // ย้ายข้อมูลทุกตารางที่อ้างรหัสสกุลเงิน (เดิมตกหล่นหลายตาราง เช่น ประวัติเทรด/ล็อตที่ถือ แรงกดดันตกค้าง ความร่วมมือ ภูมิภาค ปฏิบัติการ ทำให้ข้อมูลหลุดจากสกุลเงินหลังเปลี่ยนรหัส)
+      // update or replace: ถ้ารหัสใหม่มีแถวตกค้างจากสกุลเงินที่ลบไปแล้ว ให้ทับด้วยข้อมูลของสกุลเงินนี้
+      const single = ["currencies", "rate_history", "analysis_log", "representatives", "contracts", "awb_events", "gold_state", "gold_log", "alerts", "edit_log", "currency_roles", "role_grants", "event_remedy_log", "rate_phases",
+        "trade_lots", "trades", "trade_flags", "strategy_actions", "strategic_shields", "strategic_shield_locks", "wb_log", "pressures", "pressure_log", "pressure_state", "drift_state", "user_watch", "disputes", "currency_regions"];
+      const pairs = [["attacks", "attacker_code"], ["attacks", "target_code"], ["strategic_operations", "attacker_code"], ["strategic_operations", "target_code"], ["strategic_plans", "attacker_code"], ["strategic_plans", "target_code"],
+        ["war_ops", "attacker_code"], ["war_ops", "target_code"], ["coop_proposals", "proposer_code"], ["coop_proposals", "target_code"], ["strategy_actions", "target_code"], ["awb_events", "actor_code"]];
+      st.unshift(...single.map(t => `update or replace ${t} set code=${N} where code=${O};`), ...pairs.map(([t, col]) => `update ${t} set ${col}=${N} where ${col}=${O};`),
+        `update meta set v=replace(v, ${sq('"' + c.code + '":')}, ${sq('"' + nc + '":')}) where k='drift_off';`,
         `update unions set code=${N} where code=${O};`, `update union_proposals set union_code=${N} where union_code=${O};`,
         `update union_members set union_code=${N} where union_code=${O};`, `update union_members set member_code=${N} where member_code=${O};`,
         `update meta set v=replace(v, ${sq('"' + c.code + '"')}, ${sq('"' + nc + '"')}) where k='issues_ongoing';`);
     }
     await q(st.join("\n"));
-    queueSync(nc || c.code);                                // ชื่อยศตามชื่อสกุลเงินที่เปลี่ยน
+    if (ch.some(x => x[0] === "code")) { contractMod.invalidate(); await region.loadRegions(); }   // แคชสัญญา/ภูมิภาคอ้างรหัสเดิมอยู่
+    queueSync(nc || c.code);                                // เปลี่ยนชื่อยศให้ตรงกับข้อมูลใหม่ (รหัส/ชื่อ/ประเทศ)
     const label = { code: "รหัสสกุลเงิน", name: "ชื่อสกุลเงิน", country: c.k === "union" ? "ชื่อภูมิภาค/กลุ่มประเทศ" : "ประเทศ" };
     const emb = new EmbedBuilder().setColor(COL.blue).setTitle(`แก้ไขข้อมูล${kindTh(c.k)}เรียบร้อยแล้ว · ${nc || c.code}`)
       .setDescription(ch.map(([f, o, v]) => `**${label[f]}**: ${o} เป็น ${v}`).join("\n")).setFooter(foot());

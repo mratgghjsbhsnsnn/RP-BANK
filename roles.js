@@ -10,7 +10,11 @@ import { resolveTargets, problems, multiOpt } from "./targets.js";
 
 const MANAGE_ROLES = 1n << 28n, COLORS = { cur: 0xf1c40f, member: 0x3498db };
 const KIND_TH = { cur: "สกุลเงิน", member: "สมาชิก" };
-const nameOf = (kind, c) => (kind === "member" ? `สมาชิก ${c.name}` : c.name).slice(0, 100);
+// ชื่อยศตามรูปแบบที่ตั้งไว้ (ค่าเริ่มต้น = รหัสสกุลเงิน เช่น THB) เปลี่ยนได้ด้วย /roles naming · ข้อมูลสกุลเงินเปลี่ยนเมื่อไร ยศถูกเปลี่ยนชื่อให้ตรงอัตโนมัติ
+export const NAMING = { code: "รหัสสกุลเงิน (เช่น THB)", name: "ชื่อสกุลเงิน", country: "ชื่อประเทศ", code_country: "รหัส · ประเทศ" };
+const baseName = (c, mode) => mode === "name" ? c.name : mode === "country" ? (c.country || c.name) : mode === "code_country" ? `${c.code} · ${c.country || c.name}` : c.code;
+const nameOf = (kind, c, mode = "code") => (kind === "member" ? `สมาชิก ${baseName(c, mode)}` : baseName(c, mode)).slice(0, 100);
+const namingMode = async () => { const m = await getMeta("roles_naming"); return NAMING[m] ? m : "code"; };
 
 export const autoOn = async () => (await getMeta("roles_auto")) !== "0";
 const getGuild = () => ctx.bot.guilds.fetch(E.GUILD_ID);
@@ -18,11 +22,12 @@ const canManage = async g => (await (g.members.me ? g.members.me : g.members.fet
 
 // ยศและผู้ที่ควรได้รับ คำนวณจากฐานข้อมูลทั้งหมด (ผลลัพธ์เดียวกันไม่ว่าจะเรียกกี่ครั้ง)
 async function desired(code) {
-  const [c] = await q("select code,name,owner_id,coalesce(kind,'rp') as kind from currencies where code=?", [code]);
+  const [c] = await q("select code,name,country,owner_id,coalesce(kind,'rp') as kind from currencies where code=?", [code]);
+  const mode = await namingMode();
   if (!c || !["rp", "union"].includes(c.kind)) return null;
   const reps = (await q("select user_id from representatives where code=?", [code])).map(r => r.user_id);
-  const kinds = { cur: { name: nameOf("cur", c), users: new Set([c.owner_id, ...reps].filter(Boolean)) } };
-  if (c.kind === "union") kinds.member = { name: nameOf("member", c), users: new Set((await q("select user_id from union_members where union_code=? and status='active'", [code])).map(m => m.user_id)) };
+  const kinds = { cur: { name: nameOf("cur", c, mode), users: new Set([c.owner_id, ...reps].filter(Boolean)) } };
+  if (c.kind === "union") kinds.member = { name: nameOf("member", c, mode), users: new Set((await q("select user_id from union_members where union_code=? and status='active'", [code])).map(m => m.user_id)) };
   return { c, kinds };
 }
 
@@ -116,7 +121,11 @@ export function queueSync(code) {
   clearTimeout(timers.get(code));
   timers.set(code, setTimeout(async () => {
     timers.delete(code);
-    try { if (await autoOn()) await syncCode(code); } catch (e) { console.error("roles sync", code, e.message); }
+    try {
+      if (!(await autoOn())) return;
+      const rep = await syncCode(code);
+      if (rep.errors.length) console.error(`ซิงก์ยศ ${code} ไม่สำเร็จบางรายการ: ${rep.errors.slice(0, 3).join(" | ")} (ตรวจสิทธิ์ Manage Roles และให้ยศบอทอยู่เหนือยศสกุลเงิน)`);
+    } catch (e) { console.error("roles sync", code, e.message); }
   }, 2000));
 }
 
@@ -125,6 +134,8 @@ export const commands = [
     .addSubcommand(s => s.setName("sync").setDescription("สร้างและมอบยศให้ทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) ย้อนหลังด้วย")
       .addStringOption(multiOpt(false, "สกุลเงินที่จะซิงก์ หลายสกุลได้ (เว้นว่าง = ทุกสกุลเงิน)"))
       .addBooleanOption(o => o.setName("dry_run").setDescription("แสดงสิ่งที่จะเปลี่ยนโดยไม่ลงมือทำ")))
+    .addSubcommand(s => s.setName("naming").setDescription("เลือกรูปแบบชื่อยศสกุลเงิน (ยศทุกสกุลถูกเปลี่ยนชื่อให้ตรงทันที)")
+      .addStringOption(o => o.setName("mode").setDescription("รูปแบบชื่อยศ").setRequired(true).addChoices(...Object.entries(NAMING).map(([value, name]) => ({ name, value })))))
     .addSubcommand(s => s.setName("status").setDescription("ตรวจสอบสิทธิ์ของบอทและสกุลเงินที่ยังไม่มียศ"))
     .addSubcommand(s => s.setName("auto").setDescription("เปิดหรือปิดการมอบยศอัตโนมัติ").addBooleanOption(o => o.setName("on").setDescription("เปิดใช้งาน").setRequired(true)))
     .addSubcommand(s => s.setName("clear").setDescription("ลบยศที่ระบบสร้างของสกุลเงินที่ระบุ")
@@ -141,6 +152,14 @@ export async function handle(i, say) {
     const on = i.options.getBoolean("on");
     await setMeta("roles_auto", on ? "1" : "0");
     return say(on ? "เปิดการมอบยศอัตโนมัติแล้ว" : "ปิดการมอบยศอัตโนมัติแล้ว (ยังใช้ /roles sync ได้เมื่อต้องการ)");
+  }
+  if (sub === "naming") {
+    const mode = i.options.getString("mode");
+    await setMeta("roles_naming", mode);
+    if (!(await canManage(g))) return say(`ตั้งรูปแบบชื่อยศเป็น "${NAMING[mode]}" แล้ว แต่${PERM_HELP}`);
+    await say(`ตั้งรูปแบบชื่อยศเป็น **${NAMING[mode]}** แล้ว กำลังเปลี่ยนชื่อยศทุกสกุลเงินให้ตรง`);
+    const res = await syncAll();
+    return i.followUp({ content: `เปลี่ยนชื่อยศแล้ว ${res.tot.renamed} ยศ${res.errors.length ? ` · ข้อผิดพลาด ${res.errors.length}: ${res.errors.slice(0, 3).join(" | ")}` : ""}`, flags: 64 });
   }
   if (sub === "status") {
     const [t] = await q("select (select count(*) from currency_roles) as roles, (select count(*) from role_grants) as grants");

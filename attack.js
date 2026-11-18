@@ -46,8 +46,13 @@ async function ownCurrency(userId) {
     where owner_id=? and coalesce(kind,'rp')='rp'
     order by case when locked=0 and rate>0 and julianday('now')-julianday(created_at)>=${W.minAgeDays} then 0 else 1 end, created_at`, [userId]))[0] || null;
 }
-async function targetCurrency(code) {
-  return (await q("select code,name,country,rate,owner_id,created_at,locked from currencies where code=? and coalesce(kind,'rp')='rp'", [String(code || "").trim().toUpperCase()]))[0] || null;
+// ค้นหาเป้าหมายแบบทนทาน: ไม่สนตัวพิมพ์เล็กใหญ่ ตัดช่องว่าง/อักขระล่องหน และรองรับการพิมพ์เป็นชื่อสกุลเงินหรือชื่อประเทศ (รหัสตรงตัวมาก่อนเสมอ)
+async function targetCurrency(input) {
+  const raw = String(input || "").normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
+  if (!raw) return null;
+  const rows = await q("select code,name,country,rate,owner_id,created_at,locked,coalesce(kind,'rp') as kind from currencies where upper(code)=upper(?) or upper(name)=upper(?) or upper(country)=upper(?) limit 8", [raw, raw, raw]);
+  const up = raw.toUpperCase();
+  return rows.find(r => r.code === raw) || rows.find(r => String(r.code).toUpperCase() === up) || rows.find(r => String(r.kind).toLowerCase() === "rp") || rows[0] || null;
 }
 // เดิมพันที่ใช้ไปแล้วใน 24 ชั่วโมง (ร้อยละของมูลค่าค่าเงินตนเอง)
 async function stakeUsed(code) {
@@ -145,7 +150,8 @@ async function evaluate(userId, targetCode, strategy, stake, doctrine = "balance
   if (!attacker) return { error: "คำสั่งนี้ต้องใช้บัญชีเจ้าของสกุลเงินโลกโรลเพลย์ของท่าน" };
   if (attacker.locked || !(attacker.rate > 0) || daysSince(attacker.created_at) < W.minAgeDays) return { error: `สกุลเงินของท่านยังไม่พร้อมดำเนินปฏิบัติการ (ต้องเปิดใช้งานและมีอายุอย่างน้อย ${W.minAgeDays} วัน)` };
   const target = await targetCurrency(targetCode);
-  if (!target) return { error: "ไม่พบสกุลเงินเป้าหมายในกลุ่ม RP" };
+  if (!target) return { error: `ไม่พบสกุลเงิน "${String(targetCode || "").slice(0, 20)}" ในระบบ ตรวจรหัสด้วย /rate หรือเลือกจากรายการที่ระบบแนะนำขณะพิมพ์` };
+  if (String(target.kind).toLowerCase() !== "rp") return { error: `${target.code} เป็นสกุลเงินชนิด "${target.kind}" ไม่ใช่สกุลเงินประเทศ RP จึงเป็นเป้าหมายสงครามค่าเงินไม่ได้` };
   if (target.code === attacker.code) return { error: "ไม่สามารถเลือกสกุลเงินของตนเองเป็นเป้าหมายได้" };
   if (!target.owner_id || target.locked || !(target.rate > 0) || daysSince(target.created_at) < W.minAgeDays) return { error: `เป้าหมายต้องเป็นสกุลเงิน RP ที่มีเจ้าของ เปิดใช้งาน และมีอายุอย่างน้อย ${W.minAgeDays} วัน` };
   const pb = await pairBlock(attacker.code, target.code); if (pb) return { error: pb };
