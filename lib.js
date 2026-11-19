@@ -10,7 +10,7 @@ const FX = "https://api.frankfurter.dev/v2";
 const TZN = E.TZ_NAME || "Asia/Bangkok";
 const EVENT_DAYS = Number(E.EVENT_DAYS) || 10;
 const ALERT_PCT = Number(E.ALERT_PCT) || 8;
-const OFFER_HOURS = 48, CONTRACT_HOURS = 72, CONTRACT_VERSION = "3.0";
+const OFFER_HOURS = 48, CONTRACT_HOURS = 72, CONTRACT_VERSION = "4.0";
 const COL = { up: 0x137333, down: 0xc5221f, blue: 0x1a73e8, gray: 0x5f6368, gold: 0xf9ab00 };
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));

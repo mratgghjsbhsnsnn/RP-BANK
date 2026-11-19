@@ -8,6 +8,7 @@ import { ctx, q, sq, getMeta, setMeta, dm, COL, foot, fmt, p8, sgn, dir, unix, s
 import { SIGNED_SQL } from "./contract.js";
 import { regionOf, labelOf, regionNames } from "./region.js";
 import { RULES } from "./rules.js";
+import * as economy from "./economy.js";
 import * as feed from "./feed.js";
 import * as phases from "./phases.js";
 import { multiOpt, resolveTargets, problems } from "./targets.js";
@@ -152,7 +153,9 @@ async function actorPool(excludeCodes = []) {
   const rs = await q(`select c.code,c.name,c.country,c.rate,c.owner_id from currencies c
     where c.owner_id is not null and c.locked=0 and c.rate>0 and coalesce(c.kind,'rp')='rp'
     and c.created_at <= datetime('now','-${Math.floor(NEW_CURRENCY_DAYS)} day') and ${SIGNED_SQL("c")}`);
-  return rs.filter(c => !ex.has(c.code) && (!REGION.on || regionOf(c.code) != null));
+  await economy.loadProfiled();
+  const needEco = await economy.economyOn();
+  return rs.filter(c => !ex.has(c.code) && (!REGION.on || regionOf(c.code) != null) && (!needEco || economy.hasProfile(c.code)));
 }
 // เลือกประเทศต้นเหตุ: ภูมิภาคเดียวกับเป้าหมาย 80% (ถ้ามี) ที่เหลือสุ่มข้ามภูมิภาค
 function chooseActor(target, pool) {
@@ -220,7 +223,9 @@ async function eligible({ minAgeDays = NEW_CURRENCY_DAYS, cooldownDays = 0 } = {
     ${cooldownDays > 0 ? `and not exists (select 1 from awb_events e where e.code=c.code and e.created_at > datetime('now','-${Math.floor(cooldownDays)} day'))` : ""}`);
   if (!rs.length) return [];
   const off = new Set((await q(`select k from meta where v='0' and k like 'dm:%'`)).map(x => x.k));
-  return rs.filter(c => !off.has("dm:" + c.owner_id) && (!REGION.on || regionOf(c.code) != null));
+  await economy.loadProfiled();
+  const needEco = await economy.economyOn();
+  return rs.filter(c => !off.has("dm:" + c.owner_id) && (!REGION.on || regionOf(c.code) != null) && (!needEco || economy.hasProfile(c.code)));
 }
 
 // ================= เหตุการณ์ระดับรัฐ =================
@@ -357,6 +362,7 @@ export async function onButton(i, act, id) {
   let nPh = 0, tgt = null;
   try {
     nPh = await phases.scheduleEvent(ev.id, c.code, ev.impact, ev.title, ev.body);
+    economy.shock(c.code, ev.impact, ev.type);                      // เหตุการณ์ที่ยอมรับแล้วเป็นช็อกต่อการเติบโตของเศรษฐกิจด้วย (ไม่รอผลเพียงค่าเงิน)
     const target = p8(c.rate * (1 + ev.impact / 100));
     const ctxText = `[AWB EVENT] สกุลเงิน ${c.code}: ${ev.title} - ${ev.body}${ev.cause ? ` ต้นเหตุ: ${ev.cause}` : ""} (กำลังทยอยปรับ ${sgn(ev.impact)} เป็น ${nPh} เฟส ใช้เป็นบริบท ไม่ต้องปรับซ้ำ)`;
     await q(`insert into events (channel,author,content,analyzed) values ('AWB','AWB EVENT',${sq(ctxText)},0);`);

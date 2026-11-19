@@ -24,5 +24,27 @@ export const RULES = Object.freeze({
       0: { name: "พ่ายยับเยิน", t: 0.15, a: -1.0 },
     }),
   }),
+  // เศรษฐกิจประเทศ (v2.6.0): ทุกอย่างคำนวณด้วยสูตรในโค้ด ไม่เรียก AI (ไม่กินเครดิต) · 1 วันจริง = 1 ไตรมาสของโลก RP
+  economy: Object.freeze({
+    tickLabel: "1 วัน = 1 ไตรมาส",
+    setupLockHours: 24,              // แก้ข้อมูลประเทศตอนตั้งค่าได้ภายในกี่ชั่วโมงแรก (หลังจากนั้นเปลี่ยนผ่านระบบในเกมเท่านั้น)
+    borrowCapPct: 10,                // กู้ครั้งเดียวไม่เกินร้อยละของ GDP
+    printCapPct: 3,                  // พิมพ์เงินรวมต่อ 24 ชม. ไม่เกินร้อยละของ GDP
+    awbCapPct: 3, awbCooldownDays: 3,// เงินกู้ธนาคารโลก AWB: ครั้งละไม่เกินร้อยละของ GDP และพักกี่วัน
+    loanReserveShare: 30,            // ประเทศผู้ให้กู้ให้กู้ได้ไม่เกินร้อยละของทุนสำรองต่อสัญญา
+    loanOfferHours: 48,
+    minRate: 0, maxRate: 25,         // ช่วงดอกเบี้ยนโยบาย
+    taxMin: 5, taxMax: 60, spendMin: 5, spendMax: 80,
+  }),
+  // วิเคราะห์ใหม่ทั้งระบบ (v2.6.0): คำสั่งระดับโลก ใช้มาตรฐานการวิเคราะห์ปัจจุบันชุดเดียวกับทั้งประวัติ
+  reanalysis: Object.freeze({
+    noticeMinutes: 60, urgentMinutes: 5,         // แจ้งล่วงหน้า (ขั้นต่ำ 60 นาที เว้นแต่ผู้ดูแลระบบระบุ urgent)
+    noticeSteps: [60, 30, 10, 5, 1],             // ประกาศซ้ำเมื่อเหลือกี่นาที
+    roleName: "NoText",
+    bucketHours: 3, maxBucketHours: 12,          // ขนาดรอบวิเคราะห์ย้อนหลัง (ชั่วโมง) ค่ายิ่งเล็กยิ่งละเอียดและกินเครดิต AI มาก
+    autoResumeMinutes: 20, relockNoticeMinutes: 5,
+    failPause: 2,                                // รอบที่ AI ล้มเหลวติดกันกี่ครั้งจึงหยุดพัก
+    quotaPause: 0.9,                             // หยุดพักเมื่อโควตาเขียน D1 วันนี้ถึงสัดส่วนนี้
+  }),
   shield: Object.freeze({ chance: 70, hours: 6, cooldownHours: 48, costPct: 0.8, strength: 0.35 }),
 });

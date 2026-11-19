@@ -3,6 +3,7 @@
 import { EmbedBuilder } from "discord.js";
 import { q, sq, getMeta, p8, pct, sgn, dir, fmt, COL, foot, unix, ADMIN, sleep, barURL, CONTRACT_VERSION, REGION } from "./lib.js";
 import { regionOf } from "./region.js";
+import * as economy from "./economy.js";
 import { resolveTargets, problems, labelOf } from "./targets.js";
 
 const inList = rows => rows.map(r => sq(r.code)).join(",");
@@ -95,6 +96,7 @@ export async function handle(i, say, deps) {
       if (c.locked || !(c.rate > 0)) { why("ล็อกอัตราหรือสูญเสียมูลค่า", c.code); continue; }
       if (!x?.signed) { why("เจ้าของยังไม่ยอมรับสัญญาฉบับปัจจุบัน", c.code); continue; }
       if (REGION.on && regionOf(c.code) == null) { why("ยังไม่ได้เลือกภูมิภาค", c.code); continue; }
+      if ((await economy.economyOn()) && !economy.hasProfile(c.code)) { why("ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจประเทศ", c.code); continue; }
       if (x.pend) { why("มีข้อเสนอรอตอบรับอยู่แล้ว", c.code); continue; }
       if (off.has("dm:" + c.owner_id)) { why("เจ้าของปิดการแจ้งเตือน", c.code); continue; }
       sent[await deps.createOffer(c)]?.push(c.code);

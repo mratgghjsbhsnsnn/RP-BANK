@@ -84,3 +84,13 @@ export const cancelAll = codes => codes?.length
   : q("update rate_phases set status='cancelled' where status in ('pending','applying')");
 
 export { PHASE_MIN };
+
+// โหมดวิเคราะห์ย้อนหลัง: นำผลของรอบไปใช้ทันทีโดยไม่ทยอยเป็นเฟส และบันทึกจุดกราฟด้วยเวลาในอดีตของรอบนั้น
+export async function collapseRun(runId, atSql) {
+  const R = Number(runId);
+  await q([
+    `update currencies set rate=(select l.new_rate from analysis_log l where l.run_id=${R} and l.code=currencies.code) where locked=0 and code in (select code from analysis_log where run_id=${R} and new_rate!=old_rate);`,
+    `insert into rate_history (code,rate,forecast,reason,detail,run_id,created_at) select code,new_rate,new_rate,reason,factors,run_id,${atSql} from analysis_log where run_id=${R} and new_rate!=old_rate and not exists (select 1 from rate_history h where h.run_id=${R} and h.code=analysis_log.code);`,
+    `update rate_phases set status='cancelled' where run_id=${R} and status='pending';`,
+  ].join("\n"));
+}

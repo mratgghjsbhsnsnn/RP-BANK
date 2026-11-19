@@ -304,6 +304,44 @@ export const SCHEMA = [
      accepted_at text default (datetime('now'))
    );`,
 
+  // ===== v2.6.0 เศรษฐกิจประเทศ =====
+  `create table if not exists economies (
+     code text primary key,
+     pop real not null, gdp real not null,                    -- ประชากร (คน) · GDP รายปี (USD)
+     agri real default 10, ind real default 30, serv real default 60,   -- สัดส่วนภาคเศรษฐกิจ (%)
+     growth real default 3, infl real default 2.5, unemp real default 5, stab real default 65,
+     policy_rate real default 3, tax real default 25, spend real default 26,   -- ดอกเบี้ยนโยบาย · รายได้รัฐ/รายจ่ายรัฐ (% GDP)
+     a_edu real default 20, a_health real default 15, a_infra real default 20, a_def real default 10, a_welfare real default 25, a_admin real default 10,
+     cash real default 0, reserves real default 0, money real default 0, invest_pool real default 0, shock real default 0, printed_q real default 0,
+     score real default 0, rate_prev real, rating text default 'BBB', printed_total real default 0, trade_bal real default 0,
+     gov text, capital text, setup_at text default (datetime('now')), setup_locked integer default 0,
+     last_tick text, ticks integer default 0, flags text
+   );`,
+  `create table if not exists econ_debts (
+     id integer primary key autoincrement,
+     code text not null, kind text not null,                  -- domestic | foreign | awb | country
+     lender text, principal real not null, rate real not null, purpose text,
+     status text default 'active', created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_ed_code on econ_debts(code, status);`,
+  `create index if not exists ix_ed_lender on econ_debts(lender, status);`,
+  `create table if not exists econ_loans (
+     id integer primary key autoincrement,
+     borrower text not null, lender text not null, amount real not null, rate real not null, purpose text,
+     status text default 'pending', created_at text default (datetime('now')), expires_at text, decided_at text
+   );`,
+  `create index if not exists ix_el_status on econ_loans(status, expires_at);`,
+  `create table if not exists econ_history (
+     code text not null, day text not null, gdp real, pop real, growth real, infl real, unemp real,
+     debt real, reserves real, rating text, stab real,
+     primary key (code, day)
+   );`,
+  `create table if not exists econ_log (
+     id integer primary key autoincrement,
+     code text not null, kind text not null, amount real, detail text, created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_elog_code on econ_log(code, kind, created_at);`,
+
 ];
 
 // คอลัมน์ใหม่ของตารางเดิม (เพิ่มได้ครั้งเดียว: ถ้ามีอยู่แล้วให้ข้าม)

@@ -26,6 +26,8 @@ import * as tickets from "./tickets.js";
 import * as attack from "./attack.js";
 import * as region from "./region.js";
 import * as contractMod from "./contract.js";
+import * as economy from "./economy.js";
+import * as ra from "./reanalysis.js";
 import { REGION, d1Report, liteMode } from "./lib.js";
 import { RULES } from "./rules.js";
 logger.install();                                                    // ส่งทุกอย่างที่บอทบันทึกไปช่อง log (เปิดใช้งานเมื่อตั้งช่อง)
@@ -171,8 +173,8 @@ const fx = s => `${s.countries.length} ประเทศ${s.countries.length ? 
 
 async function evFloor(maxId) { const f = Number(await getMeta("ev_floor")) || 0; return f > maxId ? 0 : f; }   // ทุกข้อความที่ id ไม่เกินค่านี้วิเคราะห์ครบแล้ว: ไม่ต้องสแกนซ้ำ (กิน D1 น้อยลงมาก)
 async function collect(run, reps) {
-  const floor = await evFloor(run.to_id);
-  const ev = await q("select author,author_id,channel,content,msg_id,ref_id,created_at from events where analyzed=0 and id>? and id<=? order by id", [floor, run.to_id]);
+  // โหมดวิเคราะห์ย้อนหลัง: ข้อความของรอบนี้ส่งมาในหน่วยความจำ (ไม่เขียนลง D1 เพื่อประหยัดโควตา)
+  const ev = run.mem ? run.mem.events : await q("select author,author_id,channel,content,msg_id,ref_id,created_at from events where analyzed=0 and id>? and id<=? order by id", [await evFloor(run.to_id), run.to_id]);
   const idx = new Map(), per = {}, items = [], info = new Map();
   let n = 0, notes = 0, sys = 0;
   for (const e of ev) {
@@ -186,7 +188,7 @@ async function collect(run, reps) {
     const re = e.ref_id && idx.has(e.ref_id) ? ` (ตอบ #${idx.get(e.ref_id)})` : "";
     items.push({ n, author: e.author, channel: e.channel, content: e.content, author_id: e.author_id, created_at: e.created_at, keepAlways: e.channel === "บันทึกสถานการณ์", text: `#${n} [${e.channel}] ${e.author}${tag}${re}: ${e.content}` });
   }
-  const rx = await q("select msg_id,user_id,emoji from reactions where msg_id in (select msg_id from reactions where analyzed=0 and created_at<=?)", [run.started_at]);
+  const rx = run.mem ? run.mem.rx : await q("select msg_id,user_id,emoji from reactions where msg_id in (select msg_id from reactions where analyzed=0 and created_at<=?)", [run.started_at]);
   const by = new Map();
   for (const r of rx) { if (!by.has(r.msg_id)) by.set(r.msg_id, []); by.get(r.msg_id).push(r); }
   // ปฏิกิริยาต่อข้อความเก่าที่เคยถูกวิเคราะห์ไปแล้วจะไม่ถูกนำกลับมาตีความใหม่ (ใช้ข้อมูลครั้งเดียว)
@@ -233,6 +235,7 @@ function hasCompletedEvidence(issue) {
 }
 
 // ขั้นที่ 2: คณะผู้วิเคราะห์ 10 บทบาทประเมินทีละกลุ่มประเด็น (โหมดคิดลึก) ล้มเหลวได้โดยไม่ทำให้รอบล่ม (ระบบใช้ผลสกัดประเด็นและกฎในโค้ดแทน)
+let replayStrict = false;                                         // เปิดเฉพาะระหว่างวิเคราะห์ใหม่ทั้งระบบ
 async function runPanel(issues, world, overview) {
   const knownCodes = new Set(String(overview || "").split(/\s+/).map(v => v.split(":")[0].toUpperCase()).filter(v => /^[A-Z0-9]{2,8}$/.test(v)));
   let called = false;
@@ -260,7 +263,7 @@ async function runPanel(issues, world, overview) {
         s.related = [...new Set([...(s.related || []).map(a => String(a).toUpperCase()), ...spill.map(z => z.code)])]
           .filter(a => knownCodes.has(a) && !affectedNow.has(a)).slice(0, 12);
       }
-    } catch (e) { console.error("คณะผู้วิเคราะห์ชุดที่", k / 8 + 1, e.message); }
+    } catch (e) { console.error("คณะผู้วิเคราะห์ชุดที่", k / 8 + 1, e.message); if (replayStrict) throw e; }   // วิเคราะห์ใหม่ทั้งระบบ: ห้ามข้ามขั้นตอน AI (ต้องหยุดพักแล้วทำซ้ำเพื่อให้ได้มาตรฐานเดียวกัน)
   }
   return issues;
 }
@@ -288,7 +291,8 @@ ${lines.join("\n")}`).slice(0, 800);
 
 async function processRun(run) {
   console.log(`[analysis] เริ่มรอบที่ ${run.id} (${run.key || ""})`);
-  const all = await q("select code,name,country,rate,locked,coalesce(kind,'rp') as kind from currencies order by code");
+  const all = (await q("select code,name,country,rate,locked,coalesce(kind,'rp') as kind,created_at from currencies order by code"))
+    .filter(c => !run.replay || !c.created_at || Date.parse(String(c.created_at).replace(" ", "T") + "Z") <= run.replay.atMs);   // ย้อนหลัง: เฉพาะสกุลเงินที่มีอยู่แล้ว ณ เวลานั้น
   const done = new Set((await q("select code from analysis_log where run_id=?", [run.id])).map(r => r.code));
   const rpAll = all.filter(c => c.kind === "rp" && c.code !== "USD");
   const eligible = rpAll.filter(c => !c.locked && c.rate > 0);
@@ -334,7 +338,7 @@ async function processRun(run) {
         proposer: s.proposer ? String(s.proposer).toUpperCase() : undefined }));
       if (issues.length) { await sleep(2000); issues = await runPanel(issues, String(o.summary || world), overview); }        // ขั้นคณะผู้วิเคราะห์
       console.log(`[analysis] รอบ ${run.id}: สกัดและประเมินประเด็นได้ ${issues.length} ประเด็น${issues.length ? " · " + issues.slice(0, 6).map(s => `#${s.i} ${String(s.headline || "").slice(0, 40)} [${s.realization}]`).join(" | ") : ""}`);
-      issues = await coop.processIssues(run, issues);                 // ความร่วมมือที่อีกฝ่ายยังไม่ตอบรับ: ยังไม่มีผล ส่งข้อเสนอให้ตอบรับก่อน
+      if (!run.replay) issues = await coop.processIssues(run, issues);   // ความร่วมมือที่อีกฝ่ายยังไม่ตอบรับ: ยังไม่มีผล ส่งข้อเสนอให้ตอบรับก่อน (ไม่ส่งข้อเสนอซ้ำตอนวิเคราะห์ย้อนหลัง)
       { // แรงกดดันตกค้าง: สร้างจากเหตุการณ์ที่เกิดแล้ว และลดลงเมื่อประเทศลงมือแก้ไขจริง (ทำงานเบื้องหลัง ไม่แจ้งผล)
         const act = await pressure.activeCodesFor((inp.kept || []).map(z => z.author_id));
         const pa = await pressure.assess(run, issues, act); pressureRelief = pa.reliefCodes || new Set(); }
@@ -362,6 +366,7 @@ async function processRun(run) {
           const o = await askGemini(promptBatch(world, overview, relP, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate }))), true, { deep: true });
           out = Array.isArray(o) ? o : o.results || [];
         } catch (aiError) {
+          if (replayStrict) throw aiError;                              // วิเคราะห์ใหม่ทั้งระบบ: ไม่ใช้กฎสำรองแทน AI
           aiFallbackBatches++;
           console.error(`[analysis] AI batch ${k / 8 + 1} unavailable; using deterministic news-impact fallback:`, aiError.message);
         }
@@ -396,8 +401,9 @@ async function processRun(run) {
   console.log(`[analysis] รอบ ${run.id}: ประมวลผลสกุลเงิน ${todo.length} สกุล · AI สำรองจากกฎข่าว ${aiFallbackBatches} ชุด · ล้มเหลวจริง ${failed} ชุด`);
   await pressure.endRound(run, pressureRelief);                       // นับรอบที่ยังไม่มีการแก้ไข (ใช้กับเพดานฟองสบู่)
   { const U = await union.analyzeUnions(run, { issues, world, done }); failed += U.failed; }
-  await phases.tick();                                                // เฟสแรกของทุกสกุลมีผลทันที เฟสถัดไปทยอยตามเวลา   // สกุลเงินรวม: วิเคราะห์หลังสกุลเงินปกติ เพื่อใช้ผลของประเทศสมาชิกในรอบเดียวกัน
-  if (!failed) {
+  if (run.replay) await phases.collapseRun(run.id, sq(run.replay.at));   // ย้อนหลัง: ใช้ผลทันที ลงเวลาในอดีต
+  else await phases.tick();                                                // เฟสแรกของทุกสกุลมีผลทันที เฟสถัดไปทยอยตามเวลา   // สกุลเงินรวม: วิเคราะห์หลังสกุลเงินปกติ เพื่อใช้ผลของประเทศสมาชิกในรอบเดียวกัน
+  if (!failed && !run.replay) {
     await q("update events set analyzed=1 where analyzed=0 and id>? and id<=?", [await evFloor(run.to_id), run.to_id]);
     await setMeta("ev_floor", String(run.to_id));
     await q("update reactions set analyzed=1 where analyzed=0 and created_at<=?", [run.started_at]);
@@ -407,7 +413,7 @@ async function processRun(run) {
       await q("delete from reactions where analyzed=1 and created_at < datetime('now','-14 day')");
     }
   }
-  if (!failed && !counts.remedyNotified) {
+  if (!failed && !counts.remedyNotified && !run.replay) {
     for (const r of counts.remedies || []) if (r.owner_id) dm(r.owner_id, { embeds: [new EmbedBuilder().setColor(r.score >= 0.5 ? COL.up : COL.gold).setTitle(`ผลประเมินการแก้ไขสถานการณ์ · ${r.code}`)
       .setDescription(`เหตุการณ์ **${r.title}**\nคะแนนการแก้ไข **${Math.round(r.score * 100)}/100** · ค่าเงินฟื้นกลับ ${sgn(r.ch)} (แก้ไขสะสม ${Math.round(r.recovered * 100)}%)\n${r.reason}${r.gaps ? `\nสิ่งที่ยังไม่ได้แก้: ${r.gaps}` : ""}`).setFooter(foot())] }).catch(() => {});
     if ((counts.remedies || []).length) { counts.remedyNotified = true; await q("update analysis_runs set sources=? where id=?", [JSON.stringify(counts), run.id]); }
@@ -415,9 +421,11 @@ async function processRun(run) {
   const changes = await q("select code,old_rate as o,new_rate as n,severity,confidence,reason,factors from analysis_log where run_id=?", [run.id]);
   const evts = await q("select code,title,impact from awb_events where status='accepted' and decided_at >= datetime('now','-1 day') order by id desc limit 10");
   await q("update analysis_runs set status=?, finished_at=datetime('now'), n=?, failed=? where id=?", [failed ? "partial" : "done", changes.length, failed, run.id]);
-  await gold.goldAfterRun(run, changes);
-  await admin.checkAlerts();
-  await trade.auditAfterRun(run, changes);                            // ตรวจพฤติกรรมเทรดผิดปกติก่อนค่าเงินขยับ
+  if (!run.replay) {
+    await gold.goldAfterRun(run, changes);
+    await admin.checkAlerts();
+    await trade.auditAfterRun(run, changes);                          // ตรวจพฤติกรรมเทรดผิดปกติก่อนค่าเงินขยับ
+  }
   const resultByCode = new Map(changes.map(x => [String(x.code).toUpperCase(), { change_pct: x.o > 0 ? pct(x.n, x.o) : (x.n > 0 ? 0 : -100), o: x.o, n: x.n }]));
   const currencyByCode = new Map(all.map(x => [String(x.code).toUpperCase(), x]));
   const impactLinks = issues.map(issue => ({
@@ -434,6 +442,21 @@ async function processRun(run) {
     }).slice(0, 12),
   }));
   return { run, n: changes.length, events: counts.messages || 0, failed, changes, evts, world: issues.length ? world : "", issues, counts, coverage, impactLinks };
+}
+
+// หนึ่งรอบของการวิเคราะห์ย้อนหลัง: ใช้ processRun ตัวเดียวกับระบบจริง (มาตรฐานเดียวกัน) แต่ข้อความมาจากหน่วยความจำและไม่มีผลข้างเคียง (DM/เสนอความร่วมมือ/ทองคำ)
+async function replayRound({ key, at, atMs, events, rx }) {
+  if (running) throw new Error("ระบบกำลังวิเคราะห์อยู่");
+  running = true; replayStrict = true;
+  try {
+    await q("insert or ignore into analysis_runs (key,kind,to_id) values (?,?,0)", [key, "replay"]);
+    const run = (await q("select * from analysis_runs where key=?", [key]))[0];
+    if (["done", "rolledback"].includes(run.status)) return { skipped: true };
+    run.mem = { events, rx }; run.replay = { at, atMs };
+    const r = await processRun(run);
+    await q("update analysis_runs set started_at=?, finished_at=? where id=?", [at, at, run.id]);
+    return r;
+  } finally { running = false; replayStrict = false; }
 }
 
 async function ensureDaily() {
@@ -544,6 +567,7 @@ async function onContract(i, act, id) {
   await i.editReply({ content: "", components: [], embeds: [new EmbedBuilder().setColor(COL.up).setTitle(`สัญญามีผลใช้บังคับ · ${ct.code}`)
     .setDescription(`**${c.name}** · ${c.country}\n**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(c.rate)} USD\nการยอมรับสัญญามิใช่การยอมรับเหตุการณ์ใดๆ ข้อเสนอเหตุการณ์แต่ละรายการต้องได้รับการยอมรับแยกต่างหาก${REGION.on && region.regionOf(c.code) == null ? "\n\n**ขั้นต่อไป:** เลือกภูมิภาคของท่าน (ระบบส่งเมนูเลือกให้แล้ว หรือใช้ /region pick) ก่อนจึงจะใช้ปฏิบัติการ ความร่วมมือ เทรด และสหภาพได้" : ""}`).setFooter(foot())] });
   region.promptIfNeeded(ct.user_id);
+  economy.promptIfNeeded(ct.user_id);
   if (p) await feed.post("market", { embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(p.kind === "union" ? "ประกาศเปิดใช้งานสกุลเงินรวมใหม่" : "ประกาศเปิดใช้งานสกุลเงินใหม่")
     .setDescription(`# ${c.code}\n**${c.name}** · ${c.country}\nอัตราแลกเปลี่ยนเริ่มต้น 1 ${c.code} เท่ากับ **${fmt(c.rate)} USD**\nเจ้าของสกุลเงิน <@${ct.user_id}>`)
     .setImage(lineURL([c.rate, c.rate], true, 560, 160)).setFooter(foot()).setTimestamp()] });
@@ -613,11 +637,11 @@ const commands = [
     .addSubcommand(s => s.setName("remove").setDescription("นำออกจากรายการ").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
-  ...attack.commands, ...region.commands, ...contractMod.commands, ...trade.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
+  ...attack.commands, ...region.commands, ...economy.commands, ...ra.commands, ...contractMod.commands, ...trade.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
 ].map(c => c.setDMPermission(false));
 
 const ADMIN_CMDS = new Set(["dbusage", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "autochannel", "event", "watch", "rep", "contract", "tradeadmin", "pressure", "logs"]);
-const EPH = new Set(["terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "coop", "pressure", "logs"]);
+const EPH = new Set(["reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "coop", "pressure", "logs"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -648,6 +672,10 @@ async function onCommand(i) {
       const miss = await region.missingRegion(i.user.id);
       if (miss) return say(region.blockText(miss));
     }
+    if (["attack", "coop", "trade", "union"].includes(n) && sub !== "toggle" && !i.memberPermissions?.has(ADMIN)) {
+      const miss = await economy.missingProfile(i.user.id);                      // ต้องแจกแจงข้อมูลประเทศ (ประชากร GDP ฯลฯ) ก่อนใช้ระบบปฏิสัมพันธ์
+      if (miss) return say(economy.profileBlockText(miss));
+    }
     if (n === "dbusage") {
       const r = d1Report(), pc = (v, l) => `${v.toLocaleString("en-US")} / ${l.toLocaleString("en-US")} (${(v / l * 100).toFixed(1)}%)`;
       return say({ embeds: [new EmbedBuilder().setColor(r.lite ? COL.gold : COL.blue).setTitle("การใช้โควตา Cloudflare D1 วันนี้ (UTC)")
@@ -655,7 +683,7 @@ async function onCommand(i) {
         .addFields({ name: "คำสั่งที่กินโควตามากที่สุด", value: ("```\n" + (r.top.map(t => `${String(t.k).slice(0, 38).padEnd(38)} x${t.n} r${t.r} w${t.w}`).join("\n") || "-") + "\n```").slice(0, 1000) })
         .setFooter(foot())] });
     }
-    for (const m of [events, feed, logger, extras, trade, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod]) if ((await m.handle(i, say, deps)) !== false) return;
+    for (const m of [events, feed, logger, extras, trade, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, ra]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
         .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ")
@@ -665,7 +693,9 @@ async function onCommand(i) {
           { name: "ธนาคารโลก", value: "`/worldbank score` คะแนนพื้นฐานเศรษฐกิจ · `/worldbank report` คำแนะนำการลงทุนล่าสุด\n`/history` ใส่ all เป็น true เพื่อดูกราฟตลอดกาล" },
           { name: "ความร่วมมือระหว่างประเทศ", value: "`/coop propose` เสนอความร่วมมือ · `/coop list` ดูข้อเสนอ\nความร่วมมือมีผลต่อค่าเงินเมื่ออีกฝ่ายกดยอมรับเท่านั้น การประกาศสนับสนุนฝ่ายเดียวไม่ทำให้ค่าเงินเปลี่ยน" },
           { name: "สงครามค่าเงิน (เกมวางกลยุทธ์ RP · เดิมพันด้วยมูลค่าค่าเงินจริง)", value: `\`/attack plan\` วางแผนทีละขั้น (กลยุทธ์ → เดิมพัน → แนวทาง → ยืนยัน) · \`/attack preview\` ดูโอกาสโดยไม่เสียอะไร · \`/attack defend\` เสี่ยงเปิดเกราะ · \`/attack status\` \`history\` \`stats\`\nเดิมพัน ${RULES.war.stakes.join("/")}% ของมูลค่าค่าเงินท่านเอง · ศึก ${RULES.war.rounds} ยก ชนะกี่ยกกำหนดผลต่อทั้งสองฝ่าย · พัก ${RULES.war.cooldownHours} ชม. · เดิมพันรวมไม่เกิน ${RULES.war.dailyStakeCap}% ต่อวัน\nเกราะ ${RULES.shield.hours} ชม. สำเร็จ ${RULES.shield.chance}% / ล้มเหลว ${100 - RULES.shield.chance}% เสียมูลค่า ${RULES.shield.costPct}% ทุกครั้งที่ลอง คูลดาวน์ ${RULES.shield.cooldownHours} ชม.` },
-          { name: "ภูมิภาคและสัญญา", value: "`/region pick` เลือกภูมิภาค (ต้องเลือก) · `/region mine` · `/region list`\n`/terms` อ่านสัญญาฉบับปัจจุบันทั้งฉบับและกดยอมรับ · ผู้ที่ยังไม่ยอมรับฉบับปัจจุบันจะใช้ปฏิบัติการ ความร่วมมือ เทรด สหภาพ และรับเหตุการณ์ไม่ได้\nแอดมิน: `/region create|rename|delete|assign|unassign|broadcast|pending|cross` · `/dbusage` ดูโควตา D1" },
+          { name: "ภูมิภาคและสัญญา", value: "`/region pick` เลือกภูมิภาค (ต้องเลือก) · `/terms` อ่านสัญญาฉบับปัจจุบันและกดยอมรับ · ผู้ที่ยังไม่ยอมรับฉบับปัจจุบันใช้ปฏิบัติการ ความร่วมมือ เทรด สหภาพ และรับเหตุการณ์ไม่ได้" },
+          { name: "เศรษฐกิจประเทศ (ไม่ใช้ AI)", value: "`/economy setup` ตั้งค่าประเทศ (ต้องทำ: เลือกพรีเซ็ตคลิกเดียว) · `overview` ภาพรวม GDP/ประชากร/รายได้ต่อหัว/หนี้ · `budget` ภาษีและงบ · `rate` ดอกเบี้ย · `borrow` กู้ (ต้องระบุแหล่งเงินและวัตถุประสงค์) · `repay` · `print` พิมพ์เงิน (เงินเฟ้อ) · `loans` · `top` · `compare` · `history`\n1 วัน = 1 ไตรมาส เศรษฐกิจเดินเอง ผลต่อค่าเงินทยอยเป็นเฟส" },
+          { name: "แอดมิน", value: "`/region ...` · `/economy admin ...` · `/dbusage` · `/reanalyze schedule` วิเคราะห์ใหม่ทั้งระบบ (ล็อกพิมพ์ ปิดทุกคำสั่ง ย้อนอ่านตั้งแต่ข้อความแรก) · `/reanalyze status` ใครก็ดูได้" },
           { name: "ตลาดเทรดจำลอง AWB Exchange", value: "`/trade register` เปิดบัญชี · `/trade buy` `/trade sell` · `/trade portfolio` `/trade history` `/trade leaderboard`\n`/trade rules` กติกาและมาตรการกันโกง · `/trade close` ปิดบัญชี\nเจ้าของสกุลเงินเทรดได้แต่ไม่ใช่สกุลของตนเอง และรับกำไรเพียงส่วนแบ่ง การเทรดไม่กระทบอัตราแลกเปลี่ยน" },
           { name: "สัญญารับรองอัตราแลกเปลี่ยน", value: "ระบบส่งสัญญาทางข้อความส่วนตัว (DM) ผู้ใช้งานต้องกดยอมรับด้วยตนเอง การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์" },
           { name: "เหตุการณ์", value: `ข้อเสนอเหตุการณ์ส่งทางข้อความส่วนตัว ต้องกดยอมรับเป็นรายเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายใน ${OFFER_HOURS} ชั่วโมง เหตุการณ์จะไม่มีผลใดๆ` },
@@ -963,6 +993,30 @@ bot = new Client({
 
 ctx.bot = bot;
 
+// วิเคราะห์ใหม่ทั้งระบบ: ต่อสายกับตัววิเคราะห์ตัวเดียวกับระบบจริง (มาตรฐานเดียวกัน)
+const watchedSources = async g => {
+  const out = [], seenIds = new Set();
+  const add = (ch, name) => { if (ch && !seenIds.has(ch.id)) { seenIds.add(ch.id); out.push({ ch, name: name || ch.name || "?" }); } };
+  for (const ch of (await g.channels.fetch()).values()) {
+    if (!ch || ![ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildForum].includes(ch.type)) continue;
+    if (String(ch.topic || "").startsWith("AWB-TICKET:")) continue;
+    const ids = [ch.id, ch.parentId].filter(Boolean);
+    if (ids.some(id => ignore.has(id)) || !ids.some(id => watch.has(id))) continue;
+    if (ch.type !== ChannelType.GuildForum) add(ch, ch.name);
+    try {                                                           // เธรดในห้อง (ทั้งที่เปิดอยู่และที่ปิดแล้ว)
+      for (const t of (await ch.threads.fetchActive()).threads.values()) add(t, ch.name);
+      let before; for (let k = 0; k < 10; k++) {
+        const r = await ch.threads.fetchArchived({ type: "public", limit: 100, before });
+        for (const t of r.threads.values()) add(t, ch.name);
+        if (!r.hasMore || !r.threads.size) break; before = [...r.threads.values()].at(-1).id;
+      }
+    } catch (e) { console.warn("[reanalysis] เธรดของห้อง", ch.name, String(e.message).slice(0, 80)); }
+  }
+  return out;
+};
+ra.init({ replayRound, flush, sources: watchedSources, isAnalysisRunning: () => running, reconcile: () => admin.reconcileRates() });
+const G = fn => (...a) => (ra.isBusy() ? undefined : fn(...a));        // ตัวตั้งเวลาทุกระบบหยุดระหว่างวิเคราะห์ใหม่ทั้งระบบ
+
 bot.once(Events.ClientReady, async () => {
   logger.start();
   try {
@@ -976,6 +1030,8 @@ bot.once(Events.ClientReady, async () => {
   try {
     await ensureSchema();
     await region.loadRegions();
+    await economy.loadProfiled(true);
+    await ra.ready();
     if ((await getMeta("rate_ledger_reconciled_v1")) !== "1") {
       const repair = await admin.reconcileRates();
       await setMeta("rate_ledger_reconciled_v1", "1");
@@ -987,11 +1043,11 @@ bot.once(Events.ClientReady, async () => {
     await loadWatch();
     console.log(`พร้อมใช้งาน: ${bot.user.tag} | ห้องที่อ่าน ${watch.size} | ยกเว้น ${ignore.size}`);
   } catch (e) { console.error("เชื่อมฐานข้อมูลไม่สำเร็จ:", e.message); }
-  setTimeout(ensureDaily, 45000);
-  setTimeout(roles.autoSyncAll, 60000);                        // ให้ยศย้อนหลังครบทุกสกุลเงินเองเมื่อบอทเริ่มทำงาน
-  setTimeout(events.tick, 90000);
-  setTimeout(contractMod.autoRollout, 150000);                 // ส่งสัญญาฉบับใหม่ให้ทุกคนย้อนหลังครั้งเดียวหลังอัปเกรด
-  setTimeout(phases.tick, 20000);
+  setTimeout(G(ensureDaily), 45000);
+  setTimeout(G(roles.autoSyncAll), 60000);                        // ให้ยศย้อนหลังครบทุกสกุลเงินเองเมื่อบอทเริ่มทำงาน
+  setTimeout(G(events.tick), 90000);
+  setTimeout(G(contractMod.autoRollout), 150000);                 // ส่งสัญญาฉบับใหม่ให้ทุกคนย้อนหลังครั้งเดียวหลังอัปเกรด
+  setTimeout(G(phases.tick), 20000);
 });
 bot.on(Events.GuildCreate, g => { if (g.id !== E.GUILD_ID) g.leave(); });
 bot.on(Events.ChannelDelete, ch => { q("delete from watch_channels where id=?", [ch.id]).then(loadWatch).catch(() => {}); });
@@ -1005,6 +1061,7 @@ async function isTracked(id) {
 }
 bot.on(Events.MessageCreate, m => {
   if (m.guildId !== E.GUILD_ID || m.author.id === bot.user.id) return;
+  ra.onMessage(m);                                                    // ระหว่างล็อกการพิมพ์: ใส่ยศ NoText ให้ผู้ที่ยังไม่มีทันที (ทุกห้อง)
   if (m.author.bot && E.READ_BOTS !== "true") return;
   const text = m.cleanContent?.trim();
   if (!text || !isWatched(m)) return;
@@ -1027,6 +1084,11 @@ for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRe
 
 bot.on(Events.InteractionCreate, async i => {
   try {
+    // ระหว่างวิเคราะห์ใหม่ทั้งระบบ: ทุกคำสั่ง ปุ่ม เมนู ปิดหมด (เหลือเฉพาะ /reanalyze)
+    if (ra.isBusy() && !(i.isChatInputCommand?.() && i.commandName === "reanalyze")) {
+      if (i.isAutocomplete?.()) return await i.respond([]).catch(() => {});
+      return await i.reply({ content: ra.maintenanceText(), ...eph }).catch(() => {});
+    }
     if (i.isButton()) {
       const [kind, act, arg] = i.customId.split(":");
       console.log(`[btn] ${i.user?.tag || i.user?.id} (${i.user?.id}) ${i.customId}`);
@@ -1034,10 +1096,12 @@ bot.on(Events.InteractionCreate, async i => {
       if (kind === "coop") return await coop.onButton(i, act, arg);
       if (kind === "tk") return await tickets.onButton(i, act, arg);
       if (kind === "atk") return await attack.onButton(i);
+      if (kind === "ec") return await economy.onButton(i, act, ...i.customId.split(":").slice(2));
       if (kind === "ct" && (i.guildId === E.GUILD_ID || !i.guildId)) return await onContract(i, act, arg);
       return;
     }
     if (i.isStringSelectMenu?.() && i.customId.startsWith("rg:")) return await region.onSelect(i);
+    if (i.isStringSelectMenu?.() && i.customId.startsWith("ec:")) return await economy.onSelect(i);
     if (i.isAutocomplete?.()) { if (i.guildId === E.GUILD_ID) { if (i.commandName === "region") await region.autocomplete(i); else await acHandler(i); } return; }
     if (!i.isChatInputCommand() || i.guildId !== E.GUILD_ID) return;
     const t0 = Date.now(), sub = (() => { try { return i.options.getSubcommand(false) || ""; } catch { return ""; } })();
@@ -1051,20 +1115,24 @@ bot.on(Events.InteractionCreate, async i => {
   }
 });
 
-cron.schedule("0 * * * *", ensureDaily, { timezone: TZN });           // วิเคราะห์ทุกต้นชั่วโมง
-setInterval(events.tick, 10 * 60e3);                                   // สุ่มเหตุการณ์ตามแผน (รัฐ/หลายประเทศ/ทุกประเทศ) ตรวจทุก 10 นาที
-setInterval(phases.tick, 60e3);
-setInterval(region.loadRegions, 10 * 60e3);
-setInterval(region.tick, 3 * 3600e3);
-setInterval(contractMod.tick, 6 * 3600e3);
-setInterval(coop.tick, 10 * 60e3);                                       // หมดอายุ/เตือนข้อเสนอความร่วมมือ
-setInterval(worldbank.tick, 30 * 60e3);                                    // ธนาคารโลกทบทวนพื้นฐานเศรษฐกิจทุก 6-8 วัน
-setTimeout(worldbank.tick, 5 * 60e3);
-setInterval(drift.tick, drift.DRIFT_MIN * 60e3);                          // ความผันผวนระหว่างรอบ และการอ่อนตัวเมื่อเงียบนาน
-setTimeout(drift.tick, 3 * 60e3);                                         // ทยอยปรับค่าเงินตามเฟสทุกนาที
+cron.schedule("0 * * * *", G(ensureDaily), { timezone: TZN });           // วิเคราะห์ทุกต้นชั่วโมง
+setInterval(G(events.tick), 10 * 60e3);                                   // สุ่มเหตุการณ์ตามแผน (รัฐ/หลายประเทศ/ทุกประเทศ) ตรวจทุก 10 นาที
+setInterval(G(phases.tick), 60e3);
+setInterval(G(region.loadRegions), 10 * 60e3);
+cron.schedule("2 0 * * *", G(() => economy.tick()), { timezone: TZN });        // เศรษฐกิจประเทศ: 1 วัน = 1 ไตรมาส (สูตรล้วน ไม่เรียก AI)
+setTimeout(G(() => economy.tick()), 120000);                                  // ตามให้ทันถ้าบอทปิดอยู่ตอนเที่ยงคืน (ไม่ซ้ำภายในวันเดียวกัน)
+setInterval(G(region.tick), 3 * 3600e3);
+setInterval(G(contractMod.tick), 6 * 3600e3);
+setInterval(ra.tick, 60e3);                                                  // วิเคราะห์ใหม่ทั้งระบบ: ประกาศ/เริ่ม/หยุดพัก/ทำต่อ (ทำงานแม้ระบบอื่นหยุดอยู่)
+setTimeout(ra.tick, 20000);
+setInterval(G(coop.tick), 10 * 60e3);                                       // หมดอายุ/เตือนข้อเสนอความร่วมมือ
+setInterval(G(worldbank.tick), 30 * 60e3);                                    // ธนาคารโลกทบทวนพื้นฐานเศรษฐกิจทุก 6-8 วัน
+setTimeout(G(worldbank.tick), 5 * 60e3);
+setInterval(G(drift.tick), drift.DRIFT_MIN * 60e3);                          // ความผันผวนระหว่างรอบ และการอ่อนตัวเมื่อเงียบนาน
+setTimeout(G(drift.tick), 3 * 60e3);                                         // ทยอยปรับค่าเงินตามเฟสทุกนาที
 phases.onApplied(async () => { feed.refreshBoard(); await admin.checkAlerts().catch(() => {}); });
-setInterval(gold.tickGold, 30 * 60e3);
-setTimeout(gold.tickGold, 120000);
+setInterval(G(gold.tickGold), 30 * 60e3);
+setTimeout(G(gold.tickGold), 120000);
 http.createServer((_, res) => res.end("ok")).listen(E.PORT || 3000);
 process.on("unhandledRejection", e => console.error(e));
 process.on("SIGTERM", async () => { await flush().catch(() => {}); process.exit(0); });
