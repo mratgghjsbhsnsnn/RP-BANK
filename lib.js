@@ -163,6 +163,14 @@ const histPts = async (code, n = 30) =>
 // ตัวแปรที่ตั้งเองได้ (ไม่บังคับ): GROQ_MODELS (คั่นด้วยจุลภาค), GEMINI_API_KEY, GEMINI_MODEL, OPENROUTER_API_KEY, OPENROUTER_MODEL
 const GROQ_MODELS = (E.GROQ_MODELS || "openai/gpt-oss-20b,qwen/qwen3.8-27b,openai/gpt-oss-120b").split(",").map(x => x.trim()).filter(Boolean);
 const cooldown = new Map();                       // ชื่อตัวให้บริการ -> เวลา (ms) ที่กลับมาใช้ได้
+// โหมดแบ่งงาน: เดิมทุกคำสั่งเริ่มที่ AI ตัวแรกเสมอ ตัวสำรองถูกใช้ก็ต่อเมื่อตัวหลักชน rate limit จึงเหมือน "ใช้แต่ตัวหลัก" และหยุดบ่อย
+//  spread = สลับเริ่มต้นวนไปทุกตัวที่พร้อม (ตัวสำรองช่วยรับงานตลอด โควตาของแต่ละตัวลดลง ทำงานต่อเนื่องได้นานขึ้น)
+//  waitMs = ถ้าทุกตัวพักจาก rate limit พร้อมกัน ให้รอตัวที่กลับมาก่อน (ไม่เกินเวลานี้) แทนการล้มเหลวทันที
+const aiMode = { spread: /^(1|true)$/i.test(String(E.AI_SPREAD || "")), waitMs: Number(E.AI_WAIT_MS) || 0 };
+const aiUse = new Map(); let aiRR = 0;
+export const setAiMode = patch => Object.assign(aiMode, patch);
+export const aiReport = () => providers().map(p => ({ name: p.name, left: Math.max(0, Math.ceil(((cooldown.get(p.name) || 0) - Date.now()) / 1000)), uses: aiUse.get(p.name) || 0 }));
+export const _cooldown = cooldown;
 export const aiState = { last: null, lastAt: 0, failures: [] };
 
 // แยก JSON object/array ตัวแรกจากคำตอบที่มี Markdown fence หรือข้อความเกริ่นนำ
@@ -258,11 +266,17 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
   // หากกำหนดไว้เพียง Provider เดียว จะใช้ตัวเดียวนั้นเพื่อไม่ให้ระบบวิเคราะห์หยุดทำงาน
   const selected = opts.backupOnly && all.length > 1 ? all.slice(1) : all;
   const now = () => Date.now();
-  const order = selected.filter(p => (cooldown.get(p.name) || 0) <= now());
-  if (!order.length) {
+  const waitUntil = now() + (opts.waitMs ?? aiMode.waitMs ?? 0);
+  let order;
+  for (;;) {
+    order = selected.filter(p => (cooldown.get(p.name) || 0) <= now());
+    if (order.length) break;
     const next = Math.min(...selected.map(p => cooldown.get(p.name) || now()));
-    throw new Error(`AI ทุกตัวอยู่ในช่วงพักจาก rate limit อีกประมาณ ${Math.max(1, Math.ceil((next - now()) / 1000))} วินาที`);
+    if (next > waitUntil) throw new Error(`AI ทุกตัวอยู่ในช่วงพักจาก rate limit อีกประมาณ ${Math.max(1, Math.ceil((next - now()) / 1000))} วินาที`);
+    console.log(`AI: ทุกตัวพักจาก rate limit รอตัวที่กลับมาก่อนอีก ${Math.max(1, Math.ceil((next - now()) / 1000))} วินาที`);
+    await sleep(Math.max(500, next - now() + 300));
   }
+  if ((opts.spread ?? aiMode.spread) && order.length > 1) { const k = aiRR++ % order.length; order = [...order.slice(k), ...order.slice(0, k)]; }   // วนให้ตัวสำรองช่วยรับงาน
 
   for (const p of order) {
     for (let t = 0; t < 2; t++) {
@@ -287,8 +301,8 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
           if (!raw2) throw parseErr;
           out = parseJSON(raw2);
         }
-        if (aiState.last && aiState.last !== p.name) console.log(`AI: ใช้ ${p.name} (ตัวก่อนหน้า ${aiState.last} ใช้ไม่ได้)`);
-        aiState.last = p.name; aiState.lastAt = now(); aiState.failures = [];
+        if (aiState.last && aiState.last !== p.name && !(opts.spread ?? aiMode.spread)) console.log(`AI: ใช้ ${p.name} (ตัวก่อนหน้า ${aiState.last} ใช้ไม่ได้)`);
+        aiState.last = p.name; aiState.lastAt = now(); aiState.failures = []; aiUse.set(p.name, (aiUse.get(p.name) || 0) + 1);
         return out;
       } catch (e) {
         errs.push(`${p.name}: ${String(e.message).slice(0, 180)}`);

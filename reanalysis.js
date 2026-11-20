@@ -11,7 +11,7 @@
 //   *) แจ้งสถานะด้วยข้อความเดียวต่อห้องที่แก้ไขซ้ำ ไม่ส่งข้อความใหม่
 //   6) เสร็จ: ปลดล็อก ลบยศ NoText เปิดระบบทั้งหมด (สำเนาข้อมูลเดิมยังเก็บไว้ ใช้ /reanalyze abort ย้อนกลับได้ระหว่างทำ หรือ /reanalyze cleanup ลบสำเนาหลังเสร็จ)
 import { SlashCommandBuilder, EmbedBuilder, ChannelType } from "discord.js";
-import { q, sq, getMeta, setMeta, dm, announce, COL, foot, ADMIN, E, ctx, sleep, askGemini, d1Report } from "./lib.js";
+import { q, sq, getMeta, setMeta, dm, announce, COL, foot, ADMIN, E, ctx, sleep, askGemini, d1Report, setAiMode, aiReport } from "./lib.js";
 import { RULES } from "./rules.js";
 import * as feed from "./feed.js";
 import { substantive } from "./chatfilter.js";
@@ -365,6 +365,7 @@ async function bornSet(atMs) {
 
 async function worker() {
   if (working) return; working = true; stopFlag = false;
+  setAiMode({ spread: true, waitMs: RA.aiWaitMinutes * 60e3 });            // AI ทุกตัวช่วยกันรับงานแบบวน และรอตัวที่กลับมาก่อนถ้าพักพร้อมกัน (ทำงานต่อเนื่อง)
   try {
     const guild = await getGuild();
     const sources = await deps.sources(guild);
@@ -391,7 +392,7 @@ async function worker() {
     }
     if (!stopFlag && S.cursorMs >= S.cutoffMs) { S.stats.sourceErrors = merger.errors.slice(0, 5); await finish(); }
   } catch (e) { console.error("[reanalysis] ตัวทำงานล้ม:", e.message); await pause(`ข้อผิดพลาดระบบ: ${String(e.message).slice(0, 150)}`, Date.now() + RA.autoResumeMinutes * 60e3).catch(() => {}); }
-  finally { working = false; }
+  finally { working = false; if (S.phase !== "running") setAiMode({ spread: /^(1|true)$/i.test(String(E.AI_SPREAD || "")), waitMs: Number(E.AI_WAIT_MS) || 0 }); }
 }
 const nextUtcMidnight = () => { const d = new Date(); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1); };
 
@@ -417,12 +418,12 @@ async function finish() {
   try { await deps.reconcile?.(); } catch (e) { console.error("[reanalysis] ตรวจบัญชีอัตรา:", e.message); }
   await setMeta("analysis_standard", JSON.stringify({ version: RULES_VERSION(), at: new Date().toISOString(), by: "reanalysis", tag: S.tag }));
   await unlockTyping(guild, { deleteRole: true });
-  const summary = { tag: S.tag, startedAt: S.startedAt, finishedAt: Date.now(), stats: S.stats, arch: S.arch, bucketHours: S.bucketHours };
+  const summary = { tag: S.tag, startedAt: S.startedAt, finishedAt: Date.now(), stats: S.stats, arch: S.arch, bucketHours: S.bucketHours, ai: aiReport() };
   await setMeta("ra_last", JSON.stringify(summary));
   const st = S.stats || {}, dropped = Object.entries(st.dropped || {}).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${k} ${v.toLocaleString("en-US")}`).join(" · ") || "-";
   S = { phase: "idle" }; loaded = true; await save();
   await refreshStatus({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("วิเคราะห์ใหม่ทั้งระบบเสร็จสิ้น")
-    .setDescription(`ปลดล็อกการพิมพ์แล้ว ระบบและคำสั่งทั้งหมดกลับมาใช้งานได้\nข้อมูลทุกช่วงเวลาคำนวณด้วยมาตรฐานเดียวกันตั้งแต่ข้อความแรก\n\nอ่านข้อความ ${(st.seen || 0).toLocaleString("en-US")} · ใช้วิเคราะห์ ${(st.kept || 0).toLocaleString("en-US")} · คัดออก: ${dropped}\nรอบที่ใช้ AI ${st.analyzed || 0} · ประเด็น ${st.issues || 0} · เหตุการณ์/ปฏิบัติการที่นำมาใส่ตามเวลาเดิม ${Math.round(st.system || 0)}\nสำเนาข้อมูลเดิมยังเก็บไว้ ผู้ดูแลระบบลบได้ด้วย /reanalyze cleanup`).setFooter(foot()).setTimestamp()] });
+    .setDescription(`ปลดล็อกการพิมพ์แล้ว ระบบและคำสั่งทั้งหมดกลับมาใช้งานได้\nข้อมูลทุกช่วงเวลาคำนวณด้วยมาตรฐานเดียวกันตั้งแต่ข้อความแรก\n\nอ่านข้อความ ${(st.seen || 0).toLocaleString("en-US")} · ใช้วิเคราะห์ ${(st.kept || 0).toLocaleString("en-US")} · คัดออก: ${dropped}\nรอบที่ใช้ AI ${st.analyzed || 0} (${aiReport().filter(p => p.uses).map(p => `${p.name.split("/").pop()} ${p.uses}`).join(" · ") || "-"}) · ประเด็น ${st.issues || 0} · เหตุการณ์/ปฏิบัติการที่นำมาใส่ตามเวลาเดิม ${Math.round(st.system || 0)}\nสำเนาข้อมูลเดิมยังเก็บไว้ ผู้ดูแลระบบลบได้ด้วย /reanalyze cleanup`).setFooter(foot()).setTimestamp()] });
   await setMeta("ra_msgs", "[]");                                    // ข้อความสุดท้ายคงไว้เป็นบันทึก รอบหน้าสร้างข้อความใหม่
   console.log("[reanalysis] เสร็จสิ้น", JSON.stringify(summary.stats));
 }
@@ -533,6 +534,10 @@ async function statusEmbed() {
     if (S.pause) lines.push(`หยุดพัก: ${S.pause.reason}${S.pause.nextTryAt ? `\nลองทำต่อ ${timeTag(S.pause.nextTryAt)}` : "\nรอผู้ดูแลระบบสั่ง /reanalyze resume"}`);
   } else if (S.phase === "idle" && last) lines.push(`ครั้งล่าสุดเสร็จ <t:${Math.floor(last.finishedAt / 1000)}:R> · อ่าน ${(last.stats?.seen || 0).toLocaleString("en-US")} ข้อความ`);
   else if (S.phase === "idle") lines.push("ยังไม่เคยวิเคราะห์ใหม่ทั้งระบบ");
+  if (isBusy()) {
+    const ai = aiReport();
+    if (ai.length) lines.push("AI (ช่วยกันรับงาน): " + ai.map(p => `${p.name.split("/").pop()} ×${p.uses}${p.left ? ` (พัก ${p.left} วิ)` : ""}`).join(" · ").slice(0, 600));
+  }
   lines.push(`ห้องที่ยกเว้น: ${ex}`);
   return e.setDescription(lines.join("\n"));
 }
