@@ -7,7 +7,8 @@
 //   3) สำรองข้อมูลเดิมด้วยการเปลี่ยนชื่อตาราง (ไม่ลบ ไม่เสียโควตาเขียน D1 รายแถว) แล้วเริ่มตารางใหม่ รีเซ็ตอัตราเป็นค่าเริ่มต้น
 //   4) อ่านประวัติข้อความทุกห้องที่ระบบอ่าน จากข้อความแรกถึงเวลาที่ล็อก คัดข้อความที่ไม่ใช้/เสียออก แล้ววิเคราะห์ทีละช่วงเวลาตามลำดับ
 //      ด้วยตัววิเคราะห์ตัวเดียวกับระบบจริง (AI ทุกตัวตามลำดับระบบสำรอง ห้ามข้ามขั้นตอนด้วยกฎสำรอง) พร้อมนำเหตุการณ์ AWB ที่ยอมรับแล้ว ปฏิบัติการ และความร่วมมือมาใส่ตามเวลาเดิม
-//   5) หยุดพักอัตโนมัติเมื่อ AI ใช้ไม่ได้/โควตาเต็ม หรือโควตา D1 ใกล้หมด: ปลดล็อกการพิมพ์ชั่วคราว (คำสั่งยังปิด) แล้วกลับมาทำต่อเมื่อพร้อม โดยแจ้งก่อนล็อกอีกครั้ง
+//   5) หยุดพักอัตโนมัติเมื่อ AI ใช้ไม่ได้/โควตาเต็ม หรือโควตา D1 ใกล้หมด แล้วกลับมาทำต่อเมื่อพร้อม — การล็อกการพิมพ์และการปิดคำสั่งต่อเนื่องจนจบกระบวนการ (ไม่ปลดชั่วคราว)
+//   *) แจ้งสถานะด้วยข้อความเดียวต่อห้องที่แก้ไขซ้ำ ไม่ส่งข้อความใหม่
 //   6) เสร็จ: ปลดล็อก ลบยศ NoText เปิดระบบทั้งหมด (สำเนาข้อมูลเดิมยังเก็บไว้ ใช้ /reanalyze abort ย้อนกลับได้ระหว่างทำ หรือ /reanalyze cleanup ลบสำเนาหลังเสร็จ)
 import { SlashCommandBuilder, EmbedBuilder, ChannelType } from "discord.js";
 import { q, sq, getMeta, setMeta, dm, announce, COL, foot, ADMIN, E, ctx, sleep, askGemini, d1Report } from "./lib.js";
@@ -50,7 +51,7 @@ export async function ready() { await load(); return S; }
 
 export const maintenanceText = () => {
   const pg = progress();
-  return `ระบบอยู่ระหว่าง **วิเคราะห์ใหม่ทั้งหมด** คำสั่งและระบบทั้งหมดถูกปิดชั่วคราวเพื่อให้ข้อมูลทุกส่วนใช้มาตรฐานเดียวกัน${S.phase === "paused" ? `\nขณะนี้หยุดพักชั่วคราว (${S.pause?.reason || "-"}) จะกลับมาทำต่อเอง` : ""}${pg.known ? `\nความคืบหน้า ${pg.pct}%` : ""}\nดูสถานะด้วย /reanalyze status`;
+  return `ระบบอยู่ระหว่าง **วิเคราะห์ใหม่ทั้งหมด** คำสั่งและระบบทั้งหมดถูกปิดชั่วคราวเพื่อให้ข้อมูลทุกส่วนใช้มาตรฐานเดียวกัน${S.phase === "paused" ? `\nขณะนี้หยุดพักชั่วคราว (${S.pause?.reason || "-"}) จะกลับมาทำต่อเอง · การล็อกการพิมพ์ยังคงอยู่จนจบกระบวนการ` : ""}${pg.known ? `\nความคืบหน้า ${pg.pct}%` : ""}\nดูสถานะด้วย /reanalyze status`;
 };
 function progress() {
   if (!S.firstMs || !S.cutoffMs || S.cursorMs == null) return { known: false, pct: 0 };
@@ -139,31 +140,49 @@ export async function onMessage(m) {
   } catch { /* ไม่ทำให้ตัวรับข้อความล้ม */ }
 }
 
-// ---------- ประกาศ ----------
-async function broadcast(payload, { dmOwners = false } = {}) {
-  try { await announce(payload); } catch { /* ยังไม่ได้ตั้งห้องประกาศ */ }
-  for (const t of ["news", "events"]) await feed.post(t, payload).catch(() => {});
-  try {                                                   // ห้องที่ได้รับยกเว้น (ห้องพบปะ) ให้เห็นประกาศด้วย
-    for (const id of await getExempt()) { const ch = await ctx.bot.channels.fetch(id).catch(() => null); if (ch?.send) await ch.send(payload).catch(() => {}); }
-  } catch { /* ข้าม */ }
-  if (dmOwners) {
-    for (const r of await q("select distinct owner_id from currencies where owner_id is not null")) { await dm(r.owner_id, payload, true); await pace(500); }
-  }
+// ---------- ข้อความสถานะเดียว (แก้ไขข้อความเดิม ไม่ส่งใหม่) ----------
+// ทุกความเคลื่อนไหว (นัด/นับถอยหลัง/เริ่ม/ความคืบหน้า/หยุดพัก/เสร็จ) อัปเดตลงข้อความเดียวต่อห้อง: ช่องประกาศ ช่องข่าว ช่องเหตุการณ์ และห้องยกเว้น
+const loadMsgs = async () => { try { return JSON.parse((await getMeta("ra_msgs")) || "[]"); } catch { return []; } };
+async function statusTargets() {
+  const ids = [await getMeta("announce"), await feed.channelOf("news").catch(() => null), await feed.channelOf("events").catch(() => null), ...(await getExempt())].filter(Boolean);
+  return [...new Set(ids.map(String))];
+}
+let lastRefresh = 0;
+async function refreshStatus(payload, { force = true } = {}) {
+  if (!force && Date.now() - lastRefresh < 60e3) return;
+  lastRefresh = Date.now();
+  try {
+    const body = payload || { embeds: [await renderStatus()] };
+    const old = new Map((await loadMsgs()).map(m => [m.c, m.m])), next = [];
+    for (const c of await statusTargets()) {
+      try {
+        const ch = await ctx.bot.channels.fetch(c);
+        let msg = old.has(c) ? await ch.messages.fetch(old.get(c)).catch(() => null) : null;
+        if (msg) await msg.edit(body); else msg = await ch.send(body);
+        next.push({ c, m: msg.id });
+      } catch (e) { console.warn("[reanalysis] อัปเดตข้อความสถานะห้อง", c, String(e.message).slice(0, 80)); }
+    }
+    await setMeta("ra_msgs", JSON.stringify(next));
+  } catch (e) { console.warn("[reanalysis] refreshStatus:", e.message); }
+}
+async function dmOwnersOnce(payload) {
+  if (S.dmSent) return; S.dmSent = true; await save();
+  for (const r of await q("select distinct owner_id from currencies where owner_id is not null")) { await dm(r.owner_id, payload, true); await pace(500); }
 }
 const timeTag = ms => `<t:${Math.floor(ms / 1000)}:F> (<t:${Math.floor(ms / 1000)}:R>)`;
 async function noticeEmbed(minLeft) {
   const ex = [...await getExempt()].map(id => `<#${id}>`).join(" ") || "ไม่มี (ทุกห้องจะถูกล็อก ยกเว้นห้องติดต่อผู้ดูแลระบบ)";
   return { embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`ประกาศล่วงหน้า: วิเคราะห์ใหม่ทั้งระบบในอีก ${minLeft} นาที`)
-    .setDescription(`เริ่ม ${timeTag(S.scheduledAt)}\nเพื่อให้ข้อมูลทุกส่วนเป็นมาตรฐานเดียวกัน ระบบจะอ่านข้อความตั้งแต่ข้อความแรกและคำนวณค่าเงินใหม่ทั้งหมด\n\n**เมื่อถึงเวลา**\n- ทุกคนจะได้รับยศ **${RA.roleName}** พิมพ์ข้อความ/ตอบ/ตั้งเธรดไม่ได้ในทุกห้อง ยกเว้นห้องที่ได้รับยกเว้น\n- ทุกคำสั่งและทุกระบบถูกปิด (ค่าเงิน เหตุการณ์ เศรษฐกิจ เทรด ปฏิบัติการ ฯลฯ)\n- ค่าเงินถูกคำนวณใหม่จากค่าเริ่มต้น ข้อมูลเดิมมีสำเนาสำรอง\n- ถ้า AI ใช้ไม่ได้/โควตาเต็ม ระบบจะหยุดพักและปลดล็อกการพิมพ์ชั่วคราว (คำสั่งยังปิด) แล้วกลับมาทำต่อเอง โดยแจ้งก่อนล็อกอีกครั้ง\n\n**ห้องที่ยังพิมพ์ได้:** ${ex}\nกรุณาปิดเรื่องที่ค้างอยู่ให้เรียบร้อยก่อนเวลา ดูสถานะได้ด้วย /reanalyze status`).setFooter(foot()).setTimestamp()] };
+    .setDescription(`เริ่ม ${timeTag(S.scheduledAt)}\nเพื่อให้ข้อมูลทุกส่วนเป็นมาตรฐานเดียวกัน ระบบจะอ่านข้อความตั้งแต่ข้อความแรกและคำนวณค่าเงินใหม่ทั้งหมด\n\n**เมื่อถึงเวลา**\n- ทุกคนจะได้รับยศ **${RA.roleName}** พิมพ์ข้อความ/ตอบ/ตั้งเธรดไม่ได้ในทุกห้อง ยกเว้นห้องที่ได้รับยกเว้น\n- ทุกคำสั่งและทุกระบบถูกปิด (ค่าเงิน เหตุการณ์ เศรษฐกิจ เทรด ปฏิบัติการ ฯลฯ)\n- ค่าเงินถูกคำนวณใหม่จากค่าเริ่มต้น ข้อมูลเดิมมีสำเนาสำรอง\n- ถ้า AI ใช้ไม่ได้/โควตาเต็ม ระบบหยุดพักและกลับมาทำต่อเอง **การล็อกการพิมพ์ต่อเนื่องจนจบกระบวนการ** ไม่ปลดชั่วคราว (ห้องที่ยกเว้นพิมพ์ได้ตลอด)\n- ข้อความนี้จะถูกแก้ไขเป็นสถานะล่าสุดเสมอ ไม่ส่งซ้ำ\n\n**ห้องที่ยังพิมพ์ได้:** ${ex}\nกรุณาปิดเรื่องที่ค้างอยู่ให้เรียบร้อยก่อนเวลา ดูสถานะได้ด้วย /reanalyze status`).setFooter(foot()).setTimestamp()] };
 }
 async function sendNotices() {
   const left = Math.max(0, Math.ceil((S.scheduledAt - Date.now()) / 60000));
-  for (const step of RA.noticeSteps) {
-    if (left <= step && !S.notices?.[step] && step <= (S.initialMin || 999)) {
-      S.notices = { ...(S.notices || {}), [step]: true }; await save();
-      await broadcast(await noticeEmbed(Math.max(1, Math.min(left, step))), { dmOwners: step === Math.max(...RA.noticeSteps.filter(x => x <= (S.initialMin || 999))) || step === 10 });
-    }
-  }
+  const due = RA.noticeSteps.filter(step => left <= step && !S.notices?.[step] && step <= (S.initialMin || 999));
+  if (!due.length) return;
+  for (const step of due) S.notices = { ...(S.notices || {}), [step]: true };
+  await save();
+  await refreshStatus();                                              // แก้ไขข้อความเดิมเป็นเวลาที่เหลือล่าสุด
+  await dmOwnersOnce(await noticeEmbed(Math.max(1, left)));           // DM ครั้งเดียวต่อเจ้าของสกุลเงิน
 }
 
 // ---------- สำรองและเริ่มตารางใหม่ ----------
@@ -363,6 +382,7 @@ async function worker() {
         if (res.failed) throw new Error(`AI ไม่พร้อมในรอบวิเคราะห์ (${res.failed} ชุดล้มเหลว)`);
         fails = 0; S.cursorMs = endMs; S.lastAt = Date.now(); S.stats.buckets = (S.stats.buckets || 0) + 1; prepared = null;
         if (S.stats.buckets % 5 === 0 || S.cursorMs >= S.cutoffMs) await save(); else await setMeta("ra_cursor", String(S.cursorMs));
+        await refreshStatus(null, { force: false });                  // อัปเดตข้อความสถานะเดิม (ไม่เกินนาทีละครั้ง)
       } catch (e) {
         fails++; S.lastError = String(e.message).slice(0, 200); console.error(`[reanalysis] ช่วงเวลา ${sqlTime(startMs)} ล้มเหลว (${fails}/${RA.failPause}):`, e.message);
         if (fails >= RA.failPause) { await pause(`AI ทุกตัวใช้ไม่ได้หรือโควตาเต็ม: ${S.lastError}`, Date.now() + RA.autoResumeMinutes * 60e3); return; }
@@ -376,27 +396,19 @@ async function worker() {
 const nextUtcMidnight = () => { const d = new Date(); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1); };
 
 // ---------- หยุดพัก / ทำต่อ / จบ ----------
+// หยุดพัก (AI ใช้ไม่ได้/โควตาเต็ม/สั่งเอง): **การล็อกการพิมพ์ต่อเนื่องจนจบกระบวนการ** ไม่ปลดชั่วคราว (ห้องยกเว้นพิมพ์ได้ตลอด) คำสั่งและระบบอื่นปิดต่อเนื่องเช่นกัน
 async function pause(reason, nextTryAt) {
   S.phase = "paused"; S.pause = { reason, at: Date.now(), nextTryAt, manual: false }; await save();
-  try { await unlockTyping(await getGuild()); } catch (e) { console.error("[reanalysis] ปลดล็อกตอนหยุดพัก:", e.message); }
-  await broadcast({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("วิเคราะห์ใหม่ทั้งระบบ: หยุดพักชั่วคราว")
-    .setDescription(`เหตุผล: ${reason}\n**ปลดล็อกการพิมพ์แล้ว** ทุกคนส่งข้อความได้ตามปกติระหว่างหยุดพัก · คำสั่งและระบบอื่นยังปิดอยู่จนกว่าจะวิเคราะห์เสร็จ\nระบบจะลองกลับมาทำต่ออัตโนมัติ${nextTryAt ? ` ราว ${timeTag(nextTryAt)}` : ""} และจะแจ้งล่วงหน้า ${RA.relockNoticeMinutes} นาทีก่อนล็อกการพิมพ์อีกครั้ง\nความคืบหน้า ${progress().pct}%`).setFooter(foot()).setTimestamp()] });
+  await refreshStatus();
 }
 async function probeAI() { try { const o = await askGemini('ตอบ JSON เท่านั้น: {"ok":true}', true, {}); return !!o; } catch { return false; } }
 async function resumeNow(manual = false) {
   if (S.phase !== "paused") return false;
-  if (!manual && !(await probeAI())) { S.pause.nextTryAt = Date.now() + RA.autoResumeMinutes * 60e3; await save(); return false; }
-  S.pause.relockAt = Date.now() + (manual ? 60e3 : RA.relockNoticeMinutes * 60e3); await save();
-  await broadcast({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("วิเคราะห์ใหม่ทั้งระบบ: กลับมาทำต่อ")
-    .setDescription(`พร้อมทำต่อแล้ว จะ **ล็อกการพิมพ์อีกครั้ง** ${timeTag(S.pause.relockAt)}\nกรุณาจบการสนทนาที่ค้างอยู่ ห้องที่ได้รับยกเว้นยังพิมพ์ได้`).setFooter(foot()).setTimestamp()] });
-  return true;
-}
-async function relockAndContinue() {
-  const guild = await getGuild();
-  await lockTyping(guild);
+  if (!manual && !(await probeAI())) { S.pause.nextTryAt = Date.now() + RA.autoResumeMinutes * 60e3; await save(); await refreshStatus(); return false; }
   S.phase = "running"; S.pause = null; await save();
-  await broadcast({ content: `กลับมาวิเคราะห์ใหม่ทั้งระบบต่อแล้ว (ความคืบหน้า ${progress().pct}%) ล็อกการพิมพ์อีกครั้ง` });
+  await refreshStatus();
   worker();
+  return true;
 }
 async function finish() {
   S.phase = "finishing"; await save();
@@ -409,8 +421,9 @@ async function finish() {
   await setMeta("ra_last", JSON.stringify(summary));
   const st = S.stats || {}, dropped = Object.entries(st.dropped || {}).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${k} ${v.toLocaleString("en-US")}`).join(" · ") || "-";
   S = { phase: "idle" }; loaded = true; await save();
-  await broadcast({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("วิเคราะห์ใหม่ทั้งระบบเสร็จสิ้น")
-    .setDescription(`ปลดล็อกการพิมพ์แล้ว ระบบและคำสั่งทั้งหมดกลับมาใช้งานได้\nข้อมูลทุกช่วงเวลาคำนวณด้วยมาตรฐานเดียวกันตั้งแต่ข้อความแรก\n\nอ่านข้อความ ${(st.seen || 0).toLocaleString("en-US")} · ใช้วิเคราะห์ ${(st.kept || 0).toLocaleString("en-US")} · คัดออก: ${dropped}\nรอบที่ใช้ AI ${st.analyzed || 0} · ประเด็น ${st.issues || 0} · เหตุการณ์/ปฏิบัติการที่นำมาใส่ตามเวลาเดิม ${Math.round(st.system || 0)}\nสำเนาข้อมูลเดิมยังเก็บไว้ ผู้ดูแลระบบลบได้ด้วย /reanalyze cleanup`).setFooter(foot()).setTimestamp()] }, { dmOwners: false });
+  await refreshStatus({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("วิเคราะห์ใหม่ทั้งระบบเสร็จสิ้น")
+    .setDescription(`ปลดล็อกการพิมพ์แล้ว ระบบและคำสั่งทั้งหมดกลับมาใช้งานได้\nข้อมูลทุกช่วงเวลาคำนวณด้วยมาตรฐานเดียวกันตั้งแต่ข้อความแรก\n\nอ่านข้อความ ${(st.seen || 0).toLocaleString("en-US")} · ใช้วิเคราะห์ ${(st.kept || 0).toLocaleString("en-US")} · คัดออก: ${dropped}\nรอบที่ใช้ AI ${st.analyzed || 0} · ประเด็น ${st.issues || 0} · เหตุการณ์/ปฏิบัติการที่นำมาใส่ตามเวลาเดิม ${Math.round(st.system || 0)}\nสำเนาข้อมูลเดิมยังเก็บไว้ ผู้ดูแลระบบลบได้ด้วย /reanalyze cleanup`).setFooter(foot()).setTimestamp()] });
+  await setMeta("ra_msgs", "[]");                                    // ข้อความสุดท้ายคงไว้เป็นบันทึก รอบหน้าสร้างข้อความใหม่
   console.log("[reanalysis] เสร็จสิ้น", JSON.stringify(summary.stats));
 }
 const RULES_VERSION = () => `analysis-std-${(E.npm_package_version || "2.6.0")}`;
@@ -427,7 +440,7 @@ async function begin(resume = false) {
       S.phase = "running"; S.stage = "prep"; S.startedAt = Date.now(); S.tag = new Date().toISOString().slice(0, 10).replace(/-/g, "") + String(S.startedAt % 100000).padStart(5, "0");
       S.bucketHours = Math.min(RA.maxBucketHours, Math.max(1, S.bucketHours || RA.bucketHours)); S.stats = {}; await save();
       console.log("[reanalysis] เริ่มกระบวนการ", S.tag);
-      await broadcast({ embeds: [new EmbedBuilder().setColor(COL.down).setTitle("เริ่มวิเคราะห์ใหม่ทั้งระบบ").setDescription("ล็อกการพิมพ์ ปิดทุกคำสั่งและทุกระบบแล้ว ห้องที่ได้รับยกเว้นยังพิมพ์ได้\nสถานะ: /reanalyze status").setFooter(foot()).setTimestamp()] });
+      await refreshStatus();
     }
     if (!S.locked) await lockTyping(guild);
     try { await deps.flush?.(); } catch { /* ข้าม */ }
@@ -455,7 +468,7 @@ async function begin(resume = false) {
       S.firstMs = first ? Math.floor(idToMs(first) / HOUR) * HOUR : S.cutoffMs;
       S.cursorMs = S.firstMs;
     }
-    S.stage = "replay"; await save();
+    S.stage = "replay"; await save(); await refreshStatus();
   } finally { starting = false; }
   worker();
 }
@@ -472,10 +485,7 @@ export async function tick() {
       if (S.stage === "replay") { if (!S.locked) await lockTyping(await getGuild()); return worker(); }
       return await begin(true).catch(e => console.error("[reanalysis] ทำต่อ:", e.message));
     }
-    if (S.phase === "paused") {
-      if (S.pause?.relockAt) { if (Date.now() >= S.pause.relockAt) await relockAndContinue(); return; }
-      if (!S.pause?.manual && S.pause?.nextTryAt && Date.now() >= S.pause.nextTryAt) await resumeNow(false);
-    }
+    if (S.phase === "paused" && !S.pause?.manual && S.pause?.nextTryAt && Date.now() >= S.pause.nextTryAt) await resumeNow(false);
     if (S.phase === "finishing" && !working) { working = true; try { await finish(); } finally { working = false; } }
   } catch (e) { console.error("[reanalysis] tick:", e.message); }
 }
@@ -502,6 +512,11 @@ export const commands = [
       .addSubcommand(s => s.setName("list").setDescription("ดูห้องที่ยกเว้น"))),
 ];
 
+async function renderStatus() {
+  await load();
+  if (S.phase === "scheduled") return (await noticeEmbed(Math.max(1, Math.ceil((S.scheduledAt - Date.now()) / 60000)))).embeds[0];
+  return statusEmbed();
+}
 async function statusEmbed() {
   await load();
   const pg = progress(), st = S.stats || {};
@@ -511,11 +526,11 @@ async function statusEmbed() {
   const lines = [];
   if (S.phase === "scheduled") lines.push(`เริ่ม ${timeTag(S.scheduledAt)}`);
   if (isBusy()) {
-    lines.push(`การพิมพ์: ${S.locked ? `**ล็อกอยู่** (ยศ ${RA.roleName})` : "ปลดล็อกอยู่"} · รอบละ ${S.bucketHours} ชั่วโมง`);
+    lines.push(`การพิมพ์: ${S.locked ? `**ล็อกอยู่ต่อเนื่องจนจบกระบวนการ** (ยศ ${RA.roleName})` : "ปลดล็อกอยู่"} · รอบละ ${S.bucketHours} ชั่วโมง`);
     if (pg.known) lines.push(`ความคืบหน้า **${pg.pct}%** · วิเคราะห์ถึง <t:${Math.floor(S.cursorMs / 1000)}:D> จาก <t:${Math.floor(S.firstMs / 1000)}:D> ถึง <t:${Math.floor(S.cutoffMs / 1000)}:D>`);
     lines.push(`อ่าน ${(st.seen || 0).toLocaleString("en-US")} ข้อความ · ใช้ ${(st.kept || 0).toLocaleString("en-US")} · รอบที่ใช้ AI ${st.analyzed || 0} · รอบว่าง ${st.empty || 0}`);
     const dr = Object.entries(st.dropped || {}).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, v]) => `${k} ${v}`).join(" · "); if (dr) lines.push(`คัดออก: ${dr}`);
-    if (S.pause) lines.push(`หยุดพัก: ${S.pause.reason}${S.pause.nextTryAt ? `\nลองทำต่อ ${timeTag(S.pause.nextTryAt)}` : ""}`);
+    if (S.pause) lines.push(`หยุดพัก: ${S.pause.reason}${S.pause.nextTryAt ? `\nลองทำต่อ ${timeTag(S.pause.nextTryAt)}` : "\nรอผู้ดูแลระบบสั่ง /reanalyze resume"}`);
   } else if (S.phase === "idle" && last) lines.push(`ครั้งล่าสุดเสร็จ <t:${Math.floor(last.finishedAt / 1000)}:R> · อ่าน ${(last.stats?.seen || 0).toLocaleString("en-US")} ข้อความ`);
   else if (S.phase === "idle") lines.push("ยังไม่เคยวิเคราะห์ใหม่ทั้งระบบ");
   lines.push(`ห้องที่ยกเว้น: ${ex}`);
@@ -546,25 +561,27 @@ export async function handle(i, say) {
     S = { phase: "scheduled", scheduledAt: Date.now() + delay * 60e3, initialMin: delay, by: i.user.id, bucketHours: i.options.getInteger("bucket_hours") || RA.bucketHours, notices: {}, stats: {} };
     await save();
     await say(`นัดวิเคราะห์ใหม่ทั้งระบบแล้ว เริ่ม ${timeTag(S.scheduledAt)} · รอบละ ${S.bucketHours} ชั่วโมง${ex.size ? "" : "\nยังไม่ได้ตั้งห้องยกเว้น: ใช้ /reanalyze exempt add เพื่อให้ห้องพบปะพูดคุยยังพิมพ์ได้"}`);
-    if (delay > Math.max(...RA.noticeSteps)) await broadcast(await noticeEmbed(delay));
+    await refreshStatus();                                           // ข้อความสถานะเดียว (แก้ไขต่อเนื่อง)
+    await dmOwnersOnce(await noticeEmbed(delay));
     await sendNotices();
     return true;
   }
   if (sub === "cancel") {
     if (S.phase !== "scheduled") return say("ยกเลิกได้เฉพาะตอนที่นัดไว้และยังไม่เริ่ม (ถ้าเริ่มแล้วใช้ /reanalyze abort)");
     S = { phase: "idle" }; await save();
-    await broadcast({ content: "ยกเลิกการวิเคราะห์ใหม่ทั้งระบบที่นัดไว้แล้ว ทุกอย่างใช้งานตามปกติ" });
+    await refreshStatus({ content: "ยกเลิกการวิเคราะห์ใหม่ทั้งระบบที่นัดไว้แล้ว ทุกอย่างใช้งานตามปกติ", embeds: [] });
+    await setMeta("ra_msgs", "[]");
     return say("ยกเลิกการนัดแล้ว");
   }
   if (sub === "pause") {
     if (S.phase !== "running") return say("หยุดพักได้เฉพาะตอนกำลังวิเคราะห์");
     stopFlag = true; for (let k = 0; k < 60 && working; k++) await pace(1000);
-    await pause("ผู้ดูแลระบบสั่งหยุดพัก", null); S.pause.manual = true; await save();
-    return say("หยุดพักแล้ว ปลดล็อกการพิมพ์ (คำสั่งยังปิด) ใช้ /reanalyze resume เมื่อพร้อม");
+    await pause("ผู้ดูแลระบบสั่งหยุดพัก", null); S.pause.manual = true; await save(); await refreshStatus();
+    return say("หยุดพักแล้ว (การล็อกการพิมพ์และคำสั่งยังปิดต่อเนื่องจนจบกระบวนการ) ใช้ /reanalyze resume เมื่อพร้อม");
   }
   if (sub === "resume") {
     if (S.phase !== "paused") return say("ทำต่อได้เฉพาะตอนที่หยุดพักอยู่");
-    return say((await resumeNow(true)) ? "จะล็อกการพิมพ์อีกครั้งในอีก 1 นาทีแล้วทำต่อ" : "ทำต่อไม่ได้ในขณะนี้");
+    return say((await resumeNow(true)) ? "ทำต่อแล้ว" : "ทำต่อไม่ได้ในขณะนี้");
   }
   if (sub === "abort") {
     if (i.options.getString("confirm_text") !== "ABORT") return say("ยกเลิก: ต้องพิมพ์ ABORT เพื่อยืนยัน");
@@ -577,7 +594,8 @@ export async function handle(i, say) {
     for (const [k, v] of Object.entries(S.metaBackup || {})) if (v != null) await setMeta(k, v);
     await unlockTyping(guild, { deleteRole: true });
     S = { phase: "idle" }; await save();
-    await broadcast({ content: "ยกเลิกการวิเคราะห์ใหม่ทั้งระบบ ย้อนกลับข้อมูลเดิมแล้ว ปลดล็อกการพิมพ์และเปิดระบบทั้งหมด" });
+    await refreshStatus({ content: "ยกเลิกการวิเคราะห์ใหม่ทั้งระบบ ย้อนกลับข้อมูลเดิมแล้ว ปลดล็อกการพิมพ์และเปิดระบบทั้งหมด", embeds: [] });
+    await setMeta("ra_msgs", "[]");
     return i.followUp({ content: "ย้อนกลับเรียบร้อย", ...eph });
   }
   if (sub === "cleanup") {

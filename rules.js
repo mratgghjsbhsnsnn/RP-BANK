@@ -42,7 +42,7 @@ export const RULES = Object.freeze({
     noticeSteps: [60, 30, 10, 5, 1],             // ประกาศซ้ำเมื่อเหลือกี่นาที
     roleName: "NoText",
     bucketHours: 3, maxBucketHours: 12,          // ขนาดรอบวิเคราะห์ย้อนหลัง (ชั่วโมง) ค่ายิ่งเล็กยิ่งละเอียดและกินเครดิต AI มาก
-    autoResumeMinutes: 20, relockNoticeMinutes: 5,
+    autoResumeMinutes: 20,
     failPause: 2,                                // รอบที่ AI ล้มเหลวติดกันกี่ครั้งจึงหยุดพัก
     quotaPause: 0.9,                             // หยุดพักเมื่อโควตาเขียน D1 วันนี้ถึงสัดส่วนนี้
   }),
