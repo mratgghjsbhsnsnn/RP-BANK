@@ -278,6 +278,7 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
   }
   if ((opts.spread ?? aiMode.spread) && order.length > 1) { const k = aiRR++ % order.length; order = [...order.slice(k), ...order.slice(0, k)]; }   // วนให้ตัวสำรองช่วยรับงาน
 
+  let sawPayloadTooLarge = false, lastHttpStatus = 0;
   for (const p of order) {
     for (let t = 0; t < 2; t++) {
       try {
@@ -306,6 +307,8 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
         return out;
       } catch (e) {
         errs.push(`${p.name}: ${String(e.message).slice(0, 180)}`);
+        if (e.status) lastHttpStatus = e.status;
+        if (e.status === 413 || /request too large.*input tokens per minute/i.test(String(e.message))) sawPayloadTooLarge = true;
         if (e.status === 429 || e.status === 413) {
           const wait = Math.min(Math.max(e.retryAfterMs || 60000, 30000), 24 * 60 * 60000);
           cooldown.set(p.name, now() + wait);
@@ -318,7 +321,11 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
     }
   }
   aiState.failures = errs.slice(-8);
-  throw new Error("AI ใช้งานไม่ได้ทุกตัว: " + errs.slice(-5).join(" | "));
+  const failure = new Error("AI ใช้งานไม่ได้ทุกตัว: " + errs.slice(-5).join(" | "));
+  // ส่งต่อสถานะ 413 ให้ผู้เรียก เพื่อให้แบ่งเฉพาะชุดข้อมูลที่ใหญ่เกินไปแล้วลองใหม่ได้
+  if (sawPayloadTooLarge) failure.status = 413;
+  else if (lastHttpStatus) failure.status = lastHttpStatus;
+  throw failure;
 }
 
 const promptIssues = (world, prev, catalog, roster, story, react) => `คุณคือนักวิเคราะห์ข่าวเศรษฐกิจ การเมือง การค้า และความขัดแย้งของโลกโรลเพลย์สมมติ งานนี้คือ "สกัดประเด็น" จากข้อมูลที่ระบบรวบรวม (ยังไม่ต้องกำหนดอัตราแลกเปลี่ยน) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
@@ -383,10 +390,29 @@ const promptPanel = (world, issues, overview) => `คุณคือคณะผ
 ใส่ views เฉพาะบทบาทที่เกี่ยวข้องกับประเด็นนั้น (อย่างน้อย 4 บทบาท รวม redteam) ครบทุกประเด็นที่ได้รับ`;
 
 // ขั้นที่ 3: ประธานคณะผู้วิเคราะห์สรุปตัวเลขสุดท้ายต่อสกุลเงิน (ระบบปรับสอบทานอีกชั้นด้วยกฎในโค้ด)
-const promptBatch = (world, overview, rel, batch) => `คุณคือประธานคณะผู้วิเคราะห์ 10 คน สรุปตัวเลขสุดท้ายของโลกโรลเพลย์สมมติ rate = มูลค่า 1 หน่วยเป็นดอลลาร์สหรัฐ (USD คงที่ ไม่ต้องวิเคราะห์) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
+const promptBatch = (world, overview, rel, batch) => {
+  const codes = new Set((batch || []).map(x => String(x.code || "").toUpperCase()));
+  // ส่งเฉพาะรายละเอียดของประเด็นที่เกี่ยวข้องกับสกุลเงินในชุดนี้ ลด token โดยไม่ทิ้งหลักฐานหรือผลประเมินที่จำเป็น
+  const compactIssues = (rel || []).map(s => {
+    const panel = s.panel || {};
+    const direct = Object.fromEntries(Object.entries(panel.direct || {}).filter(([c]) => codes.has(String(c).toUpperCase())));
+    const spill = (panel.spill || []).filter(x => codes.has(String(x.code || "").toUpperCase())).slice(0, 6);
+    return {
+      i: s.i, headline: String(s.headline || "").slice(0, 140), detail: String(s.detail || "").slice(0, 180),
+      src: s.src, by: String(s.by || "").slice(0, 40), msgs: (Array.isArray(s.msgs) ? s.msgs : []).slice(0, 4),
+      affected: (s.affected || []).filter(c => codes.has(String(c).toUpperCase())),
+      related: (s.related || []).filter(c => codes.has(String(c).toUpperCase())),
+      kind: s.kind, direction: s.direction, magnitude: s.magnitude, credibility: s.credibility, relevance: s.relevance,
+      support: String(s.support || "-").slice(0, 120), ongoing: !!s.ongoing, realization: s.realization,
+      evidence: String(s.evidence || "-").slice(0, 140), bilateral: !!s.bilateral,
+      parties: (s.parties || []).slice(0, 8), proposer: s.proposer, accepted_by: (s.accepted_by || []).slice(0, 8),
+      panel: { direct, spill, horizon: String(panel.horizon || "").slice(0, 20), red_team: String(panel.red_team || "").slice(0, 160) }
+    };
+  });
+  return `คุณคือประธานคณะผู้วิเคราะห์ 10 คน สรุปตัวเลขสุดท้ายของโลกโรลเพลย์สมมติ rate = มูลค่า 1 หน่วยเป็นดอลลาร์สหรัฐ (USD คงที่ ไม่ต้องวิเคราะห์) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
 
 บริบทพื้นหลัง (อ้างอิงเท่านั้น ห้ามใช้เป็นเหตุผลให้ค่าเปลี่ยน): ${String(world).slice(0, 400)}
-ประเด็นใหม่ของรอบนี้พร้อมผลการประเมินของคณะ (JSON: i = หมายเลขประเด็น, msgs = ข้อความต้นทาง, realization = สถานะความเป็นจริง, panel = ผลประเมินของคณะ): ${JSON.stringify(rel.map(({ src_msgs, ...r }) => r))}
+ประเด็นใหม่ของรอบนี้พร้อมผลการประเมินของคณะ (JSON: i = หมายเลขประเด็น, msgs = ข้อความต้นทาง, realization = สถานะความเป็นจริง, panel = ผลประเมินของคณะ): ${JSON.stringify(compactIssues)}
 อัตราปัจจุบันของทุกสกุลเงิน (code:rate): ${overview}
 
 ขั้นตอนการทำงาน (ทำตามลำดับ):
@@ -418,6 +444,7 @@ const promptBatch = (world, overview, rel, batch) => `คุณคือปร�
 สกุลเงินที่ต้องประเมิน: ${JSON.stringify(batch)}
 ตอบเป็น JSON array ครบทุกสกุลเงิน:
 [{"code":"XYZ","change_pct":-12.5,"severity":"moderate","confidence":0.8,"reason":"เหตุผลละเอียดตามหลักการข้างบน","factors":[{"src":"owner|rep|public|reaction|system|world","label":"ชื่อสาเหตุสั้นๆ","issue":1,"kind":"direct|indirect","msgs":[3],"mech":"กลไกที่ส่งผล","effect_pct":-10,"weight":0.7}]}]`;
+};
 
 // ================= กำหนดอัตราใหม่ (กฎอยู่ในโค้ด) =================
 // ค่ามาตรฐานของผลกระทบตามชนิดประเด็น (ร้อยละ, บวก = แข็งค่า) ใช้เป็นเกณฑ์ขั้นต่ำเมื่อ AI ให้ค่าต่ำเกินไปทั้งที่ประเด็นสำคัญและเชื่อถือได้
