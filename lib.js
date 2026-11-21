@@ -162,15 +162,84 @@ const histPts = async (code, n = 30) =>
 // ถ้าตัวใดล้ม (โควตาเต็ม 429, เซิร์ฟเวอร์ล่ม, ตอบ JSON ไม่ได้) ระบบข้ามไปตัวถัดไปทันที และจำไว้ว่าตัวไหนติดโควตาจะพักไม่เรียกซ้ำจนกว่าจะพ้นเวลา
 // ตัวแปรที่ตั้งเองได้ (ไม่บังคับ): GROQ_MODELS (คั่นด้วยจุลภาค), GEMINI_API_KEY, GEMINI_MODEL, OPENROUTER_API_KEY, OPENROUTER_MODEL
 const GROQ_MODELS = (E.GROQ_MODELS || "openai/gpt-oss-20b,qwen/qwen3.8-27b,openai/gpt-oss-120b").split(",").map(x => x.trim()).filter(Boolean);
+
+// ================= ทะเบียนโมเดล (ปรับตัวเองเมื่อโมเดลถูกยกเลิก) =================
+// ปัญหาเดิม: ชื่อโมเดลฝังในโค้ด (เช่น gemini-2.5-flash ที่ Google ปิดแล้ว) พอถูกยกเลิก ตัวนั้นล้มเงียบๆ ทั้งระบบเหลือ AI น้อยตัว
+// ตอนนี้: ลำดับความสำคัญ = ตัวแปร env > โมเดลที่ค้นพบจากรายชื่อจริงของผู้ให้บริการ (เก็บถาวรใน meta) > ค่าเริ่มต้นล่าสุดในโค้ด
+// ถ้าเรียกแล้วได้ 404/"ถูกยกเลิก" โมเดลนั้นถูกขึ้นบัญชีไม่ใช้ แล้วค้นหาตัวใหม่จากรายชื่อโมเดลของผู้ให้บริการทันที (ไม่ต้องรอแก้โค้ด)
+const picks = { gemini: null, geminiLite: null, openrouter: null, groq: null };
+const badModels = new Set(), discoveredAt = new Map();
+const DEFAULTS = { gemini: "gemini-3.5-flash", geminiLite: "gemini-3.1-flash-lite", openrouter: "openai/gpt-oss-120b:free" };
+const chooseModel = (...c) => c.find(m => m && !badModels.has(m)) || null;
+export const aiModels = () => ({ ...picks, bad: [...badModels], discoveredAt: Object.fromEntries(discoveredAt) });
+const verNum = id => { const m = /gemini-(\d+(?:\.\d+)?)-/.exec(id); return m ? parseFloat(m[1]) : 0; };
+// เลือกโมเดลล่าสุดแบบเสถียรจากรายชื่อของผู้ให้บริการ (ฟังก์ชันล้วน ทดสอบได้)
+export function pickGeminiModels(ids) {
+  const gen = ids.map(x => String(x).replace(/^models\//, "")).filter(Boolean);
+  const stable = (re) => gen.filter(x => re.test(x)).sort((a, b) => verNum(b) - verNum(a) || a.length - b.length);
+  let flash = stable(/^gemini-\d+(\.\d+)?-flash$/), lite = stable(/^gemini-\d+(\.\d+)?-flash-lite$/);
+  if (!flash.length) flash = stable(/^gemini-\d+(\.\d+)?-flash-(preview|latest)/);
+  if (!lite.length) lite = stable(/^gemini-\d+(\.\d+)?-flash-lite-(preview|latest)/);
+  return { gemini: flash[0] || null, geminiLite: lite[0] || null };
+}
+export function pickOpenRouterModel(models) {
+  const FAMILY = [[/gpt-oss/i, 30], [/qwen/i, 22], [/deepseek/i, 22], [/glm/i, 18], [/llama/i, 20], [/nemotron/i, 15], [/gemma/i, 15], [/mistral/i, 14]];
+  const cands = models.filter(m => m?.id && (/:free$/.test(m.id) || (Number(m.pricing?.prompt) === 0 && Number(m.pricing?.completion) === 0))
+    && Number(m.context_length || 0) >= 32000 && !/(vision|image|audio|embed|moderation|safeguard|guard|tts|whisper|-vl|\bvl\b|coder-|thinking-)/i.test(m.id)
+    && !(m.architecture?.output_modalities && !m.architecture.output_modalities.includes("text")));
+  const score = m => { let s = Math.min(Number(m.context_length || 0), 262144) / 100000; for (const [re, b] of FAMILY) if (re.test(m.id)) { s += b; break; } const sz = /(\d+)b/i.exec(m.id); if (sz) s += Math.min(Number(sz[1]), 400) / 10; return s; };
+  return cands.sort((a, b) => score(b) - score(a))[0]?.id || null;
+}
+async function getJSON(url, headers = {}) { const r = await fetch(url, { headers }); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); }
+// ค้นหาโมเดลที่ใช้ได้ตอนนี้ แล้วจำไว้ (kind = gemini | openrouter | groq | all)
+export async function discoverModels(kind = "all", { force = false } = {}) {
+  const out = {};
+  const due = k => force || Date.now() - (discoveredAt.get(k) || 0) > 10 * 60e3;
+  try {
+    if ((kind === "all" || kind === "gemini") && E.GEMINI_API_KEY && due("gemini")) {
+      discoveredAt.set("gemini", Date.now());
+      const j = await getJSON("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", { "x-goog-api-key": E.GEMINI_API_KEY });
+      const ids = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes("generateContent")).map(m => m.name);
+      const p = pickGeminiModels(ids);
+      for (const [k, v] of Object.entries(p)) if (v && picks[k] !== v) { picks[k] = v; out[k] = v; await setMeta(`ai_model:${k}`, v).catch(() => {}); }
+    }
+    if ((kind === "all" || kind === "openrouter") && E.OPENROUTER_API_KEY && due("openrouter")) {
+      discoveredAt.set("openrouter", Date.now());
+      const j = await getJSON("https://openrouter.ai/api/v1/models", { Authorization: `Bearer ${E.OPENROUTER_API_KEY}` });
+      const m = pickOpenRouterModel(j.data || []);
+      if (m && picks.openrouter !== m) { picks.openrouter = m; out.openrouter = m; await setMeta("ai_model:openrouter", m).catch(() => {}); }
+    }
+    if ((kind === "all" || kind === "groq") && E.GROQ_API_KEY && due("groq")) {
+      discoveredAt.set("groq", Date.now());
+      const j = await getJSON("https://api.groq.com/openai/v1/models", { Authorization: `Bearer ${E.GROQ_API_KEY}` });
+      const active = new Set((j.data || []).filter(m => m.active !== false).map(m => m.id));
+      const want = GROQ_MODELS.filter(m => active.has(m) && !badModels.has(m));
+      const extra = [...active].filter(id => /^(openai\/gpt-oss-(20b|120b)|qwen\/qwen3\.\d+-\d+b)$/.test(id) && !want.includes(id) && !badModels.has(id));
+      const list = [...want, ...extra];
+      if (list.length && JSON.stringify(list) !== JSON.stringify(picks.groq)) { picks.groq = list; out.groq = list.join(","); await setMeta("ai_model:groq", JSON.stringify(list)).catch(() => {}); }
+    }
+  } catch (e) { console.warn("[ai] ค้นหาโมเดลไม่สำเร็จ:", String(e.message).slice(0, 120)); }
+  if (Object.keys(out).length) console.log("[ai] โมเดลที่ใช้ได้ตอนนี้:", JSON.stringify(out));
+  return out;
+}
+export async function loadAiModels() {
+  for (const k of ["gemini", "geminiLite", "openrouter"]) { const v = await getMeta(`ai_model:${k}`).catch(() => null); if (v) picks[k] = v; }
+  try { const g = JSON.parse((await getMeta("ai_model:groq").catch(() => null)) || "null"); if (Array.isArray(g) && g.length) picks.groq = g; } catch { /* ข้าม */ }
+  discoverModels("all", { force: true }).catch(() => {});           // ตรวจรายชื่อจริงตอนเริ่มระบบ (เบื้องหลัง)
+}
+export const clearBadModels = () => { badModels.clear(); for (const k of [...cooldown.keys()]) cooldown.delete(k); };
 const cooldown = new Map();                       // ชื่อตัวให้บริการ -> เวลา (ms) ที่กลับมาใช้ได้
 // โหมดแบ่งงาน: เดิมทุกคำสั่งเริ่มที่ AI ตัวแรกเสมอ ตัวสำรองถูกใช้ก็ต่อเมื่อตัวหลักชน rate limit จึงเหมือน "ใช้แต่ตัวหลัก" และหยุดบ่อย
 //  spread = สลับเริ่มต้นวนไปทุกตัวที่พร้อม (ตัวสำรองช่วยรับงานตลอด โควตาของแต่ละตัวลดลง ทำงานต่อเนื่องได้นานขึ้น)
 //  waitMs = ถ้าทุกตัวพักจาก rate limit พร้อมกัน ให้รอตัวที่กลับมาก่อน (ไม่เกินเวลานี้) แทนการล้มเหลวทันที
 const aiMode = { spread: /^(1|true)$/i.test(String(E.AI_SPREAD || "")), waitMs: Number(E.AI_WAIT_MS) || 0 };
 const aiUse = new Map(); let aiRR = 0;
+// ขนาดคำสั่งที่แต่ละตัวรับได้ (เรียนรู้จาก HTTP 413 "Request too large ... tokens per minute"): คำสั่งที่ใหญ่เกินจะไม่ถูกส่งไปตัวนั้นซ้ำๆ (ไม่ใช่เรื่องโควตาหมดชั่วคราว) ลองใหม่อีกครั้งหลัง 30 นาที
+const sizeCap = new Map();
+const sizeOk = (p, len) => { const c = sizeCap.get(p.name); return !c || c.until <= Date.now() || len <= c.chars; };
 export const setAiMode = patch => Object.assign(aiMode, patch);
-export const aiReport = () => providers().map(p => ({ name: p.name, left: Math.max(0, Math.ceil(((cooldown.get(p.name) || 0) - Date.now()) / 1000)), uses: aiUse.get(p.name) || 0 }));
-export const _cooldown = cooldown;
+export const aiReport = () => providers().map(p => ({ name: p.name, left: Math.max(0, Math.ceil(((cooldown.get(p.name) || 0) - Date.now()) / 1000)), uses: aiUse.get(p.name) || 0, cap: (sizeCap.get(p.name)?.until > Date.now() ? sizeCap.get(p.name).chars : null) }));
+export const _cooldown = cooldown, _sizeCap = sizeCap;
 export const aiState = { last: null, lastAt: 0, failures: [] };
 
 // แยก JSON object/array ตัวแรกจากคำตอบที่มี Markdown fence หรือข้อความเกริ่นนำ
@@ -240,20 +309,23 @@ const openaiStyle = (url, key, model, extra = {}) => async (prompt, json, deep) 
   return j.choices?.[0]?.message?.content;
 };
 
+const geminiCall = m => async (prompt, json, deep) => {
+  const j = await post(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { "x-goog-api-key": E.GEMINI_API_KEY },
+    { contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { maxOutputTokens: deep ? 8192 : 4096, ...(deep && /gemini-2\./.test(m) ? { thinkingConfig: { thinkingBudget: 4096 } } : {}), ...(json ? { responseMimeType: "application/json" } : {}) } });
+  return j.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("");
+};
 function providers() {
   const list = [];
-  if (E.GROQ_API_KEY) for (const m of GROQ_MODELS) list.push({ name: `groq:${m}`, call: openaiStyle("https://api.groq.com/openai/v1/chat/completions", E.GROQ_API_KEY, m) });
+  if (E.GROQ_API_KEY) for (const m of (picks.groq || GROQ_MODELS)) if (!badModels.has(m)) list.push({ name: `groq:${m}`, kind: "groq", model: m, call: openaiStyle("https://api.groq.com/openai/v1/chat/completions", E.GROQ_API_KEY, m) });
   if (E.GEMINI_API_KEY) {
-    const m = E.GEMINI_MODEL || "gemini-2.5-flash";
-    list.push({ name: `gemini:${m}`, call: async (prompt, json, deep) => {
-      const j = await post(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { "x-goog-api-key": E.GEMINI_API_KEY },
-        { contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { maxOutputTokens: deep ? 8192 : 4096, ...(deep ? { thinkingConfig: { thinkingBudget: 4096 } } : {}), ...(json ? { responseMimeType: "application/json" } : {}) } });
-      return j.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("");
-    } });
+    const m = chooseModel(E.GEMINI_MODEL, picks.gemini, DEFAULTS.gemini);
+    if (m) list.push({ name: `gemini:${m}`, kind: "gemini", model: m, call: geminiCall(m) });
+    const lite = chooseModel(E.GEMINI_LITE_MODEL, picks.geminiLite, DEFAULTS.geminiLite);     // รุ่นเล็ก: โควตาแยกจากรุ่นหลัก ช่วยรับงานเพิ่ม
+    if (lite && lite !== m) list.push({ name: `gemini:${lite}`, kind: "gemini", model: lite, call: geminiCall(lite) });
   }
   if (E.OPENROUTER_API_KEY) {
-    const m = E.OPENROUTER_MODEL || "meta-llama/llama-3.3-70b-instruct:free";
-    list.push({ name: `openrouter:${m}`, call: openaiStyle("https://openrouter.ai/api/v1/chat/completions", E.OPENROUTER_API_KEY, m) });
+    const m = chooseModel(E.OPENROUTER_MODEL, picks.openrouter, DEFAULTS.openrouter);
+    if (m) list.push({ name: `openrouter:${m}`, kind: "openrouter", model: m, call: openaiStyle("https://openrouter.ai/api/v1/chat/completions", E.OPENROUTER_API_KEY, m) });
   }
   return list;
 }
@@ -268,17 +340,19 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
   const now = () => Date.now();
   const waitUntil = now() + (opts.waitMs ?? aiMode.waitMs ?? 0);
   let order;
+  const plen = String(typeof prompt === "string" ? prompt : JSON.stringify(prompt)).length;
   for (;;) {
-    order = selected.filter(p => (cooldown.get(p.name) || 0) <= now());
+    const fit = selected.filter(p => sizeOk(p, plen));
+    if (!fit.length) throw new Error(`คำสั่งยาวเกินที่ AI ทุกตัวรับได้ (${plen.toLocaleString("en-US")} ตัวอักษร) ลดจำนวนข้อความต่อรอบ`);
+    order = fit.filter(p => (cooldown.get(p.name) || 0) <= now());
     if (order.length) break;
-    const next = Math.min(...selected.map(p => cooldown.get(p.name) || now()));
+    const next = Math.min(...fit.map(p => cooldown.get(p.name) || now()));
     if (next > waitUntil) throw new Error(`AI ทุกตัวอยู่ในช่วงพักจาก rate limit อีกประมาณ ${Math.max(1, Math.ceil((next - now()) / 1000))} วินาที`);
     console.log(`AI: ทุกตัวพักจาก rate limit รอตัวที่กลับมาก่อนอีก ${Math.max(1, Math.ceil((next - now()) / 1000))} วินาที`);
     await sleep(Math.max(500, next - now() + 300));
   }
   if ((opts.spread ?? aiMode.spread) && order.length > 1) { const k = aiRR++ % order.length; order = [...order.slice(k), ...order.slice(0, k)]; }   // วนให้ตัวสำรองช่วยรับงาน
 
-  let sawPayloadTooLarge = false, lastHttpStatus = 0;
   for (const p of order) {
     for (let t = 0; t < 2; t++) {
       try {
@@ -307,25 +381,27 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
         return out;
       } catch (e) {
         errs.push(`${p.name}: ${String(e.message).slice(0, 180)}`);
-        if (e.status) lastHttpStatus = e.status;
-        if (e.status === 413 || /request too large.*input tokens per minute/i.test(String(e.message))) sawPayloadTooLarge = true;
-        if (e.status === 429 || e.status === 413) {
+        if (e.status === 413) { sizeCap.set(p.name, { chars: Math.max(2000, Math.floor(plen * 0.8)), until: now() + 30 * 60000 }); console.warn(`AI: ${p.name} รับคำสั่งขนาด ${plen} ตัวอักษรไม่ได้ (413) จะส่งงานใหญ่ไปตัวอื่น`); break; }
+        if (e.status === 429) {
           const wait = Math.min(Math.max(e.retryAfterMs || 60000, 30000), 24 * 60 * 60000);
           cooldown.set(p.name, now() + wait);
           break;
         }
-        if (e.status === 401 || e.status === 403 || e.status === 404) { cooldown.set(p.name, now() + 60 * 60000); break; }
+        if (e.status === 404 || (e.status === 400 && /decommission|no longer (available|supported)|does not exist|model_not_found|not found for/i.test(e.message))) {
+          // โมเดลนี้ถูกยกเลิก/เปลี่ยนชื่อ: ขึ้นบัญชีไม่ใช้ แล้วหาตัวที่ใช้ได้ตอนนี้ทันที (ตัวใหม่จะถูกใช้ตั้งแต่คำสั่งถัดไป)
+          badModels.add(p.model); cooldown.set(p.name, now() + 60000);
+          console.warn(`AI: โมเดล ${p.name} ใช้ไม่ได้แล้ว (${String(e.message).slice(0, 100)}) กำลังค้นหาโมเดลที่ใช้ได้แทน`);
+          await discoverModels(p.kind, { force: true });
+          break;
+        }
+        if (e.status === 401 || e.status === 403) { cooldown.set(p.name, now() + 60 * 60000); break; }
         if (e.status === 400 && /json|validat|failed_generation/i.test(e.message)) { cooldown.set(p.name, now() + 30000); break; }
         if (t === 0) await sleep(2500);
       }
     }
   }
   aiState.failures = errs.slice(-8);
-  const failure = new Error("AI ใช้งานไม่ได้ทุกตัว: " + errs.slice(-5).join(" | "));
-  // ส่งต่อสถานะ 413 ให้ผู้เรียก เพื่อให้แบ่งเฉพาะชุดข้อมูลที่ใหญ่เกินไปแล้วลองใหม่ได้
-  if (sawPayloadTooLarge) failure.status = 413;
-  else if (lastHttpStatus) failure.status = lastHttpStatus;
-  throw failure;
+  throw new Error("AI ใช้งานไม่ได้ทุกตัว: " + errs.slice(-5).join(" | "));
 }
 
 const promptIssues = (world, prev, catalog, roster, story, react) => `คุณคือนักวิเคราะห์ข่าวเศรษฐกิจ การเมือง การค้า และความขัดแย้งของโลกโรลเพลย์สมมติ งานนี้คือ "สกัดประเด็น" จากข้อมูลที่ระบบรวบรวม (ยังไม่ต้องกำหนดอัตราแลกเปลี่ยน) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
@@ -390,29 +466,10 @@ const promptPanel = (world, issues, overview) => `คุณคือคณะผ
 ใส่ views เฉพาะบทบาทที่เกี่ยวข้องกับประเด็นนั้น (อย่างน้อย 4 บทบาท รวม redteam) ครบทุกประเด็นที่ได้รับ`;
 
 // ขั้นที่ 3: ประธานคณะผู้วิเคราะห์สรุปตัวเลขสุดท้ายต่อสกุลเงิน (ระบบปรับสอบทานอีกชั้นด้วยกฎในโค้ด)
-const promptBatch = (world, overview, rel, batch) => {
-  const codes = new Set((batch || []).map(x => String(x.code || "").toUpperCase()));
-  // ส่งเฉพาะรายละเอียดของประเด็นที่เกี่ยวข้องกับสกุลเงินในชุดนี้ ลด token โดยไม่ทิ้งหลักฐานหรือผลประเมินที่จำเป็น
-  const compactIssues = (rel || []).map(s => {
-    const panel = s.panel || {};
-    const direct = Object.fromEntries(Object.entries(panel.direct || {}).filter(([c]) => codes.has(String(c).toUpperCase())));
-    const spill = (panel.spill || []).filter(x => codes.has(String(x.code || "").toUpperCase())).slice(0, 6);
-    return {
-      i: s.i, headline: String(s.headline || "").slice(0, 140), detail: String(s.detail || "").slice(0, 180),
-      src: s.src, by: String(s.by || "").slice(0, 40), msgs: (Array.isArray(s.msgs) ? s.msgs : []).slice(0, 4),
-      affected: (s.affected || []).filter(c => codes.has(String(c).toUpperCase())),
-      related: (s.related || []).filter(c => codes.has(String(c).toUpperCase())),
-      kind: s.kind, direction: s.direction, magnitude: s.magnitude, credibility: s.credibility, relevance: s.relevance,
-      support: String(s.support || "-").slice(0, 120), ongoing: !!s.ongoing, realization: s.realization,
-      evidence: String(s.evidence || "-").slice(0, 140), bilateral: !!s.bilateral,
-      parties: (s.parties || []).slice(0, 8), proposer: s.proposer, accepted_by: (s.accepted_by || []).slice(0, 8),
-      panel: { direct, spill, horizon: String(panel.horizon || "").slice(0, 20), red_team: String(panel.red_team || "").slice(0, 160) }
-    };
-  });
-  return `คุณคือประธานคณะผู้วิเคราะห์ 10 คน สรุปตัวเลขสุดท้ายของโลกโรลเพลย์สมมติ rate = มูลค่า 1 หน่วยเป็นดอลลาร์สหรัฐ (USD คงที่ ไม่ต้องวิเคราะห์) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
+const promptBatch = (world, overview, rel, batch) => `คุณคือประธานคณะผู้วิเคราะห์ 10 คน สรุปตัวเลขสุดท้ายของโลกโรลเพลย์สมมติ rate = มูลค่า 1 หน่วยเป็นดอลลาร์สหรัฐ (USD คงที่ ไม่ต้องวิเคราะห์) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
 
 บริบทพื้นหลัง (อ้างอิงเท่านั้น ห้ามใช้เป็นเหตุผลให้ค่าเปลี่ยน): ${String(world).slice(0, 400)}
-ประเด็นใหม่ของรอบนี้พร้อมผลการประเมินของคณะ (JSON: i = หมายเลขประเด็น, msgs = ข้อความต้นทาง, realization = สถานะความเป็นจริง, panel = ผลประเมินของคณะ): ${JSON.stringify(compactIssues)}
+ประเด็นใหม่ของรอบนี้พร้อมผลการประเมินของคณะ (JSON: i = หมายเลขประเด็น, msgs = ข้อความต้นทาง, realization = สถานะความเป็นจริง, panel = ผลประเมินของคณะ): ${JSON.stringify(rel.map(({ src_msgs, ...r }) => r))}
 อัตราปัจจุบันของทุกสกุลเงิน (code:rate): ${overview}
 
 ขั้นตอนการทำงาน (ทำตามลำดับ):
@@ -444,7 +501,6 @@ const promptBatch = (world, overview, rel, batch) => {
 สกุลเงินที่ต้องประเมิน: ${JSON.stringify(batch)}
 ตอบเป็น JSON array ครบทุกสกุลเงิน:
 [{"code":"XYZ","change_pct":-12.5,"severity":"moderate","confidence":0.8,"reason":"เหตุผลละเอียดตามหลักการข้างบน","factors":[{"src":"owner|rep|public|reaction|system|world","label":"ชื่อสาเหตุสั้นๆ","issue":1,"kind":"direct|indirect","msgs":[3],"mech":"กลไกที่ส่งผล","effect_pct":-10,"weight":0.7}]}]`;
-};
 
 // ================= กำหนดอัตราใหม่ (กฎอยู่ในโค้ด) =================
 // ค่ามาตรฐานของผลกระทบตามชนิดประเด็น (ร้อยละ, บวก = แข็งค่า) ใช้เป็นเกณฑ์ขั้นต่ำเมื่อ AI ให้ค่าต่ำเกินไปทั้งที่ประเด็นสำคัญและเชื่อถือได้

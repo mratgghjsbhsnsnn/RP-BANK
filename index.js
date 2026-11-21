@@ -28,7 +28,8 @@ import * as region from "./region.js";
 import * as contractMod from "./contract.js";
 import * as economy from "./economy.js";
 import * as ra from "./reanalysis.js";
-import { REGION, d1Report, liteMode } from "./lib.js";
+import * as aimodels from "./aimodels.js";
+import { REGION, d1Report, liteMode, loadAiModels } from "./lib.js";
 import { RULES } from "./rules.js";
 logger.install();                                                    // ส่งทุกอย่างที่บอทบันทึกไปช่อง log (เปิดใช้งานเมื่อตั้งช่อง)
 import { autocomplete as acHandler, multiOpt } from "./targets.js";
@@ -236,36 +237,6 @@ function hasCompletedEvidence(issue) {
 
 // ขั้นที่ 2: คณะผู้วิเคราะห์ 10 บทบาทประเมินทีละกลุ่มประเด็น (โหมดคิดลึก) ล้มเหลวได้โดยไม่ทำให้รอบล่ม (ระบบใช้ผลสกัดประเด็นและกฎในโค้ดแทน)
 let replayStrict = false;                                         // เปิดเฉพาะระหว่างวิเคราะห์ใหม่ทั้งระบบ
-async function reviewPanelChunk(chunk, knownCodes, overview, world) {
-  try {
-    const o = await askGemini(promptPanel(world, chunk.map(({ src_msgs, panel, ...r }) => r), overview), true, { deep: true });
-    for (const p of Array.isArray(o.issues) ? o.issues : []) {
-      const s = chunk.find(z => z.i === Number(p.i)); if (!s) continue;
-      const spill = (Array.isArray(p.spillover) ? p.spillover : []).filter(z => z && z.code).slice(0, 6).map(z => ({ code: String(z.code).toUpperCase(), base: Number(z.base) || 0, link: String(z.link || "").slice(0, 80) }));
-      const direct = Object.fromEntries(Object.entries(p.direct && typeof p.direct === "object" ? p.direct : {})
-        .map(([c, v]) => [String(c).toUpperCase(), { low: Number(v?.low) || 0, base: Number(v?.base) || 0, high: Number(v?.high) || 0 }])
-        .filter(([c, v]) => knownCodes.has(c) && Math.abs(v.base) > 0.001).slice(0, 12));
-      s.panel = { views: (Array.isArray(p.views) ? p.views : []).slice(0, 10).map(v => String(v).slice(0, 130)), direct,
-        spill, hz: String(p.horizon || "").slice(0, 20), an: String(p.analogs || "").slice(0, 160), rt: String(p.red_team || "").slice(0, 180),
-        realization_reason: String(p.realization_reason || "").slice(0, 120), ch: Array.isArray(p.channels) ? p.channels.slice(0, 6) : [] };
-      s.affected = [...new Set([...(s.affected || []).map(a => String(a).toUpperCase()), ...Object.keys(direct)])].filter(a => knownCodes.has(a)).slice(0, 12);
-      const affectedNow = new Set(s.affected);
-      if (p.realization in REAL_MULT) {
-        s.realization = hasCompletedEvidence(s) ? "done" : stricterReal(s.realization in REAL_MULT ? s.realization : "in_progress", p.realization);
-      } else if (hasCompletedEvidence(s)) s.realization = "done";
-      s.related = [...new Set([...(s.related || []).map(a => String(a).toUpperCase()), ...spill.map(z => z.code)])]
-        .filter(a => knownCodes.has(a) && !affectedNow.has(a)).slice(0, 12);
-    }
-  } catch (e) {
-    // หากผลประเมินหลายประเด็นทำให้เกิด 413 ให้แบ่งเฉพาะกลุ่มที่ล้มเหลวแล้วประเมินใหม่
-    if (e.status !== 413 || chunk.length <= 1) throw e;
-    const mid = Math.ceil(chunk.length / 2);
-    await reviewPanelChunk(chunk.slice(0, mid), knownCodes, overview, world);
-    await sleep(7000);
-    await reviewPanelChunk(chunk.slice(mid), knownCodes, overview, world);
-  }
-}
-
 async function runPanel(issues, world, overview) {
   const knownCodes = new Set(String(overview || "").split(/\s+/).map(v => v.split(":")[0].toUpperCase()).filter(v => /^[A-Z0-9]{2,8}$/.test(v)));
   let called = false;
@@ -274,63 +245,28 @@ async function runPanel(issues, world, overview) {
     try {
       if (called) await sleep(7000);
       called = true;
-      await reviewPanelChunk(chunk, knownCodes, overview, world);
-    } catch (e) { console.error("คณะผู้วิเคราะห์ชุดที่", k / 8 + 1, e.message); if (replayStrict) throw e; }
+      const o = await askGemini(promptPanel(world, chunk.map(({ src_msgs, panel, ...r }) => r), overview), true, { deep: true });
+      for (const p of Array.isArray(o.issues) ? o.issues : []) {
+        const s = chunk.find(z => z.i === Number(p.i)); if (!s) continue;
+        const spill = (Array.isArray(p.spillover) ? p.spillover : []).filter(z => z && z.code).slice(0, 6).map(z => ({ code: String(z.code).toUpperCase(), base: Number(z.base) || 0, link: String(z.link || "").slice(0, 80) }));
+        const direct = Object.fromEntries(Object.entries(p.direct && typeof p.direct === "object" ? p.direct : {})
+          .map(([c, v]) => [String(c).toUpperCase(), { low: Number(v?.low) || 0, base: Number(v?.base) || 0, high: Number(v?.high) || 0 }])
+          .filter(([c, v]) => knownCodes.has(c) && Math.abs(v.base) > 0.001).slice(0, 12));
+        s.panel = { views: (Array.isArray(p.views) ? p.views : []).slice(0, 10).map(v => String(v).slice(0, 130)), direct,
+          spill, hz: String(p.horizon || "").slice(0, 20), an: String(p.analogs || "").slice(0, 160), rt: String(p.red_team || "").slice(0, 180),
+          realization_reason: String(p.realization_reason || "").slice(0, 120), ch: Array.isArray(p.channels) ? p.channels.slice(0, 6) : [] };
+        // ยอมรับสกุลเงินที่คณะระบุเป็นผลโดยตรงเพิ่มได้ เมื่อมีอยู่ใน catalog จริง
+        s.affected = [...new Set([...(s.affected || []).map(a => String(a).toUpperCase()), ...Object.keys(direct)])].filter(a => knownCodes.has(a)).slice(0, 12);
+        const affectedNow = new Set(s.affected);
+        if (p.realization in REAL_MULT) {
+          s.realization = hasCompletedEvidence(s) ? "done" : stricterReal(s.realization in REAL_MULT ? s.realization : "in_progress", p.realization);
+        } else if (hasCompletedEvidence(s)) s.realization = "done";
+        s.related = [...new Set([...(s.related || []).map(a => String(a).toUpperCase()), ...spill.map(z => z.code)])]
+          .filter(a => knownCodes.has(a) && !affectedNow.has(a)).slice(0, 12);
+      }
+    } catch (e) { console.error("คณะผู้วิเคราะห์ชุดที่", k / 8 + 1, e.message); if (replayStrict) throw e; }   // วิเคราะห์ใหม่ทั้งระบบ: ห้ามข้ามขั้นตอน AI (ต้องหยุดพักแล้วทำซ้ำเพื่อให้ได้มาตรฐานเดียวกัน)
   }
   return issues;
-}
-
-// สกัดประเด็นจากข้อความก้อนเดิมก่อน หากพบ HTTP 413 จึงแบ่งเฉพาะชุดที่ล้มเหลว
-// ข้อความทุกชิ้นในขอบเขตเดิมยังคงถูกส่งวิเคราะห์ ไม่ตัดทิ้งเพื่อหลบลิมิต
-async function extractIssuesAdaptive(world, prev, catalog, roster, items, reactions) {
-  const extract = async chunk => {
-    const ids = new Set(chunk.map(x => Number(x.n)));
-    const story = chunk.map(x => x.text).join("\n");
-    const react = reactions.filter(x => ids.has(Number(x.n))).map(x => x.text).join("\n");
-    try {
-      const out = await askGemini(promptIssues(world, prev, catalog, roster, story, react), true, { deep: true });
-      const validIssues = (Array.isArray(out.issues) ? out.issues : []).filter(x =>
-        (Array.isArray(x.msgs) ? x.msgs : []).some(m => ids.has(Number(m))) &&
-        (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.15);
-      return { summary: String(out.summary || "").slice(0, 600), issues: validIssues };
-    } catch (e) {
-      if (e.status !== 413 || chunk.length <= 1) throw e;
-      const mid = Math.ceil(chunk.length / 2);
-      const left = await extract(chunk.slice(0, mid));
-      await sleep(7000);
-      const right = await extract(chunk.slice(mid));
-      return { summary: [left.summary, right.summary].filter(Boolean).join(" · ").slice(0, 600), issues: [...left.issues, ...right.issues] };
-    }
-  };
-
-  // คงขอบเขตข้อความเดิม 40,000 ตัวอักษร และเลือกเป็นข้อความเต็มบรรทัดจากท้ายชุด
-  const selected = [];
-  let chars = 0;
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i], size = String(item.text || "").length + (selected.length ? 1 : 0);
-    if (selected.length && chars + size > 40000) break;
-    selected.unshift(item); chars += size;
-  }
-  return extract(selected);
-}
-
-// หากชุดสกุลเงินใหญ่เกินไป ให้แบ่งชุดสกุลเงินและขอผลใหม่เฉพาะส่วนที่เกี่ยวข้อง
-async function analyzeCurrencyBatch(world, overview, issues, currencies) {
-  const codes = new Set(currencies.map(c => String(c.code).toUpperCase()));
-  const rel = issues.filter(s => !(s.affected || []).length || [...(s.affected || []), ...(s.related || [])].some(a => codes.has(String(a).toUpperCase())));
-  if (!rel.length) return [];
-  const relP = rel.map(s => ({ ...s, panel: s.panel ? { direct: s.panel.direct, spill: s.panel.spill, horizon: s.panel.hz, red_team: s.panel.rt } : undefined }));
-  try {
-    const o = await askGemini(promptBatch(world, overview, relP, currencies.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate }))), true, { deep: true });
-    return Array.isArray(o) ? o : o.results || [];
-  } catch (e) {
-    if (e.status !== 413 || currencies.length <= 1) throw e;
-    const mid = Math.ceil(currencies.length / 2);
-    const left = await analyzeCurrencyBatch(world, overview, issues, currencies.slice(0, mid));
-    await sleep(7000);
-    const right = await analyzeCurrencyBatch(world, overview, issues, currencies.slice(mid));
-    return [...left, ...right];
-  }
 }
 
 function worldSituationFromIssues(issues = []) {
@@ -379,12 +315,12 @@ async function processRun(run) {
   else {
     const reps = await loadReps(), inp0 = await filterInput(await collect(run, reps));   // คัดกรองคุยเล่นก่อนสกัดประเด็น
     // ประเมินการสวมบทบาทแก้สถานการณ์หลังเหตุการณ์ ข้อความที่ใช้แล้วถูกตัดออกจากข่าว (ใช้ครั้งเดียว)
-    const rem = await assessRemedies(inp0.kept), inp = rem.used.size ? { ...inp0, ...rebuild(inp0, rem.used), kept: inp0.kept.filter(i => !rem.used.has(i.n)) } : inp0;
+    const rem = await assessRemedies(inp0.kept), inp = rem.used.size ? { ...inp0, ...rebuild(inp0, rem.used) } : inp0;
     counts = { ...inp0.count, remedies: rem.results };
     if (inp.story || inp.react) {
       const catalog = [...all.filter(c => !c.locked && c.kind === "rp" && c.code !== "USD").map(c => `${c.country}=${c.code}`), ...(await union.unionCatalog())].join(", ");
       const prev = JSON.parse((await getMeta("issues_ongoing")) || "[]");
-      const o = await extractIssuesAdaptive(world, prev, catalog, await rosterText(reps), inp.kept || [], inp.rlItems || []);
+      const o = await askGemini(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react), true, { deep: true });
       // ประเด็นต้องมีข้อความใหม่ที่ผ่านการคัดกรองรองรับ และมีความน่าเชื่อถือ×ความเกี่ยวข้องไม่ต่ำเกินไป (กันประเด็นที่ AI ดึงจากข้อมูลเก่า)
       issues = (Array.isArray(o.issues) ? o.issues : []).filter(x => (Array.isArray(x.msgs) ? x.msgs : []).some(m => inp.valid.has(Number(m))) && (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.15).slice(0, 30);
       issues = issues.map((s, k) => ({ ...s, i: k + 1, src_msgs: (Array.isArray(s.msgs) ? s.msgs : []).map(Number).filter(m => inp.valid.has(m)).slice(0, 4).map(m => {
@@ -426,8 +362,10 @@ async function processRun(run) {
       if (rel.length) {
         if (ai) await sleep(7000);
         ai = true;
+        const relP = rel.map(s => ({ ...s, panel: s.panel ? { direct: s.panel.direct, spillover: s.panel.spill, horizon: s.panel.hz, red_team: s.panel.rt } : undefined }));
         try {
-          out = await analyzeCurrencyBatch(world, overview, issues, slice);
+          const o = await askGemini(promptBatch(world, overview, relP, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate }))), true, { deep: true });
+          out = Array.isArray(o) ? o : o.results || [];
         } catch (aiError) {
           if (replayStrict) throw aiError;                              // วิเคราะห์ใหม่ทั้งระบบ: ไม่ใช้กฎสำรองแทน AI
           aiFallbackBatches++;
@@ -700,11 +638,11 @@ const commands = [
     .addSubcommand(s => s.setName("remove").setDescription("นำออกจากรายการ").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
-  ...attack.commands, ...region.commands, ...economy.commands, ...ra.commands, ...contractMod.commands, ...trade.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
+  ...attack.commands, ...region.commands, ...economy.commands, ...ra.commands, ...aimodels.commands, ...contractMod.commands, ...trade.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
 ].map(c => c.setDMPermission(false));
 
 const ADMIN_CMDS = new Set(["dbusage", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "autochannel", "event", "watch", "rep", "contract", "tradeadmin", "pressure", "logs"]);
-const EPH = new Set(["reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "coop", "pressure", "logs"]);
+const EPH = new Set(["aimodels", "reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "coop", "pressure", "logs"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -746,7 +684,7 @@ async function onCommand(i) {
         .addFields({ name: "คำสั่งที่กินโควตามากที่สุด", value: ("```\n" + (r.top.map(t => `${String(t.k).slice(0, 38).padEnd(38)} x${t.n} r${t.r} w${t.w}`).join("\n") || "-") + "\n```").slice(0, 1000) })
         .setFooter(foot())] });
     }
-    for (const m of [events, feed, logger, extras, trade, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, ra]) if ((await m.handle(i, say, deps)) !== false) return;
+    for (const m of [events, feed, logger, extras, trade, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, ra, aimodels]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
         .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ")
@@ -1095,6 +1033,7 @@ bot.once(Events.ClientReady, async () => {
     await region.loadRegions();
     await economy.loadProfiled(true);
     await ra.ready();
+    await loadAiModels();                                           // ค้นหาโมเดล AI ที่ผู้ให้บริการยังเปิดให้ใช้ (ปรับเองเมื่อโมเดลถูกยกเลิก)
     if ((await getMeta("rate_ledger_reconciled_v1")) !== "1") {
       const repair = await admin.reconcileRates();
       await setMeta("rate_ledger_reconciled_v1", "1");

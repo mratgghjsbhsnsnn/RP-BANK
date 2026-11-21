@@ -43,8 +43,8 @@
 
 - `GROQ_API_KEY` — ใช้โมเดล Groq ตามลำดับเริ่มต้น
 - `GROQ_MODELS` — ไม่บังคับ; กำหนดรายชื่อ Model ID คั่นด้วย comma
-- `GEMINI_API_KEY` และ `GEMINI_MODEL` — ไม่บังคับ; เปิด Gemini fallback
-- `OPENROUTER_API_KEY` และ `OPENROUTER_MODEL` — ไม่บังคับ; เปิด OpenRouter fallback
+- `GEMINI_API_KEY` และ `GEMINI_MODEL` / `GEMINI_LITE_MODEL` — ไม่บังคับ; เปิด Gemini fallback (ไม่ตั้งชื่อโมเดล ระบบเลือกรุ่นล่าสุดที่เปิดอยู่ให้เอง)
+- `OPENROUTER_API_KEY` และ `OPENROUTER_MODEL` — ไม่บังคับ; เปิด OpenRouter fallback (ไม่ตั้งชื่อโมเดล ระบบเลือกรุ่นฟรีที่เหมาะสุดให้เอง) · ดู/รีเฟรชด้วย `/aimodels`
 
 **ตัวเลือกอื่น**
 

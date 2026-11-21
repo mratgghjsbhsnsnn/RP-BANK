@@ -353,10 +353,17 @@ async function runBucket(b, streams, born) {
   if (!b.events.length) { await padRuns(key, b.hours, b.startMs, S.tag); addStat("empty"); return { failed: 0 }; }
   await padRuns(key, b.hours - 1, b.startMs, S.tag);
   const rx = await reactionsFor(b.vote);
-  addStat("kept", b.events.length);
-  const res = await deps.replayRound({ key, at, atMs: b.endMs, events: b.events, rx });
-  addStat("analyzed"); S.stats.issues = (S.stats.issues || 0) + (res?.issues?.length || 0);
-  return res || { failed: 0 };
+  // แบ่งช่วงที่ข้อความเยอะเป็นหลายรอบตามลำดับเวลา: คำสั่ง AI แต่ละรอบไม่ใหญ่เกินที่ตัวให้บริการรับได้ (ถ้าล้มกลางคันรอบที่เสร็จแล้วถูกข้ามด้วยคีย์เดิม)
+  const parts = []; for (let k = 0; k < b.events.length; k += RA.maxEventsPerRound) parts.push(b.events.slice(k, k + RA.maxEventsPerRound));
+  let last = { failed: 0 };
+  for (let p = 0; p < parts.length; p++) {
+    const ids = new Set(parts[p].map(e => e.msg_id)), atMs = b.startMs + Math.round((b.endMs - b.startMs) * (p + 1) / parts.length);
+    const res = await deps.replayRound({ key: p ? `${key}:p${p}` : key, at: sqlTime(atMs), atMs, events: parts[p], rx: rx.filter(x => ids.has(x.msg_id)) });
+    if (res?.failed) return res;                                     // ยังไม่นับสถิติ: ทำซ้ำช่วงนี้ภายหลังโดยไม่นับซ้ำ
+    if (!res?.skipped) { addStat("kept", parts[p].length); addStat("analyzed"); S.stats.issues = (S.stats.issues || 0) + (res?.issues?.length || 0); }
+    last = res || last;
+  }
+  return last;
 }
 
 async function bornSet(atMs) {
@@ -368,6 +375,7 @@ async function worker() {
   setAiMode({ spread: true, waitMs: RA.aiWaitMinutes * 60e3 });            // AI ทุกตัวช่วยกันรับงานแบบวน และรอตัวที่กลับมาก่อนถ้าพักพร้อมกัน (ทำงานต่อเนื่อง)
   try {
     const guild = await getGuild();
+    if (!S.locked) await lockTyping(guild);                           // ต้องล็อกอยู่เสมอจนจบกระบวนการ (กันกรณีสถานะเก่าจากรุ่นก่อน/ถูกปลดโดยบังเอิญ)
     const sources = await deps.sources(guild);
     const merger = new Merger(sources, msToId(S.cursorMs));
     const streams = await loadStreams();
@@ -486,6 +494,7 @@ export async function tick() {
       if (S.stage === "replay") { if (!S.locked) await lockTyping(await getGuild()); return worker(); }
       return await begin(true).catch(e => console.error("[reanalysis] ทำต่อ:", e.message));
     }
+    if (S.phase === "paused" && !S.locked && !starting) await lockTyping(await getGuild());          // ระหว่างหยุดพักก็ต้องล็อกต่อเนื่อง
     if (S.phase === "paused" && !S.pause?.manual && S.pause?.nextTryAt && Date.now() >= S.pause.nextTryAt) await resumeNow(false);
     if (S.phase === "finishing" && !working) { working = true; try { await finish(); } finally { working = false; } }
   } catch (e) { console.error("[reanalysis] tick:", e.message); }
@@ -536,7 +545,7 @@ async function statusEmbed() {
   else if (S.phase === "idle") lines.push("ยังไม่เคยวิเคราะห์ใหม่ทั้งระบบ");
   if (isBusy()) {
     const ai = aiReport();
-    if (ai.length) lines.push("AI (ช่วยกันรับงาน): " + ai.map(p => `${p.name.split("/").pop()} ×${p.uses}${p.left ? ` (พัก ${p.left} วิ)` : ""}`).join(" · ").slice(0, 600));
+    if (ai.length) lines.push("AI (ช่วยกันรับงาน): " + ai.map(p => `${p.name.split("/").pop()} ×${p.uses}${p.left ? ` (พัก ${p.left} วิ)` : ""}${p.cap ? ` (รับคำสั่งไม่เกิน ~${p.cap} ตัวอักษร)` : ""}`).join(" · ").slice(0, 600));
   }
   lines.push(`ห้องที่ยกเว้น: ${ex}`);
   return e.setDescription(lines.join("\n"));

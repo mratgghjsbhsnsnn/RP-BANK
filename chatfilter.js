@@ -24,22 +24,6 @@ ${lines}
 
 ตอบเป็น JSON object เดียว: {"ic":[เลขข้อความที่เป็นเหตุการณ์ในโลก],"ctx":[เลขข้อความบริบทที่จำเป็น]}`;
 
-async function classifyChunk(chunk, keep) {
-  try {
-    const o = await askGemini(promptChat(chunk.map(i => i.text).join("\n")));
-    const valid = new Set(chunk.map(i => i.n));
-    for (const key of ["ic", "ctx"]) for (const n of Array.isArray(o[key]) ? o[key] : []) if (valid.has(Number(n))) keep.add(Number(n));
-  } catch (e) {
-    // Groq อาจคืน 413 เมื่อชุดข้อความใช้ input tokens/minute เกินโควตา
-    // ลดเฉพาะชุดที่ล้มเหลวเป็นครึ่งหนึ่ง โดยไม่ตัดข้อความออกจากการวิเคราะห์
-    if (e.status !== 413 || chunk.length <= 4) throw e;
-    const mid = Math.ceil(chunk.length / 2);
-    await classifyChunk(chunk.slice(0, mid), keep);
-    await sleep(7000);
-    await classifyChunk(chunk.slice(mid), keep);
-  }
-}
-
 export async function classifyChat(items) {
   const keep = new Set();
   let first = true;
@@ -48,7 +32,9 @@ export async function classifyChat(items) {
     while (k < items.length && chunk.length < 80 && size < 9000) { chunk.push(items[k]); size += items[k].text.length; k++; }
     if (!first) await sleep(7000);
     first = false;
-    await classifyChunk(chunk, keep);
+    const o = await askGemini(promptChat(chunk.map(i => i.text).join("\n")));
+    const valid = new Set(chunk.map(i => i.n));
+    for (const key of ["ic", "ctx"]) for (const n of Array.isArray(o[key]) ? o[key] : []) if (valid.has(Number(n))) keep.add(Number(n));
   }
   return keep;
 }
