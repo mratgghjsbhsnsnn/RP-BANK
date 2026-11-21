@@ -29,6 +29,7 @@ import * as contractMod from "./contract.js";
 import * as economy from "./economy.js";
 import * as ra from "./reanalysis.js";
 import * as aimodels from "./aimodels.js";
+import * as recheck from "./currency-recheck.js";
 import { REGION, d1Report, liteMode, loadAiModels } from "./lib.js";
 import { RULES } from "./rules.js";
 logger.install();                                                    // ส่งทุกอย่างที่บอทบันทึกไปช่อง log (เปิดใช้งานเมื่อตั้งช่อง)
@@ -650,11 +651,11 @@ const commands = [
     .addSubcommand(s => s.setName("remove").setDescription("นำออกจากรายการ").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
-  ...attack.commands, ...region.commands, ...economy.commands, ...ra.commands, ...aimodels.commands, ...contractMod.commands, ...trade.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
+  ...attack.commands, ...region.commands, ...economy.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
 ].map(c => c.setDMPermission(false));
 
-const ADMIN_CMDS = new Set(["dbusage", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "autochannel", "event", "watch", "rep", "contract", "tradeadmin", "pressure", "logs"]);
-const EPH = new Set(["aimodels", "reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "coop", "pressure", "logs"]);
+const ADMIN_CMDS = new Set(["recheck", "dbusage", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "autochannel", "event", "watch", "rep", "contract", "tradeadmin", "pressure", "logs"]);
+const EPH = new Set(["recheck", "aimodels", "reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "coop", "pressure", "logs"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -696,7 +697,7 @@ async function onCommand(i) {
         .addFields({ name: "คำสั่งที่กินโควตามากที่สุด", value: ("```\n" + (r.top.map(t => `${String(t.k).slice(0, 38).padEnd(38)} x${t.n} r${t.r} w${t.w}`).join("\n") || "-") + "\n```").slice(0, 1000) })
         .setFooter(foot())] });
     }
-    for (const m of [events, feed, logger, extras, trade, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, ra, aimodels]) if ((await m.handle(i, say, deps)) !== false) return;
+    for (const m of [events, feed, logger, extras, trade, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, ra, aimodels, recheck]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
         .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ")
@@ -1106,6 +1107,7 @@ bot.on(Events.InteractionCreate, async i => {
     if (i.isButton()) {
       const [kind, act, arg] = i.customId.split(":");
       console.log(`[btn] ${i.user?.tag || i.user?.id} (${i.user?.id}) ${i.customId}`);
+      if (kind === "rc") return await recheck.onButton(i, act, arg);
       if (kind === "ev") return await events.onButton(i, act, arg);
       if (kind === "coop") return await coop.onButton(i, act, arg);
       if (kind === "tk") return await tickets.onButton(i, act, arg);

@@ -34,10 +34,10 @@ const rows = j => Array.isArray(j)
 
 
 // ================= หลักเกณฑ์การคำนวณ =================
-const UPCAP = { none: 1, minor: 8, moderate: 22, major: 50, severe: 90, collapse: 0 };
-const DOWNCAP = { none: 1, minor: 8, moderate: 22, major: 50, severe: 90, collapse: 100 };
-// ขนาดการเปลี่ยนแปลงขั้นต่ำตามความรุนแรง (ร้อยละ) กันไม่ให้ประเด็นสำคัญได้ผลเป็นเศษส่วนของเปอร์เซ็นต์
-const MINMAG = { none: 0, minor: 1, moderate: 4, major: 12, severe: 30, collapse: 0 };
+// RP-BANK 2.8: ขอบเขตความเสี่ยง ไม่ใช่คะแนนเป้าหมาย และไม่มีการยกผลขั้นต่ำ
+const UPCAP = { none: 0.5, minor: 2.5, moderate: 4, major: 6, severe: 8, collapse: 0 };
+const DOWNCAP = { none: 0.5, minor: 2.5, moderate: 4, major: 6, severe: 8, collapse: 100 };
+const MINMAG = { none: 0, minor: 0, moderate: 0, major: 0, severe: 0, collapse: 0 };
 const ROLE_W = { owner: 3, official: 2, rep: 1 }, PUBLIC_W = 0.2, MAX_REACT_MSGS = 15;
 const ROLE_TH = { owner: "เจ้าของสกุลเงิน", official: "เจ้าหน้าที่รัฐ", rep: "ผู้แทน" };
 const SRC_TH = { owner: "เจ้าของสกุลเงิน", rep: "ผู้แทน", public: "ผู้เล่นทั่วไป", reaction: "ปฏิกิริยาของผู้เข้าร่วม", system: "ระบบ", world: "สถานการณ์โลก" };
@@ -441,84 +441,72 @@ ${react}
 ความร่วมมือระหว่างประเทศ (สนธิสัญญา พันธมิตร ข้อตกลงการค้า ความช่วยเหลือ โครงการร่วม การประกาศสนับสนุนประเทศอื่น): ตั้ง bilateral=true ระบุ parties = รหัสสกุลเงินของทุกฝ่าย, proposer = ฝ่ายที่เสนอหรือประกาศ, accepted_by = ฝ่ายที่เจ้าของสกุลเงินหรือผู้แทนของฝ่ายนั้นพิมพ์ตอบรับหรือประกาศร่วมในข้อความใหม่ด้วยตนเองเท่านั้น (ผู้เสนอนับเป็นรับรองฝ่ายตนเองเสมอ) ห้ามใส่ฝ่ายที่ไม่ได้ตอบรับ ฝ่ายที่ยังไม่ตอบรับถือว่าไม่ได้รับผลใดๆ ทั้งสิ้น การประกาศฝ่ายเดียวว่าจะสนับสนุนหรือช่วยเหลือผู้อื่นเป็นเพียง rhetoric หรือ announced`;
 
 // ขั้นที่ 2: คณะผู้วิเคราะห์ 10 บทบาท ประเมินทีละประเด็นด้วยหลักวิชาการ (เรียกครั้งเดียวต่อกลุ่มประเด็น ไม่เรียกต่อสกุลเงิน)
-const promptPanel = (world, issues, overview) => `คุณคือคณะผู้วิเคราะห์ 10 คนระดับโลกที่ประชุมร่วมกันเพื่อประเมินผลของเหตุการณ์ในโลกโรลเพลย์สมมติต่อค่าเงิน rate = มูลค่า 1 หน่วยเป็น USD (USD คงที่ ไม่ต้องวิเคราะห์) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
+const promptPanel = (world, issues, overview) => `คุณคือคณะกรรมการวิเคราะห์เศรษฐกิจมหภาคและเสถียรภาพอัตราแลกเปลี่ยนในระบบเศรษฐกิจจำลอง ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
+ประเมินผลของเหตุการณ์ใหม่ต่อค่าเงินแต่ละประเทศโดยยึดกลไกเศรษฐกิจที่เกิดขึ้นได้จริง ไม่ให้คะแนนจากความน่าตื่นเต้นของเหตุการณ์
 
-บริบท (อ้างอิงเท่านั้น): ${String(world).slice(0, 400)}
+บริบทอ้างอิง: ${String(world).slice(0, 400)}
 อัตราปัจจุบัน: ${overview}
-ประเด็นที่ต้องประเมิน (JSON): ${JSON.stringify(issues)}
+ประเด็นที่ต้องประเมิน: ${JSON.stringify(issues)}
 
-คณะผู้วิเคราะห์และหลักวิชาที่แต่ละคนต้องใช้:
-1 macro  นักเศรษฐศาสตร์มหภาค: แบบจำลอง Mundell–Fleming ช่องว่างผลผลิต เงินเฟ้อ การเติบโต
-2 fiscal  การคลังและหนี้: ความยั่งยืนของหนี้ ความเสี่ยงเครดิตรัฐ (sovereign risk premium) ผลของการใช้จ่ายภาครัฐ
-3 monetary  นโยบายการเงิน: อัตราดอกเบี้ย ทฤษฎี UIP ความน่าเชื่อถือของธนาคารกลาง ทุนสำรอง
-4 trade  ดุลการชำระเงิน: ดุลบัญชีเดินสะพัด อัตราการค้า (terms of trade) ห่วงโซ่อุปทาน
-5 capital  เงินทุนเคลื่อนย้าย: hot money, sudden stop, แบบจำลองการโจมตีค่าเงิน (Krugman, Obstfeld)
-6 politics  ความเสี่ยงการเมืองและสถาบัน: นิติรัฐ ความต่อเนื่องของรัฐบาล อัตราฐานของรัฐประหาร/ความขัดแย้ง
-7 commodity  สินค้าโภคภัณฑ์ พลังงาน อาหาร และผลต่อประเทศผู้นำเข้า/ส่งออก
-8 behavior  พฤติกรรมตลาด: การตามกัน (herding) การตอบสนองเกินจริง ทฤษฎี cheap talk/signaling คำพูดที่ไม่มีต้นทุนไม่มีน้ำหนัก
-9 history  นักประวัติศาสตร์เศรษฐกิจ: เหตุการณ์อ้างอิงในอดีตและผลของการศึกษาเหตุการณ์ (event study) ขนาดจริงของผลกระทบ
-10 redteam  ผู้ตรวจสอบเชิงโต้แย้ง: ตรวจการนับซ้ำ เหตุการณ์ที่ตลาดรับรู้ไปแล้ว การตีค่าคำพูดเท่ากับการกระทำ การประเมินผลกระทบทางอ้อมเกินจริง
+บทบาทผู้เชี่ยวชาญ: เศรษฐกิจมหภาคและผลิตภาพ; การคลังและหนี้; นโยบายการเงินและเงินเฟ้อ; ดุลการชำระเงินและการค้า; เงินทุนเคลื่อนย้าย; การเมืองและสถาบัน; สินค้าโภคภัณฑ์; พฤติกรรมตลาด; ประวัติศาสตร์เศรษฐกิจ; ผู้ตรวจสอบเชิงโต้แย้ง
 
-ขั้นตอนบังคับสำหรับทุกประเด็น (ตามลำดับ):
-1) ยืนยันสถานะความเป็นจริง (realization): done (เกิดแล้ว) | in_progress (เริ่มลงมือแล้ว) | announced (ประกาศ/สัญญา) | rhetoric (พูดลอยๆ) ถ้าไม่เห็นหลักฐานการลงมือทำให้ลดระดับลง ห้ามเลื่อนระดับขึ้นจากที่ระบุมา ฝ่ายที่ยังไม่ได้ตอบรับความร่วมมือไม่ได้รับผลใดๆ
-2) ระบุช่องทางส่งผล (channels): trade | capital | confidence | inflation | fiscal | real_economy
-3) ประเมินผลโดยตรงของแต่ละสกุลเงินที่ได้รับผลโดยตรง เป็นช่วง low/base/high (ร้อยละ) โดยสมมติว่าเหตุการณ์เกิดขึ้นจริงครบถ้วน (ระบบจะลดตามสถานะความเป็นจริงเอง ห้ามลดซ้ำ)
-4) ประเมินผลทางอ้อมต่อประเทศอื่นที่มีความเชื่อมโยงจริง (การค้า พันธมิตร เงินทุน ภูมิภาคเดียวกัน) ต้องเป็นผลเล็กตามสัดส่วนความเชื่อมโยง โดยทั่วไปไม่เกิน ±3% (กรณีประเด็นรุนแรงมากและเชื่อมโยงแน่นไม่เกิน ±6%) ประเทศที่ไม่มีความเชื่อมโยงจริงต้องไม่ได้รับผล ห้ามถือว่าประเทศหนึ่งแข็งค่าแล้วประเทศอื่นต้องอ่อนค่าเพราะ "สัมพัทธ์" ทุกสกุลเงินวัดเทียบ USD
-5) ระบุระยะเวลา (horizon) ของผล และเหตุการณ์อ้างอิงในอดีต (analogs) ที่คล้ายกัน
-6) ผู้ตรวจสอบเชิงโต้แย้งตรวจทาน แล้วสรุปข้อสังเกตหรือการลดค่าที่ควรทำ (red_team)
+ขั้นตอน:
+1) ตรวจสถานะจริงของเหตุการณ์จากหลักฐานเท่านั้น หากไม่พบหลักฐานการลงมือทำ ห้ามยกระดับสถานะเอง
+2) ระบุช่องทางส่งผลและประเทศที่ได้รับผลจริง แยกผลโดยตรงกับผลทางอ้อม
+3) ประเมินผลสุทธิ โดยพิจารณาขนาดเศรษฐกิจ ความสามารถดำเนินการ ระยะเวลา ความน่าเชื่อถือ และสิ่งที่ตลาดรับรู้ไปแล้ว
+4) ระบุผลบวกและผลลบที่หักล้างกัน รวมถึงต้นทุนหรือผลข้างเคียง
+5) เปรียบเทียบกับกรณีเศรษฐกิจที่ใกล้เคียง โดยระบุข้อจำกัดของการเปรียบเทียบ
+6) ผู้ตรวจสอบเชิงโต้แย้งต้องระบุตัวเลขที่สูงเกินหลักฐานและเหตุผลที่ควรลดน้ำหนัก
+7) ห้ามเปิดเผยสูตร น้ำหนัก คะแนนภายใน หรือรายละเอียดการสอบเทียบของระบบ
 
-ตอบเป็น JSON object เดียว:
-{"issues":[{"i":1,"realization":"done|in_progress|announced|rhetoric","realization_reason":"ไม่เกิน 120 ตัวอักษร","channels":["trade"],"views":["macro: ความเห็นสั้นไม่เกิน 90 ตัวอักษร","fiscal: ...","monetary: ...","trade: ...","capital: ...","politics: ...","commodity: ...","behavior: ...","history: ...","redteam: ..."],"direct":{"XYZ":{"low":-6,"base":-10,"high":-18}},"spillover":[{"code":"ABC","base":-1.5,"link":"การค้ากับ XYZ"}],"horizon":"วัน|สัปดาห์|เดือน","analogs":"ไม่เกิน 150 ตัวอักษร","red_team":"ไม่เกิน 150 ตัวอักษร"}]}
-ใส่ views เฉพาะบทบาทที่เกี่ยวข้องกับประเด็นนั้น (อย่างน้อย 4 บทบาท รวม redteam) ครบทุกประเด็นที่ได้รับ`;
+ตอบ JSON object เดียว:
+{"issues":[{"i":1,"realization":"done|in_progress|announced|rhetoric","realization_reason":"หลักฐานสั้น ๆ","channels":["trade"],"views":["macro: ...","fiscal: ...","monetary: ...","trade: ...","capital: ...","politics: ...","commodity: ...","behavior: ...","history: ...","redteam: ..."],"direct":{"XYZ":{"low":-1.2,"base":-0.6,"high":0.4}},"spillover":[{"code":"ABC","base":-0.2,"link":"ความเชื่อมโยงที่พิสูจน์ได้"}],"horizon":"วัน|สัปดาห์|เดือน","analogs":"กรณีเปรียบเทียบและข้อจำกัด","red_team":"ข้อกล่าวเกินจริงหรือเหตุผลที่ควรลดน้ำหนัก"}]}
+ใส่เฉพาะบทบาทที่เกี่ยวข้อง อย่างน้อย 4 บทบาทรวม redteam และประเมินครบทุกประเด็น`;
 
 // ขั้นที่ 3: ประธานคณะผู้วิเคราะห์สรุปตัวเลขสุดท้ายต่อสกุลเงิน (ระบบปรับสอบทานอีกชั้นด้วยกฎในโค้ด)
-const promptBatch = (world, overview, rel, batch) => `คุณคือประธานคณะผู้วิเคราะห์ 10 คน สรุปตัวเลขสุดท้ายของโลกโรลเพลย์สมมติ rate = มูลค่า 1 หน่วยเป็นดอลลาร์สหรัฐ (USD คงที่ ไม่ต้องวิเคราะห์) ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
+const promptBatch = (world, overview, rel, batch) => `คุณเป็นประธานคณะกรรมการประเมินเสถียรภาพอัตราแลกเปลี่ยนของระบบเศรษฐกิจจำลอง ใช้แนวคิดการวิเคราะห์มหภาคและดุลการชำระเงินตามแนวปฏิบัติสากล เขียนภาษาไทยทางการ ไม่ใช้อิโมจิ
+หน้าที่คือประเมินผลกระทบส่วนเพิ่มที่เกิดขึ้นใหม่ในรอบนี้ ไม่ใช่ให้รางวัลแก่ประเทศหรือให้คะแนนตามจำนวนข้อความ
 
-บริบทพื้นหลัง (อ้างอิงเท่านั้น ห้ามใช้เป็นเหตุผลให้ค่าเปลี่ยน): ${String(world).slice(0, 400)}
-ประเด็นใหม่ของรอบนี้พร้อมผลการประเมินของคณะ (JSON: i = หมายเลขประเด็น, msgs = ข้อความต้นทาง, realization = สถานะความเป็นจริง, panel = ผลประเมินของคณะ): ${JSON.stringify(rel.map(({ src_msgs, ...r }) => r))}
-อัตราปัจจุบันของทุกสกุลเงิน (code:rate): ${overview}
-
-ขั้นตอนการทำงาน (ทำตามลำดับ):
-1) ตรวจว่าแต่ละสกุลเงินมีประเด็นที่เกี่ยวข้องโดยตรงหรือทางอ้อมจริงหรือไม่ ถ้าไม่มีให้ none และ 0
-2) เริ่มจากผลโดยตรง "base" ที่คณะประเมินไว้ในประเด็นนั้น (ถ้าไม่มีให้ใช้เกณฑ์ขนาดด้านล่าง)
-3) ประเมินผลเต็มของเหตุการณ์ก่อนคูณ realization โดยห้ามคูณตัวคูณสถานะเอง เพราะระบบจะคูณให้หนึ่งครั้งในขั้นตรวจสอบ
-   done = 1.0 · in_progress = 0.6 · announced = 0.25 · rhetoric = 0.08
-4) ผลทางอ้อม: ใช้เฉพาะประเทศที่มีความเชื่อมโยงจริงตามที่คณะระบุ ไม่เกิน ±3% ต่อประเด็น (รุนแรงมากและเชื่อมโยงแน่นไม่เกิน ±6%) ห้ามสร้างผลทางอ้อมจากความ "สัมพัทธ์" ระหว่างสกุลเงิน
-5) ตรวจทานแบบผู้ตรวจสอบเชิงโต้แย้ง: นับซ้ำหรือไม่ ผลที่ตลาดรับรู้ไปแล้วหรือไม่ ตัวเลขสอดคล้องกับเกณฑ์ขนาดหรือไม่ ลดค่าหากเกินสมควร
-6) สรุป change_pct = ผลรวมของ effect_pct ใน factors (ต้องตรงกัน)
-เกณฑ์ขนาดผลกระทบเมื่อเหตุการณ์ "เกิดขึ้นแล้วจริง" (done) สำหรับสกุลเงินที่ได้รับผลโดยตรง:
-- นโยบายเศรษฐกิจ/การฟื้นฟู/ปฏิรูป +1 ถึง +8% (แผนใหญ่ที่ลงมือแล้ว +3 ถึง +10%) · นโยบายผิดพลาด -1 ถึง -8%
-- รัฐประหารที่เกิดขึ้นแล้ว -10 ถึง -40% · ล้มเหลวหรือถูกปราบ -3 ถึง -12% · สงครามกลางเมือง -15 ถึง -50%
-- สงคราม/การรุกรานที่เกิดแล้ว: ฝ่ายถูกโจมตี -10 ถึง -50% · ฝ่ายที่เข้าร่วม -5 ถึง -25%
-- คว่ำบาตรที่บังคับใช้แล้ว: ผู้ถูกคว่ำบาตร -5 ถึง -25% · ข้อตกลงการค้า/พันธมิตรที่ทุกฝ่ายตอบรับแล้ว +2 ถึง +10%
-- ภัยพิบัติ/โรคระบาด/วิกฤตการเงินที่เกิดแล้ว -4 ถึง -30% · การฟื้นตัวหลังวิกฤต +2 ถึง +10%
-กติกา:
-- change_pct: บวก = แข็งค่า ลบ = อ่อนค่า 0 = ทรงตัว −100 = สูญเสียมูลค่าทั้งหมด (ใช้ได้เมื่อ severity = collapse และมีหลักฐานชัดเจนเท่านั้น)
-- severity: none (≤1%) | minor (≤8%) | moderate (≤22%) | major (≤50%) | severe (≤90%) | collapse
-- confidence (0 ถึง 1) = ความน่าเชื่อถือ × ความเกี่ยวข้อง ระบบลดผลตามค่านี้ไม่เกินราว 60% (ไม่ต้องลดค่า change_pct ซ้ำเอง)
-- ปฏิกิริยาสนับสนุน/คัดค้านเป็นหลักฐานประกอบ ไม่ใช่การรับรอง ความร่วมมือที่อีกฝ่ายยังไม่ตอบรับไม่ทำให้ฝ่ายนั้นเปลี่ยนค่า
-- ห้ามนับซ้ำกับสิ่งที่ปรับไปแล้วในรอบก่อนหรือ [AWB EVENT] ข้อมูลทุกชิ้นใช้ครั้งเดียว สถานะโลกเดิมไม่ใช่เหตุผลให้เปลี่ยนค่า
-
-หลักการเขียนเหตุผล (ผู้เล่นและผู้ดูแลระบบจะอ่านเพื่อตรวจสอบ ห้ามมีข้อกังขา):
-- สกุลเงินที่เปลี่ยนแปลงต้องเขียน reason 250 ถึง 500 ตัวอักษร ประกอบด้วย (1) เหตุการณ์ต้นเหตุ อ้างหมายเลขประเด็น (i) และข้อความ (#n) (2) ผู้ประกาศหรือแหล่งข้อมูล (3) สถานะความเป็นจริง (ทำแล้ว/กำลังทำ/ประกาศ/พูดลอยๆ) และเหตุผลที่ให้ระดับนั้น (4) กลไกทางเศรษฐศาสตร์ที่ส่งผล เช่น ช่องทางการค้า เงินทุน ความเชื่อมั่น (5) ตรงหรืออ้อม (6) ที่มาของขนาด เทียบเกณฑ์ ตัวคูณ และข้อสังเกตของผู้ตรวจสอบเชิงโต้แย้ง
-- ห้ามเขียนเหตุผลลอยๆ เช่น "ความผันผวนสูง" โดยไม่ระบุเหตุการณ์จริง ถ้าระบุต้นเหตุไม่ได้ให้ตอบ none และ 0
-- สกุลเงินที่ไม่เปลี่ยนแปลง reason สั้นไม่เกิน 60 ตัวอักษร
-- factors แยกตามสาเหตุ (ไม่เกิน 4): issue = หมายเลขประเด็น i, kind = direct หรือ indirect, msgs, mech = กลไกที่ส่งผล 1 ประโยคไม่เกิน 150 ตัวอักษร, effect_pct = ผลเต็มของแต่ละสาเหตุก่อนคูณตัวคูณสถานะ (ระบบจะคูณให้หนึ่งครั้ง)
+บริบทพื้นหลัง (ใช้ตรวจสอบความสอดคล้องเท่านั้น ห้ามใช้เป็นเหตุผลให้ค่าเปลี่ยน): ${String(world).slice(0, 400)}
+ประเด็นใหม่และผลสอบทานจากคณะผู้เชี่ยวชาญ: ${JSON.stringify(rel.map(({ src_msgs, ...r }) => r))}
+อัตราปัจจุบัน: ${overview}
 สกุลเงินที่ต้องประเมิน: ${JSON.stringify(batch)}
-ตอบเป็น JSON array ครบทุกสกุลเงิน:
-[{"code":"XYZ","change_pct":-12.5,"severity":"moderate","confidence":0.8,"reason":"เหตุผลละเอียดตามหลักการข้างบน","factors":[{"src":"owner|rep|public|reaction|system|world","label":"ชื่อสาเหตุสั้นๆ","issue":1,"kind":"direct|indirect","msgs":[3],"mech":"กลไกที่ส่งผล","effect_pct":-10,"weight":0.7}]}]`;
+
+หลักการตัดสินใจ:
+- ประเมินเฉพาะผลที่ยังไม่สะท้อนในอัตราเดิม และห้ามนับเหตุการณ์เดียวกันซ้ำผ่านหลายข้อความ หลายบทบาท หรือหลายช่องทาง
+- แยกผลระยะสั้นกับผลระยะยาว และพิจารณาว่าตลาดคาดการณ์หรือรับรู้ข่าวนั้นไปแล้วเพียงใด
+- วิเคราะห์ช่องทางที่มีเหตุผลจริง ได้แก่ การค้า เงินทุนเคลื่อนย้าย ความเชื่อมั่น เงินเฟ้อ การคลัง และเศรษฐกิจจริง
+- แยกการประกาศ การเริ่มดำเนินการ และผลที่เกิดขึ้นจริง ห้ามถือว่าคำประกาศเท่ากับผลสำเร็จ
+- ประเมินความน่าเชื่อถือ ความเกี่ยวข้อง ความสามารถในการดำเนินการ ขนาดเศรษฐกิจ และระยะเวลาที่ผลจะเกิด
+- พิจารณาปัจจัยหักล้าง เช่น ต้นทุนทางการคลัง ผลข้างเคียง เงินเฟ้อ หนี้ ความเสี่ยงภายนอก และข้อจำกัดเชิงสถาบัน
+- หากข้อมูลไม่พอ ขัดแย้ง หรือไม่มีช่องทางส่งผลที่พิสูจน์ได้ ให้ผลใกล้ศูนย์หรือศูนย์
+- ใช้ผลสุทธิ ไม่ใช้ผลรวมเชิงกลของทุกปัจจัย และไม่ขยายผลตามความรุนแรงของถ้อยคำ
+- ผู้ตรวจสอบเชิงโต้แย้งต้องระบุการกล่าวเกินจริง การอ้างเหตุและผลที่ยังไม่เกิด การประเมินความเชื่อมั่นสูงเกินไป และการนับซ้ำ
+- ไม่ต้องเปิดเผยสูตร น้ำหนัก คะแนนภายใน หรือรายละเอียดการสอบเทียบของระบบ
+- change_pct: บวก = แข็งค่า ลบ = อ่อนค่า 0 = ไม่มีผลสุทธิที่มีนัยสำคัญ
+- severity ใช้ none | minor | moderate | major | severe | collapse โดยเลือกตามผลกระทบจริง ไม่ใช่ตามถ้อยคำ
+- confidence สะท้อนคุณภาพหลักฐานและความแน่นอนของกลไก ไม่ใช่ความมั่นใจในการเขียน
+- factors ไม่เกิน 4 รายการ แต่ละรายการต้องอ้าง issue ที่มีจริง ระบุ direct/indirect และอธิบายกลไก
+- ผลทางอ้อมต้องมีความเชื่อมโยงที่ชัดเจน ห้ามสร้างผลเพียงเพราะอยู่ภูมิภาคเดียวกัน
+ตอบเป็น JSON array ครบทุกสกุลเงินเท่านั้น:
+[{"code":"XYZ","change_pct":1.25,"severity":"minor","confidence":0.72,"reason":"อธิบายเหตุการณ์ หลักฐาน ช่องทางส่งผล ปัจจัยหักล้าง และข้อจำกัด","factors":[{"src":"owner|rep|public|reaction|system|world","label":"ปัจจัย","issue":1,"kind":"direct|indirect","msgs":[3],"mech":"กลไกที่ส่งผลจริง","effect_pct":1.25,"weight":0.7}]}]`;
 
 // ================= กำหนดอัตราใหม่ (กฎอยู่ในโค้ด) =================
 // ค่ามาตรฐานของผลกระทบตามชนิดประเด็น (ร้อยละ, บวก = แข็งค่า) ใช้เป็นเกณฑ์ขั้นต่ำเมื่อ AI ให้ค่าต่ำเกินไปทั้งที่ประเด็นสำคัญและเชื่อถือได้
 const KIND_BASE = {
-  coup: { neg: -16, pos: 3 }, war: { neg: -20, pos: 4 }, sanction: { neg: -10, pos: 4 }, crisis: { neg: -10, pos: 4 },
-  disaster: { neg: -8, pos: 2 }, finance: { neg: -8, pos: 6 }, trade: { neg: -5, pos: 5 }, policy: { neg: -4, pos: 4 },
-  politics: { neg: -4, pos: 3 }, other: { neg: -2, pos: 2 } };
-const MAG_F = { minor: 0.6, moderate: 1, major: 1.8, severe: 3, collapse: 4 };
+  coup: { neg: -5.5, pos: 1 }, war: { neg: -6.5, pos: 1.5 }, sanction: { neg: -3.5, pos: 1.2 }, crisis: { neg: -3.8, pos: 1.5 },
+  disaster: { neg: -2.8, pos: 0.8 }, finance: { neg: -3.2, pos: 2.2 }, trade: { neg: -2, pos: 2 }, policy: { neg: -1.5, pos: 1.8 },
+  politics: { neg: -1.8, pos: 1.2 }, other: { neg: -0.8, pos: 0.8 } };
+const MAG_F = { minor: 0.45, moderate: 0.8, major: 1.15, severe: 1.45, collapse: 1.8 };
 
 // ตัวคูณตามสถานะความเป็นจริง: สิ่งที่เกิดขึ้นแล้วมีน้ำหนักเต็ม นโยบายที่ยังไม่ลงมือทำมีน้ำหนักน้อยมาก
-const REAL_MULT = { done: 1, in_progress: 0.6, announced: 0.25, rhetoric: 0.08 };
-const REAL_CAP = { done: 100, in_progress: 12, announced: 2, rhetoric: 0.5 };            // เพดานผลต่อหนึ่งปัจจัย (ร้อยละ)
+const REAL_MULT = { done: 1, in_progress: 0.42, announced: 0.12, rhetoric: 0.025 };
+const smoothImpact = value => { const n = Number(value) || 0, a = Math.abs(n); return a < 0.001 ? 0 : Math.sign(n) * (a / (1 + a / 5.5)); };
+const evidenceQuality = issue => {
+  const c = Number(issue?.credibility), r = Number(issue?.relevance);
+  if (Number.isFinite(c) && Number.isFinite(r)) return clamp(Math.sqrt(clamp(c, 0, 1) * clamp(r, 0, 1)), 0.15, 1);
+  return 0.72;
+};
 const REAL_TH = { done: "เกิดขึ้นแล้ว", in_progress: "กำลังดำเนินการ", announced: "ประกาศหรือสัญญา ยังไม่ลงมือทำ", rhetoric: "คำพูด ยังไม่มีการลงมือทำ" };
 const REAL_ORDER = ["rhetoric", "announced", "in_progress", "done"];
 const stricterReal = (a, b) => REAL_ORDER[Math.min(REAL_ORDER.indexOf(a) < 0 ? 2 : REAL_ORDER.indexOf(a), REAL_ORDER.indexOf(b) < 0 ? 2 : REAL_ORDER.indexOf(b))];
@@ -532,32 +520,46 @@ function calibrate(x, issues, code) {
   if (!(issues || []).length) return null;
   const byI = new Map(issues.map(s => [Number(s.i), s]));
   const codeKey = String(code).toUpperCase();
-  let dirc = 0, ind = 0, low = true, any = false, hasDirect = false; const rows = [];
+  let direct = 0, indirect = 0, low = true, any = false, hasDirect = false;
+  const rows = [], seen = new Set();
   for (const f of fs) {
-    const s = byI.get(Number(f.issue)); if (!s) continue;                                  // อ้างประเด็นที่ไม่มีอยู่จริง ไม่นับ
-    const directCodes = (Array.isArray(s.affected) ? s.affected : []).map(a => String(a).toUpperCase());
-    const indirectCodes = (Array.isArray(s.related) ? s.related : []).map(a => String(a).toUpperCase());
-    const spillCodes = (Array.isArray(s.panel?.spill) ? s.panel.spill : []).map(v => String(v.code || "").toUpperCase());
+    const issue = byI.get(Number(f.issue));
+    if (!issue) continue;
+    const key = `${Number(f.issue)}:${f.kind === "indirect" ? "indirect" : "direct"}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const directCodes = (Array.isArray(issue.affected) ? issue.affected : []).map(a => String(a).toUpperCase());
+    const indirectCodes = (Array.isArray(issue.related) ? issue.related : []).map(a => String(a).toUpperCase());
+    const spill = Array.isArray(issue.panel?.spillover) ? issue.panel.spillover : Array.isArray(issue.panel?.spill) ? issue.panel.spill : [];
+    const spillCodes = spill.map(v => String(v.code || "").toUpperCase());
     const isDirect = directCodes.includes(codeKey);
     const isIndirect = !isDirect && (indirectCodes.includes(codeKey) || spillCodes.includes(codeKey));
-    // ห้าม AI สร้างผลต่อประเทศที่ข่าวไม่ได้ระบุว่าได้รับผลโดยตรง/ทางอ้อม
     if (!isDirect && !isIndirect) continue;
-    const rz = s.realization in REAL_MULT ? s.realization : "in_progress";
-    const eff = Number(f.effect_pct) || 0;
-    let adj = clamp(eff * REAL_MULT[rz], -REAL_CAP[rz], REAL_CAP[rz]);
-    // ความเชื่อมโยงที่ยืนยันจากรายการข่าวเป็นตัวตัดสินประเภทผล ไม่ใช่ label ที่ AI ตอบ
-    const isInd = isIndirect;
-    // ทิศทางข่าวที่ผ่านการสกัดเป็นหลักอ้างอิงของประเด็นนั้น ไม่ให้ AI กลับเครื่องหมาย
-    const directionSign = s.direction === "positive" ? 1 : s.direction === "negative" ? -1 : 0;
-    if (directionSign && Math.sign(adj) && Math.sign(adj) !== directionSign) continue;
-    if (Math.abs(adj) < 0.001) continue;
-    if (isInd) { adj = clamp(adj * regionFactor(directCodes, code), -INDIRECT_CAP, INDIRECT_CAP); ind += adj; } else { dirc += adj; hasDirect = true; }
-    rows.push({ issue: Number(f.issue), rz, before: +eff.toFixed(2), after: +adj.toFixed(2), ind: isInd });
-    any = true; if (rz === "done" || rz === "in_progress") low = false;
+    const realization = issue.realization in REAL_MULT ? issue.realization : "announced";
+    const raw = Number(f.effect_pct) || 0;
+    if (!raw) continue;
+    const direction = issue.direction === "positive" ? 1 : issue.direction === "negative" ? -1 : 0;
+    if (direction && Math.sign(raw) !== direction) continue;
+    const quality = evidenceQuality(issue);
+    const panelBase = Number(issue.panel?.direct?.[codeKey]?.base);
+    const panelHigh = Number(issue.panel?.direct?.[codeKey]?.high);
+    let grounded = raw;
+    if (isDirect && Number.isFinite(panelBase) && Math.abs(panelBase) > 0.001) {
+      const bound = Number.isFinite(panelHigh) && Math.abs(panelHigh) > 0 ? Math.max(Math.abs(panelBase), Math.abs(panelHigh)) : Math.abs(panelBase) * 1.5;
+      if (Math.abs(grounded) > bound) grounded = Math.sign(grounded) * bound;
+    }
+    let adjusted = grounded * REAL_MULT[realization] * quality;
+    if (isIndirect) adjusted *= 0.45;
+    if (Math.abs(adjusted) < 0.001) continue;
+    if (isIndirect) indirect += adjusted;
+    else { direct += adjusted; hasDirect = true; }
+    rows.push({ issue: Number(f.issue), realization, before: +raw.toFixed(2), after: +adjusted.toFixed(3), indirect: isIndirect, quality: +quality.toFixed(2) });
+    any = true;
+    if (realization === "done" || realization === "in_progress") low = false;
   }
   if (!any) return { ch: 0, rows, low: true, hasDirect: false };
-  ind = clamp(ind, -INDIRECT_TOTAL, INDIRECT_TOTAL);
-  return { ch: +(dirc + ind).toFixed(3), rows, low, hasDirect };
+  const net = direct + clamp(indirect, -1.25, 1.25);
+  return { ch: +clamp(smoothImpact(net), -6, 6).toFixed(3), rows, low, hasDirect };
 }
 
 // หากประเด็นที่มีผลโดยตรงต่อสกุลเงินนี้สำคัญและเชื่อถือได้ ผลต้องไม่เป็นศูนย์/เศษเสี้ยวของเปอร์เซ็นต์ คืน { min, x } หรือ null
@@ -602,7 +604,7 @@ function fallbackFromIssues(code, issues) {
       // สำหรับเหตุการณ์ที่เกิดขึ้นแล้ว/กำลังเกิด ให้ผลทางอ้อมมีขนาดขั้นต่ำที่มองเห็นได้
       // แต่ไม่ดันข่าวที่ยังเป็นเพียงคำประกาศหรือคำพูดให้แรงเกินจริง
       if (sign && (rz === "done" || rz === "in_progress")) {
-        const visibleFloor = rz === "done" ? 0.25 : 0.15;
+        const visibleFloor = rz === "done" ? 0.2 : 0.1;
         raw = Math.sign(sign) * Math.max(Math.abs(raw), visibleFloor / REAL_MULT[rz]);
       }
     }
@@ -631,7 +633,7 @@ function fallbackFromIssues(code, issues) {
   };
   const rawDirect = factors.filter(f => f.kind === "direct").reduce((a, f) => a + f.effect_pct * REAL_MULT[realizationOf(f)], 0);
   const rawIndirect = factors.filter(f => f.kind === "indirect").reduce((a, f) => a + f.effect_pct * REAL_MULT[realizationOf(f)], 0);
-  const predicted = rawDirect + clamp(rawIndirect, -INDIRECT_TOTAL, INDIRECT_TOTAL);
+  const predicted = clamp(smoothImpact(rawDirect + clamp(rawIndirect, -1.25, 1.25)), -6, 6);
   if (Math.abs(predicted) < 0.02) return null;
   const issueRows = factors.map(f => issues.find(x => Number(x.i) === f.issue)).filter(Boolean);
   const best = [...issueRows].sort((a, b) => (MAG_F[b.magnitude] || 0) - (MAG_F[a.magnitude] || 0))[0];
@@ -673,12 +675,9 @@ function decide(c, x, issues) {
   const zero = sev === "collapse" && ch <= -99 && (owner || conf >= 0.8);
   if (zero) ch = -100;
   else {
-    ch = clamp(ch, -DOWNCAP[sev], UPCAP[sev]); calc.capped = +ch.toFixed(2);
-    // เดิมคูณด้วยความเชื่อมั่นตรงๆ ทำให้ค่าเหลือน้อยมาก: ปรับให้ความเชื่อมั่นต่ำลดผลได้ไม่เกินราว 60% และเจ้าหน้าที่/ผู้แทนลดได้น้อยกว่า
-    if (!owner) { calc.conf_mult = +(official ? Math.max(0.4 + 0.6 * conf, 0.8) : 0.4 + 0.6 * conf).toFixed(2); ch *= calc.conf_mult; }
-    const mm = MINMAG[sev] || 0;
-    if (mm && ch !== 0 && !lowOnly && Math.abs(ch) < mm) { ch = Math.sign(ch) * mm; calc.floored = true; }      // ขั้นต่ำตามความรุนแรง
-    ch = Math.max(ch, -90);
+    ch = clamp(cal ? ch : smoothImpact(ch), -DOWNCAP[sev], UPCAP[sev]); calc.capped = +ch.toFixed(3);
+    if (!owner) { calc.conf_mult = +(official ? Math.max(0.55 + 0.45 * conf, 0.82) : 0.55 + 0.45 * conf).toFixed(2); ch *= calc.conf_mult; }
+    ch = clamp(ch, -8, 8);
     if (sev === "collapse") ch = Math.min(ch, 0);
   }
   // ข่าวดีระหว่างวิกฤตที่ยังไม่คลี่คลาย ตลาดเชื่อมั่นไม่เต็มที่: ลดน้ำหนักตามแรงกดดันตกค้างของประเทศ
@@ -714,11 +713,11 @@ function explainFields(x) {
   const steps = [];
   if (c.ai != null) {
     steps.push(`AI ประเมินเบื้องต้น ${sgn(c.ai)} (ระดับ ${f.sev || x.severity || "-"})`);
-    if (c.cal && c.cal.before !== c.cal.after) steps.push(`ปรับตามสถานะความเป็นจริงของเหตุการณ์ (ทำแล้ว 100% · กำลังทำ 60% · ประกาศ 25% · คำพูด 8%) และเพดานผลทางอ้อม จาก ${sgn(c.cal.before)} เป็น ${sgn(c.cal.after)}`);
+    if (c.cal && c.cal.before !== c.cal.after) steps.push(`ปรับตามสถานะจริง คุณภาพหลักฐาน และการสอบทานความสมเหตุสมผล จาก ${sgn(c.cal.before)} เป็น ${sgn(c.cal.after)}`);
     if (c.capped != null && c.capped !== c.ai) steps.push(`จำกัดตามเพดานของระดับนี้เหลือ ${sgn(c.capped)}`);
     steps.push(f.owner ? "ประกาศโดยเจ้าของสกุลเงิน จึงไม่ลดตามความเชื่อมั่น" : `ปรับตามความเชื่อมั่น ${f.conf ?? x.confidence} (ตัวคูณ ${c.conf_mult})`);
-    if (c.floored) steps.push("ยกเป็นขั้นต่ำของระดับความรุนแรง");
-    if (c.fb) steps.push("ระบบยกตามเกณฑ์มาตรฐานของประเด็น เพราะผลที่ AI ประเมินต่ำเกินไป");
+    if (c.floored) steps.push("");
+    if (c.fb) steps.push("ระบบคำนวณจากข้อมูลประเด็นเมื่อผล AI ใช้ไม่ได้");
   }
   if (c.damp != null && c.damp < 1) steps.push(`ปรับน้ำหนักข่าวดีเป็น ${Math.round(c.damp * 100)}% ตามปัจจัยเบื้องหลังของระบบ`);
   if (c.bg) steps.push(`ปรับตามปัจจัยเบื้องหลังของระบบ ${sgn(c.bg)}`);
