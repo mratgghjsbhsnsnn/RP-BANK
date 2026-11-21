@@ -148,8 +148,9 @@ async function statusTargets() {
   return [...new Set(ids.map(String))];
 }
 let lastRefresh = 0;
+const STATUS_REFRESH_MS = 45e3;
 async function refreshStatus(payload, { force = true } = {}) {
-  if (!force && Date.now() - lastRefresh < 60e3) return;
+  if (!force && Date.now() - lastRefresh < STATUS_REFRESH_MS) return;
   lastRefresh = Date.now();
   try {
     const body = payload || { embeds: [await renderStatus()] };
@@ -165,6 +166,22 @@ async function refreshStatus(payload, { force = true } = {}) {
     await setMeta("ra_msgs", JSON.stringify(next));
   } catch (e) { console.warn("[reanalysis] refreshStatus:", e.message); }
 }
+// เปลี่ยนสถานะย่อยได้ระหว่างที่ AI กำลังทำงาน โดยแก้ข้อความเดิม ไม่สร้างข้อความใหม่
+async function setActivity(label, detail = "") {
+  S.activity = { label: String(label || "กำลังดำเนินการ"), detail: String(detail || "").slice(0, 500), at: Date.now() };
+  await refreshStatus(null, { force: false });
+}
+const dateTag = ms => `<t:${Math.floor(ms / 1000)}:D>`;
+const formatWait = sec => sec >= 60 ? `${Math.floor(sec / 60)} นาที ${sec % 60} วินาที` : `${sec} วินาที`;
+const aiLabel = name => {
+  const n = String(name || "").toLowerCase();
+  if (n.includes("gpt-oss-20b")) return "GPT-OSS 20B";
+  if (n.includes("gpt-oss-120b")) return "GPT-OSS 120B";
+  if (n.includes("qwen3.8-27b")) return "Qwen 3.8 27B";
+  if (n.includes("gemini") && /lite/.test(n)) return "Gemini Flash Lite";
+  if (n.includes("gemini")) return "Gemini Flash";
+  return String(name).replace(/^(groq|gemini|openrouter):/i, "");
+};
 async function dmOwnersOnce(payload) {
   if (S.dmSent) return; S.dmSent = true; await save();
   for (const r of await q("select distinct owner_id from currencies where owner_id is not null")) { await dm(r.owner_id, payload, true); await pace(500); }
@@ -276,45 +293,58 @@ const normText = s => String(s).toLowerCase().replace(/\s+/g, " ").trim();
 
 // ---------- ตัวอ่านประวัติข้อความทุกห้องตามลำดับเวลา ----------
 const bigLt = (a, b) => BigInt(a) < BigInt(b);
+// ทำงานหลายห้องพร้อมกันแบบมีเพดาน ป้องกันการยิง Discord API มากเกินไป
+async function mapLimit(items, limit, fn) {
+  let next = 0; const results = new Array(items.length);
+  const count = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: count }, async () => {
+    for (;;) { const i = next++; if (i >= items.length) break; results[i] = await fn(items[i], i); }
+  }));
+  return results;
+}
 export class Merger {
   constructor(sources, afterId) { this.src = sources.map(s => ({ ch: s.ch, name: s.name, after: afterId, buf: [], done: false })); this.errors = []; }
   async page(s) {
     for (let k = 0; k < 3; k++) {
-      try { const p = await s.ch.messages.fetch({ limit: 100, after: s.after }); return [...p.values()].sort((a, b) => (bigLt(a.id, b.id) ? -1 : 1)); }
+      try { const p = await s.ch.messages.fetch({ limit: 100, after: s.after }); return [...p.values()].sort((a, b) => (bigLt(a.id, b.id) ? -1 : bigLt(b.id, a.id) ? 1 : 0)); }
       catch (e) { if (k === 2) { this.errors.push(`${s.name}: ${String(e.message).slice(0, 80)}`); return null; } await pace(1500 * (k + 1)); }
+    }
+  }
+  async fillUntil(s, endId) {
+    while (!s.done && (s.buf.length === 0 || bigLt(s.buf.at(-1).id, endId))) {
+      const p = await this.page(s);
+      if (!p || !p.length) { s.done = true; break; }
+      s.buf.push(...p); s.after = p.at(-1).id; if (p.length < 100) s.done = true;
     }
   }
   async takeUntil(endId) {
     const out = [];
+    await mapLimit(this.src, 4, s => this.fillUntil(s, endId));
     for (const s of this.src) {
-      while (!s.done && (s.buf.length === 0 || bigLt(s.buf.at(-1).id, endId))) {
-        const p = await this.page(s);
-        if (!p || !p.length) { s.done = true; break; }
-        s.buf.push(...p); s.after = p.at(-1).id; if (p.length < 100) s.done = true;
-      }
       const keep = [];
       for (const m of s.buf) (bigLt(m.id, endId) ? out.push({ m, name: s.name }) : keep.push(m));
       s.buf = keep;
     }
-    return out.sort((a, b) => (bigLt(a.m.id, b.m.id) ? -1 : 1));
+    return out.sort((a, b) => (bigLt(a.m.id, b.m.id) ? -1 : bigLt(b.m.id, a.m.id) ? 1 : 0));
   }
   async firstId() {
-    let min = null;
-    for (const s of this.src) {
-      try { const p = await s.ch.messages.fetch({ limit: 1, after: "0" }); const m = [...p.values()][0]; if (m && (min === null || bigLt(m.id, min))) min = m.id; } catch { /* ห้องอ่านไม่ได้ */ }
-    }
-    return min;
+    const found = [];
+    await mapLimit(this.src, 4, async s => {
+      try { const p = await s.ch.messages.fetch({ limit: 1, after: "0" }); const m = [...p.values()][0]; if (m) found.push(m.id); } catch { /* ห้องอ่านไม่ได้ */ }
+    });
+    return found.reduce((min, id) => min === null || bigLt(id, min) ? id : min, null);
   }
 }
 async function reactionsFor(msgs) {
-  const rx = [];
-  for (const m of msgs.slice(0, 30)) {                       // จำกัดจำนวนข้อความต่อรอบเพื่อไม่ให้เรียก API มากเกินไป
+  const lists = await mapLimit(msgs.slice(0, 30), 3, async m => {  // อ่านปฏิกิริยา 3 ข้อความพร้อมกัน แต่คงลำดับข้อความเดิม
+    const rows = [];
     for (const r of m.reactions?.cache?.values?.() || []) {
       const e = r.emoji?.name; if (!VOTE.has(e)) continue;
-      try { const us = await r.users.fetch({ limit: 100 }); for (const u of us.values()) if (!u.bot) rx.push({ msg_id: m.id, user_id: u.id, emoji: e }); } catch { /* ข้าม */ }
+      try { const us = await r.users.fetch({ limit: 100 }); for (const u of us.values()) if (!u.bot) rows.push({ msg_id: m.id, user_id: u.id, emoji: e }); } catch { /* ข้าม */ }
     }
-  }
-  return rx;
+    return rows;
+  });
+  return lists.flat();
 }
 
 // ---------- ตัวทำงานหลัก ----------
@@ -343,22 +373,27 @@ async function padRuns(key, count, startMs, tag) {
   const rows = Array.from({ length: count }, (_, k) => `(${sq(`${key}:pad${k}`)},'replay',0,'done',${sq(sqlTime(startMs + k * HOUR))},${sq(sqlTime(startMs + k * HOUR))},0,0)`);
   await q(`insert or ignore into analysis_runs (key,kind,to_id,status,started_at,finished_at,n,failed) values ${rows.join(",")};`);   // ให้นาฬิการอบ (เลข run) เดินตามจำนวนชั่วโมงจริง
 }
-async function runBucket(b, streams, born) {
+async function runBucket(b, streams, born, onProgress = async () => {}) {
   const key = `ra${S.tag}:${b.startMs}`, at = sqlTime(b.endMs);
   const sysSQL = systemSQL(streams.sys, b.startMs, b.endMs, born);
   if (sysSQL.length) {                                                 // ใส่เหตุการณ์/ปฏิบัติการตามเวลาเดิมครั้งเดียวต่อช่วง (ทำซ้ำเมื่อกู้ต่อไม่ได้)
+    await onProgress("กำลังนำเหตุการณ์ที่ยืนยันแล้วกลับเข้าระบบ", `จัดเรียงเหตุการณ์และผลการดำเนินการตามเวลาเดิม ${Math.round(sysSQL.length / 2)} รายการ`);
     const claimed = await q("insert or ignore into analysis_runs (key,kind,to_id,status) values (?,?,0,'done') returning id", [`${key}:sys`, "replay"]);
     if (claimed.length) { for (let k = 0; k < sysSQL.length; k += 40) await q(sysSQL.slice(k, k + 40).join("\n")); addStat("system", sysSQL.length / 2); }
   }
-  if (!b.events.length) { await padRuns(key, b.hours, b.startMs, S.tag); addStat("empty"); return { failed: 0 }; }
+  if (!b.events.length) { await onProgress("ช่วงนี้ไม่มีข้อความที่ต้องวิเคราะห์", "บันทึกช่วงเวลาและเลื่อนไปช่วงถัดไป"); await padRuns(key, b.hours, b.startMs, S.tag); addStat("empty"); return { failed: 0 }; }
   await padRuns(key, b.hours - 1, b.startMs, S.tag);
+  await onProgress("กำลังตรวจสอบปฏิกิริยา", `ตรวจข้อความที่มีการโหวตจาก ${b.vote.length.toLocaleString("en-US")} ข้อความ`);
   const rx = await reactionsFor(b.vote);
   // แบ่งช่วงที่ข้อความเยอะเป็นหลายรอบตามลำดับเวลา: คำสั่ง AI แต่ละรอบไม่ใหญ่เกินที่ตัวให้บริการรับได้ (ถ้าล้มกลางคันรอบที่เสร็จแล้วถูกข้ามด้วยคีย์เดิม)
   const parts = []; for (let k = 0; k < b.events.length; k += RA.maxEventsPerRound) parts.push(b.events.slice(k, k + RA.maxEventsPerRound));
   let last = { failed: 0 };
   for (let p = 0; p < parts.length; p++) {
+    if (S.currentBucket) { S.currentBucket.part = p + 1; S.currentBucket.parts = parts.length; }
     const ids = new Set(parts[p].map(e => e.msg_id)), atMs = b.startMs + Math.round((b.endMs - b.startMs) * (p + 1) / parts.length);
-    const res = await deps.replayRound({ key: p ? `${key}:p${p}` : key, at: sqlTime(atMs), atMs, events: parts[p], rx: rx.filter(x => ids.has(x.msg_id)) });
+    await onProgress("กำลังวิเคราะห์ข้อความ", `ชุดที่ ${p + 1}/${parts.length} · ${parts[p].length.toLocaleString("en-US")} ข้อความ · เรียงตามเวลาเดิม`);
+    const res = await deps.replayRound({ key: p ? `${key}:p${p}` : key, at: sqlTime(atMs), atMs, events: parts[p], rx: rx.filter(x => ids.has(x.msg_id)),
+      onProgress: p => onProgress(p.label || "กำลังวิเคราะห์ข้อความ", p.detail || "กำลังประมวลผลข้อมูล") });
     if (res?.failed) return res;                                     // ยังไม่นับสถิติ: ทำซ้ำช่วงนี้ภายหลังโดยไม่นับซ้ำ
     if (!res?.skipped) { addStat("kept", parts[p].length); addStat("analyzed"); S.stats.issues = (S.stats.issues || 0) + (res?.issues?.length || 0); }
     last = res || last;
@@ -374,26 +409,36 @@ async function worker() {
   if (working) return; working = true; stopFlag = false;
   setAiMode({ spread: true, waitMs: RA.aiWaitMinutes * 60e3 });            // AI ทุกตัวช่วยกันรับงานแบบวน และรอตัวที่กลับมาก่อนถ้าพักพร้อมกัน (ทำงานต่อเนื่อง)
   try {
+    await setActivity("กำลังเตรียมการวิเคราะห์", "ตรวจสอบห้องสนทนาและข้อมูลที่ต้องใช้ โดยยังคงล็อกการพิมพ์ไว้");
     const guild = await getGuild();
     if (!S.locked) await lockTyping(guild);                           // ต้องล็อกอยู่เสมอจนจบกระบวนการ (กันกรณีสถานะเก่าจากรุ่นก่อน/ถูกปลดโดยบังเอิญ)
     const sources = await deps.sources(guild);
+    await setActivity("กำลังเตรียมประวัติข้อความ", `พบห้องที่อ่านได้ ${sources.length.toLocaleString("en-US")} ห้อง · จัดเรียงข้อความตามเวลาจากเก่าไปใหม่`);
     const merger = new Merger(sources, msToId(S.cursorMs));
     const streams = await loadStreams();
     const readBots = String(E.READ_BOTS) === "true";
     let prepared = null, fails = 0;
     while (!stopFlag && S.cursorMs < S.cutoffMs) {
       const startMs = S.cursorMs, endMs = Math.min(S.cutoffMs, startMs + S.bucketHours * HOUR);
+      S.currentBucket = { startMs, endMs, events: null, part: 0, parts: 0 };
+      await setActivity("กำลังรวบรวมข้อความย้อนหลัง", `ช่วง ${dateTag(startMs)} ถึง ${dateTag(endMs)} · กำลังอ่านประวัติจากหลายห้องพร้อมกัน`);
       const w = d1Report();
       if (w.writes >= w.limitW * RA.quotaPause || w.limited) { await pause(`โควตาเขียน D1 ของวันนี้ใกล้เต็ม (${w.writes.toLocaleString("en-US")}/${w.limitW.toLocaleString("en-US")})`, nextUtcMidnight() + 10 * 60e3); return; }
       try {
         if (!prepared || prepared.startMs !== startMs) prepared = await prepareBucket(merger, startMs, endMs, streams, readBots);
-        const res = await runBucket(prepared, streams, await bornSet(endMs));
+        S.currentBucket.events = prepared.events.length;
+        await setActivity("กำลังคัดกรองและจัดกลุ่มข้อความ", `พบข้อความที่ผ่านการคัดกรอง ${prepared.events.length.toLocaleString("en-US")} ข้อความในช่วงนี้ · เตรียมวิเคราะห์โดยไม่ลดขั้นตอน`);
+        const res = await runBucket(prepared, streams, await bornSet(endMs), async (label, detail) => {
+          S.activity = { label, detail: String(detail || "").slice(0, 500), at: Date.now() };
+          await refreshStatus(null, { force: false });
+        });
         if (res.failed) throw new Error(`AI ไม่พร้อมในรอบวิเคราะห์ (${res.failed} ชุดล้มเหลว)`);
-        fails = 0; S.cursorMs = endMs; S.lastAt = Date.now(); S.stats.buckets = (S.stats.buckets || 0) + 1; prepared = null;
+        fails = 0; S.lastError = null; S.cursorMs = endMs; S.lastAt = Date.now(); S.stats.buckets = (S.stats.buckets || 0) + 1; prepared = null; S.currentBucket = null;
         if (S.stats.buckets % 5 === 0 || S.cursorMs >= S.cutoffMs) await save(); else await setMeta("ra_cursor", String(S.cursorMs));
-        await refreshStatus(null, { force: false });                  // อัปเดตข้อความสถานะเดิม (ไม่เกินนาทีละครั้ง)
+        await setActivity("เสร็จสิ้นหนึ่งช่วงเวลา", `ทำเสร็จแล้ว ${S.stats.buckets.toLocaleString("en-US")} ช่วง · กำลังเตรียมช่วงถัดไป`);
       } catch (e) {
-        fails++; S.lastError = String(e.message).slice(0, 200); console.error(`[reanalysis] ช่วงเวลา ${sqlTime(startMs)} ล้มเหลว (${fails}/${RA.failPause}):`, e.message);
+        fails++; S.lastError = String(e.message).slice(0, 200); S.activity = { label: "กำลังลองประมวลผลช่วงนี้อีกครั้ง", detail: `ครั้งที่ ${fails}/${RA.failPause} · ${S.lastError}`, at: Date.now() }; console.error(`[reanalysis] ช่วงเวลา ${sqlTime(startMs)} ล้มเหลว (${fails}/${RA.failPause}):`, e.message);
+        await refreshStatus(null, { force: false });
         if (fails >= RA.failPause) { await pause(`AI ทุกตัวใช้ไม่ได้หรือโควตาเต็ม: ${S.lastError}`, Date.now() + RA.autoResumeMinutes * 60e3); return; }
         await pace(30e3);
       }
@@ -407,20 +452,22 @@ const nextUtcMidnight = () => { const d = new Date(); return Date.UTC(d.getUTCFu
 // ---------- หยุดพัก / ทำต่อ / จบ ----------
 // หยุดพัก (AI ใช้ไม่ได้/โควตาเต็ม/สั่งเอง): **การล็อกการพิมพ์ต่อเนื่องจนจบกระบวนการ** ไม่ปลดชั่วคราว (ห้องยกเว้นพิมพ์ได้ตลอด) คำสั่งและระบบอื่นปิดต่อเนื่องเช่นกัน
 async function pause(reason, nextTryAt) {
-  S.phase = "paused"; S.pause = { reason, at: Date.now(), nextTryAt, manual: false }; await save();
+  S.phase = "paused"; S.pause = { reason, at: Date.now(), nextTryAt, manual: false };
+  S.activity = { label: "พักการวิเคราะห์ชั่วคราว", detail: String(reason || "รอระบบพร้อม").slice(0, 500), at: Date.now() }; await save();
   await refreshStatus();
 }
 async function probeAI() { try { const o = await askGemini('ตอบ JSON เท่านั้น: {"ok":true}', true, {}); return !!o; } catch { return false; } }
 async function resumeNow(manual = false) {
   if (S.phase !== "paused") return false;
   if (!manual && !(await probeAI())) { S.pause.nextTryAt = Date.now() + RA.autoResumeMinutes * 60e3; await save(); await refreshStatus(); return false; }
-  S.phase = "running"; S.pause = null; await save();
+  S.phase = "running"; S.pause = null; S.activity = { label: "กำลังทำงานต่อ", detail: "กลับมาวิเคราะห์จากจุดเดิม โดยคงข้อมูลที่ทำเสร็จแล้วไว้", at: Date.now() }; await save();
   await refreshStatus();
   worker();
   return true;
 }
 async function finish() {
-  S.phase = "finishing"; await save();
+  S.phase = "finishing"; S.activity = { label: "กำลังตรวจสอบและสรุปผล", detail: "ตรวจสอบบัญชีค่าเงินและข้อมูลประกอบ ก่อนคืนสิทธิ์การใช้งานทั้งหมด", at: Date.now() }; await save();
+  await refreshStatus(null, { force: false });
   const guild = await getGuild();
   try { await gold.syncGold(true); await q("update gold_state set premium=0").catch(() => {}); } catch (e) { console.error("[reanalysis] ทอง:", e.message); }
   try { await deps.reconcile?.(); } catch (e) { console.error("[reanalysis] ตรวจบัญชีอัตรา:", e.message); }
@@ -448,10 +495,12 @@ async function begin(resume = false) {
     if (!resume) {
       S.phase = "running"; S.stage = "prep"; S.startedAt = Date.now(); S.tag = new Date().toISOString().slice(0, 10).replace(/-/g, "") + String(S.startedAt % 100000).padStart(5, "0");
       S.bucketHours = Math.min(RA.maxBucketHours, Math.max(1, S.bucketHours || RA.bucketHours)); S.stats = {}; await save();
+      S.activity = { label: "กำลังเริ่มการวิเคราะห์ใหม่", detail: "ล็อกห้องสนทนาและเตรียมสำรองข้อมูลเดิม", at: Date.now() };
       console.log("[reanalysis] เริ่มกระบวนการ", S.tag);
       await refreshStatus();
     }
     if (!S.locked) await lockTyping(guild);
+    await setActivity("กำลังสำรองข้อมูลเดิม", "เก็บข้อมูลก่อนหน้าไว้เพื่อให้ย้อนกลับได้ หากจำเป็น");
     try { await deps.flush?.(); } catch { /* ข้าม */ }
     for (let k = 0; k < 120 && deps.isAnalysisRunning?.(); k++) await pace(5000);       // รอรอบวิเคราะห์ที่ค้างให้จบ
     if (!S.cutoffMs) { S.cutoffMs = Date.now(); S.stage = "archive"; await save(); }
@@ -473,11 +522,12 @@ async function begin(resume = false) {
       S.baselined = true; await save();
     }
     if (S.firstMs == null) {
+      await setActivity("กำลังหาข้อความแรกของประวัติ", "ตรวจหาจุดเริ่มต้นจากทุกห้องที่บอตได้รับอนุญาตให้อ่าน");
       const first = await new Merger(await deps.sources(guild), "0").firstId();
       S.firstMs = first ? Math.floor(idToMs(first) / HOUR) * HOUR : S.cutoffMs;
       S.cursorMs = S.firstMs;
     }
-    S.stage = "replay"; await save(); await refreshStatus();
+    S.stage = "replay"; S.activity = { label: "พร้อมวิเคราะห์ประวัติย้อนหลัง", detail: "เริ่มจากข้อความแรกและคำนวณตามลำดับเวลา", at: Date.now() }; await save(); await refreshStatus();
   } finally { starting = false; }
   worker();
 }
@@ -490,6 +540,7 @@ export async function tick() {
       if (Date.now() >= S.scheduledAt) return await begin();
       return await sendNotices();
     }
+    if (S.phase === "running" && working) { await refreshStatus(null, { force: false }); return; }
     if (S.phase === "running" && !working && !starting) {                           // บอทเพิ่งรีสตาร์ทระหว่างทำ: ทำต่อจากขั้นเดิม
       if (S.stage === "replay") { if (!S.locked) await lockTyping(await getGuild()); return worker(); }
       return await begin(true).catch(e => console.error("[reanalysis] ทำต่อ:", e.message));
@@ -530,24 +581,49 @@ async function renderStatus() {
 async function statusEmbed() {
   await load();
   const pg = progress(), st = S.stats || {};
-  const phaseTh = { idle: "ไม่ได้ทำงาน", scheduled: "นัดไว้ รอเริ่ม", running: "กำลังวิเคราะห์", paused: "หยุดพักชั่วคราว", finishing: "กำลังปิดงาน" }[S.phase] || S.phase;
+  const phaseTh = { idle: "ยังไม่มีงานที่กำลังทำ", scheduled: "เตรียมเริ่มตามเวลานัด", running: "กำลังทำงาน", paused: "พักชั่วคราว", finishing: "กำลังสรุปผล" }[S.phase] || S.phase;
   const last = JSON.parse((await getMeta("ra_last")) || "null"), ex = [...await getExempt()].map(id => `<#${id}>`).join(" ") || "ไม่มี";
-  const e = new EmbedBuilder().setColor(S.phase === "idle" ? COL.blue : S.phase === "paused" ? COL.gold : COL.down).setTitle(`วิเคราะห์ใหม่ทั้งระบบ · ${phaseTh}`).setFooter(foot());
+  const color = S.phase === "paused" ? COL.gold : S.phase === "finishing" ? COL.up : COL.blue;
+  const e = new EmbedBuilder().setColor(color).setTitle(`สถานะการวิเคราะห์ย้อนหลัง · ${phaseTh}`).setFooter(foot()).setTimestamp();
   const lines = [];
-  if (S.phase === "scheduled") lines.push(`เริ่ม ${timeTag(S.scheduledAt)}`);
+  if (S.phase === "scheduled") lines.push(`**กำหนดเริ่ม:** ${timeTag(S.scheduledAt)}`);
   if (isBusy()) {
-    lines.push(`การพิมพ์: ${S.locked ? `**ล็อกอยู่ต่อเนื่องจนจบกระบวนการ** (ยศ ${RA.roleName})` : "ปลดล็อกอยู่"} · รอบละ ${S.bucketHours} ชั่วโมง`);
-    if (pg.known) lines.push(`ความคืบหน้า **${pg.pct}%** · วิเคราะห์ถึง <t:${Math.floor(S.cursorMs / 1000)}:D> จาก <t:${Math.floor(S.firstMs / 1000)}:D> ถึง <t:${Math.floor(S.cutoffMs / 1000)}:D>`);
-    lines.push(`อ่าน ${(st.seen || 0).toLocaleString("en-US")} ข้อความ · ใช้ ${(st.kept || 0).toLocaleString("en-US")} · รอบที่ใช้ AI ${st.analyzed || 0} · รอบว่าง ${st.empty || 0}`);
-    const dr = Object.entries(st.dropped || {}).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, v]) => `${k} ${v}`).join(" · "); if (dr) lines.push(`คัดออก: ${dr}`);
-    if (S.pause) lines.push(`หยุดพัก: ${S.pause.reason}${S.pause.nextTryAt ? `\nลองทำต่อ ${timeTag(S.pause.nextTryAt)}` : "\nรอผู้ดูแลระบบสั่ง /reanalyze resume"}`);
-  } else if (S.phase === "idle" && last) lines.push(`ครั้งล่าสุดเสร็จ <t:${Math.floor(last.finishedAt / 1000)}:R> · อ่าน ${(last.stats?.seen || 0).toLocaleString("en-US")} ข้อความ`);
-  else if (S.phase === "idle") lines.push("ยังไม่เคยวิเคราะห์ใหม่ทั้งระบบ");
-  if (isBusy()) {
-    const ai = aiReport();
-    if (ai.length) lines.push("AI (ช่วยกันรับงาน): " + ai.map(p => `${p.name.split("/").pop()} ×${p.uses}${p.left ? ` (พัก ${p.left} วิ)` : ""}${p.cap ? ` (รับคำสั่งไม่เกิน ~${p.cap} ตัวอักษร)` : ""}`).join(" · ").slice(0, 600));
-  }
-  lines.push(`ห้องที่ยกเว้น: ${ex}`);
+    if (pg.known) {
+      const filled = Math.max(0, Math.min(16, Math.round(pg.pct / 100 * 16)));
+      lines.push(`**ความคืบหน้าโดยรวม**  ${pg.pct}%  \`${"■".repeat(filled)}${"□".repeat(16 - filled)}\``);
+      lines.push(`ช่วงประวัติ: ${dateTag(S.firstMs)} ถึง ${dateTag(S.cutoffMs)} · ทำถึง ${dateTag(S.cursorMs)}`);
+    }
+    lines.push(`**การพิมพ์:** ${S.locked ? `ล็อกต่อเนื่องจนจบกระบวนการ (${RA.roleName})` : "ยังไม่ได้ล็อก"} · แบ่งทำครั้งละ ${S.bucketHours} ชั่วโมง`);
+    if (S.startedAt) lines.push(`เริ่มทำงาน <t:${Math.floor(S.startedAt / 1000)}:R>`);
+    const act = S.activity || { label: S.phase === "paused" ? "พักการวิเคราะห์" : "กำลังดำเนินการ", detail: "กำลังประมวลผลข้อมูล" };
+    lines.push(`\n**ตอนนี้:** ${act.label}`);
+    if (act.detail) lines.push(act.detail);
+    if (act.at) lines.push(`อัปเดตล่าสุด <t:${Math.floor(act.at / 1000)}:R>`);
+    if (S.currentBucket) {
+      const cb = S.currentBucket;
+      lines.push(`ช่วงที่กำลังทำ: ${dateTag(cb.startMs)} – ${dateTag(cb.endMs)}${cb.events != null ? ` · ${cb.events.toLocaleString("en-US")} ข้อความ` : " · กำลังรวบรวมข้อความ"}${cb.parts ? ` · ชุดที่ ${cb.part}/${cb.parts}` : ""}`);
+    }
+    e.addFields(
+      { name: "งานที่เสร็จแล้ว", value: `อ่านพบ **${(st.seen || 0).toLocaleString("en-US")}** ข้อความ · นำไปวิเคราะห์ **${(st.kept || 0).toLocaleString("en-US")}** ข้อความ\nประมวลผลแล้ว **${st.analyzed || 0}** ชุด · ช่วงเวลาที่เสร็จ **${st.buckets || 0}** · ประเด็นที่พบ **${st.issues || 0}**`, inline: false },
+      { name: "AI ที่ช่วยกันทำงาน", value: (() => {
+        const ai = aiReport();
+        if (!ai.length) return "ยังไม่พบโมเดลที่พร้อมใช้งาน";
+        return ai.map(p => {
+          const state = p.active ? "กำลังตอบ" : p.left ? `พักอีก ${formatWait(p.left)}` : p.uses ? "พร้อมรับงาน" : "ยังไม่ได้รับงาน";
+          const use = p.uses ? ` · รับงานสำเร็จ ${p.uses} ครั้ง` : "";
+          return `• **${aiLabel(p.name)}** — ${state}${use}`;
+        }).join("\n").slice(0, 1000);
+      })(), inline: false },
+    );
+    const dr = Object.entries(st.dropped || {}).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${k} ${v.toLocaleString("en-US")}`).join(" · ");
+    if (dr) e.addFields({ name: "ข้อความที่ไม่นำมาวิเคราะห์", value: dr.slice(0, 1000), inline: false });
+    if (S.pause) lines.push(`\n**เหตุผลที่พัก:** ${S.pause.reason}${S.pause.nextTryAt ? `\nลองทำต่อ ${timeTag(S.pause.nextTryAt)}` : "\nรอผู้ดูแลระบบสั่ง /reanalyze resume"}`);
+    if (S.lastError && S.phase !== "paused") lines.push(`\nหมายเหตุล่าสุด: ${S.lastError}`);
+    e.addFields({ name: "ห้องที่ยังเปิดให้พิมพ์", value: ex, inline: false });
+  } else if (S.phase === "idle" && last) {
+    lines.push(`ครั้งล่าสุดเสร็จ <t:${Math.floor(last.finishedAt / 1000)}:R> · อ่าน ${(last.stats?.seen || 0).toLocaleString("en-US")} ข้อความ · นำไปวิเคราะห์ ${(last.stats?.kept || 0).toLocaleString("en-US")} ข้อความ`);
+  } else if (S.phase === "idle") lines.push("ยังไม่เคยวิเคราะห์ใหม่ทั้งระบบ");
+  lines.push("ดูรายละเอียดได้ด้วยคำสั่ง /reanalyze status");
   return e.setDescription(lines.join("\n"));
 }
 

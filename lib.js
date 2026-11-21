@@ -233,14 +233,14 @@ const cooldown = new Map();                       // ชื่อตัวให
 //  spread = สลับเริ่มต้นวนไปทุกตัวที่พร้อม (ตัวสำรองช่วยรับงานตลอด โควตาของแต่ละตัวลดลง ทำงานต่อเนื่องได้นานขึ้น)
 //  waitMs = ถ้าทุกตัวพักจาก rate limit พร้อมกัน ให้รอตัวที่กลับมาก่อน (ไม่เกินเวลานี้) แทนการล้มเหลวทันที
 const aiMode = { spread: /^(1|true)$/i.test(String(E.AI_SPREAD || "")), waitMs: Number(E.AI_WAIT_MS) || 0 };
-const aiUse = new Map(); let aiRR = 0;
+const aiUse = new Map(), aiLastAt = new Map(); let aiRR = 0;
 // ขนาดคำสั่งที่แต่ละตัวรับได้ (เรียนรู้จาก HTTP 413 "Request too large ... tokens per minute"): คำสั่งที่ใหญ่เกินจะไม่ถูกส่งไปตัวนั้นซ้ำๆ (ไม่ใช่เรื่องโควตาหมดชั่วคราว) ลองใหม่อีกครั้งหลัง 30 นาที
 const sizeCap = new Map();
 const sizeOk = (p, len) => { const c = sizeCap.get(p.name); return !c || c.until <= Date.now() || len <= c.chars; };
 export const setAiMode = patch => Object.assign(aiMode, patch);
-export const aiReport = () => providers().map(p => ({ name: p.name, left: Math.max(0, Math.ceil(((cooldown.get(p.name) || 0) - Date.now()) / 1000)), uses: aiUse.get(p.name) || 0, cap: (sizeCap.get(p.name)?.until > Date.now() ? sizeCap.get(p.name).chars : null) }));
+export const aiReport = () => providers().map(p => ({ name: p.name, left: Math.max(0, Math.ceil(((cooldown.get(p.name) || 0) - Date.now()) / 1000)), uses: aiUse.get(p.name) || 0, lastAt: aiLastAt.get(p.name) || 0, active: aiState.active === p.name, cap: (sizeCap.get(p.name)?.until > Date.now() ? sizeCap.get(p.name).chars : null) }));
 export const _cooldown = cooldown, _sizeCap = sizeCap;
-export const aiState = { last: null, lastAt: 0, failures: [] };
+export const aiState = { last: null, lastAt: 0, active: null, activeSince: 0, failures: [] };
 
 // แยก JSON object/array ตัวแรกจากคำตอบที่มี Markdown fence หรือข้อความเกริ่นนำ
 function parseJSON(raw) {
@@ -356,14 +356,20 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
   for (const p of order) {
     for (let t = 0; t < 2; t++) {
       try {
+        // เก็บชื่อโมเดลที่กำลังตอบอยู่ เพื่อให้รายงานสถานะบอกได้ว่าขณะนี้งานอยู่กับใคร
+        const invoke = async jsonMode => {
+          aiState.active = p.name; aiState.activeSince = now();
+          try { return await p.call(prompt, jsonMode, !!opts.deep); }
+          finally { if (aiState.active === p.name) { aiState.active = null; aiState.activeSince = 0; } }
+        };
         let raw;
         try {
-          raw = await p.call(prompt, json, !!opts.deep);
+          raw = await invoke(json);
         } catch (e) {
           // GPT-OSS บางรอบปฏิเสธการบังคับ JSON mode; ให้ลองข้อความปกติที่ยังมีคำสั่ง JSON ใน prompt
           if (json && e.status === 400 && /json|validat|failed_generation/i.test(e.message)) {
             errs.push(`${p.name}: JSON mode rejected, retrying without response_format`);
-            raw = await p.call(prompt, false, !!opts.deep);
+            raw = await invoke(false);
           } else throw e;
         }
         if (!raw) throw new Error("ไม่พบข้อความตอบกลับ");
@@ -372,12 +378,12 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
         catch (parseErr) {
           if (!json) throw parseErr;
           // หาก JSON mode ส่งโครงสร้างไม่ครบ ให้ขอคำตอบใหม่แบบ plain output หนึ่งครั้ง
-          const raw2 = await p.call(prompt, false, !!opts.deep);
+          const raw2 = await invoke(false);
           if (!raw2) throw parseErr;
           out = parseJSON(raw2);
         }
         if (aiState.last && aiState.last !== p.name && !(opts.spread ?? aiMode.spread)) console.log(`AI: ใช้ ${p.name} (ตัวก่อนหน้า ${aiState.last} ใช้ไม่ได้)`);
-        aiState.last = p.name; aiState.lastAt = now(); aiState.failures = []; aiUse.set(p.name, (aiUse.get(p.name) || 0) + 1);
+        aiState.last = p.name; aiState.lastAt = now(); aiState.failures = []; aiUse.set(p.name, (aiUse.get(p.name) || 0) + 1); aiLastAt.set(p.name, now());
         return out;
       } catch (e) {
         errs.push(`${p.name}: ${String(e.message).slice(0, 180)}`);

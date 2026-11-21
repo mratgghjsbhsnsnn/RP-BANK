@@ -237,13 +237,17 @@ function hasCompletedEvidence(issue) {
 
 // ขั้นที่ 2: คณะผู้วิเคราะห์ 10 บทบาทประเมินทีละกลุ่มประเด็น (โหมดคิดลึก) ล้มเหลวได้โดยไม่ทำให้รอบล่ม (ระบบใช้ผลสกัดประเด็นและกฎในโค้ดแทน)
 let replayStrict = false;                                         // เปิดเฉพาะระหว่างวิเคราะห์ใหม่ทั้งระบบ
-async function runPanel(issues, world, overview) {
+async function replayProgress(run, label, detail) {
+  if (run?.replay && typeof run.replay.onProgress === "function") await run.replay.onProgress({ label, detail });
+}
+async function runPanel(issues, world, overview, onProgress = null) {
   const knownCodes = new Set(String(overview || "").split(/\s+/).map(v => v.split(":")[0].toUpperCase()).filter(v => /^[A-Z0-9]{2,8}$/.test(v)));
   let called = false;
   for (let k = 0; k < issues.length; k += 8) {
     const chunk = issues.slice(k, k + 8);
     try {
-      if (called) await sleep(7000);
+      if (onProgress) await onProgress("คณะผู้วิเคราะห์กำลังทบทวน", `กำลังพิจารณาประเด็นชุด ${Math.floor(k / 8) + 1}/${Math.ceil(issues.length / 8)} · ${chunk.length} ประเด็น`);
+      if (called) await sleep(replayStrict ? 1200 : 7000);  // ระหว่างย้อนหลังใช้จังหวะสั้นลง; การพักเมื่อชนโควตายังจัดการโดยตัวเลือก AI เอง
       called = true;
       const o = await askGemini(promptPanel(world, chunk.map(({ src_msgs, panel, ...r }) => r), overview), true, { deep: true });
       for (const p of Array.isArray(o.issues) ? o.issues : []) {
@@ -292,6 +296,7 @@ ${lines.join("\n")}`).slice(0, 800);
 
 async function processRun(run) {
   console.log(`[analysis] เริ่มรอบที่ ${run.id} (${run.key || ""})`);
+  if (run.replay) await replayProgress(run, "กำลังเตรียมรอบวิเคราะห์", `เตรียมข้อมูล ${run.mem?.events?.length || 0} ข้อความ และรายการสกุลเงินที่เกี่ยวข้อง`);
   const all = (await q("select code,name,country,rate,locked,coalesce(kind,'rp') as kind,created_at from currencies order by code"))
     .filter(c => !run.replay || !c.created_at || Date.parse(String(c.created_at).replace(" ", "T") + "Z") <= run.replay.atMs);   // ย้อนหลัง: เฉพาะสกุลเงินที่มีอยู่แล้ว ณ เวลานั้น
   const done = new Set((await q("select code from analysis_log where run_id=?", [run.id])).map(r => r.code));
@@ -313,11 +318,13 @@ async function processRun(run) {
     world = worldSituationFromIssues(issues) || run.world || world;
   }
   else {
+    await replayProgress(run, "กำลังรวบรวมและคัดกรองข้อมูล", "จัดกลุ่มข้อความจากผู้เล่น บันทึกสถานการณ์ และปฏิกิริยาที่เกี่ยวข้อง");
     const reps = await loadReps(), inp0 = await filterInput(await collect(run, reps));   // คัดกรองคุยเล่นก่อนสกัดประเด็น
     // ประเมินการสวมบทบาทแก้สถานการณ์หลังเหตุการณ์ ข้อความที่ใช้แล้วถูกตัดออกจากข่าว (ใช้ครั้งเดียว)
     const rem = await assessRemedies(inp0.kept), inp = rem.used.size ? { ...inp0, ...rebuild(inp0, rem.used) } : inp0;
     counts = { ...inp0.count, remedies: rem.results };
     if (inp.story || inp.react) {
+      await replayProgress(run, "กำลังสกัดประเด็นสำคัญ", `ข้อความที่ผ่านการคัดกรอง ${inp.kept?.length || 0} ข้อความ · ส่งเข้าขั้นวิเคราะห์เนื้อหา`);
       const catalog = [...all.filter(c => !c.locked && c.kind === "rp" && c.code !== "USD").map(c => `${c.country}=${c.code}`), ...(await union.unionCatalog())].join(", ");
       const prev = JSON.parse((await getMeta("issues_ongoing")) || "[]");
       const o = await askGemini(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react), true, { deep: true });
@@ -337,7 +344,8 @@ async function processRun(run) {
         parties: (Array.isArray(s.parties) ? s.parties : []).map(a => String(a).toUpperCase()).slice(0, 8),
         accepted_by: (Array.isArray(s.accepted_by) ? s.accepted_by : []).map(a => String(a).toUpperCase()).slice(0, 8),
         proposer: s.proposer ? String(s.proposer).toUpperCase() : undefined }));
-      if (issues.length) { await sleep(2000); issues = await runPanel(issues, String(o.summary || world), overview); }        // ขั้นคณะผู้วิเคราะห์
+      if (issues.length) { await sleep(replayStrict ? 500 : 2000); issues = await runPanel(issues, String(o.summary || world), overview,
+        replayStrict ? (label, detail) => replayProgress(run, label, detail) : null); }        // ขั้นคณะผู้วิเคราะห์: คงจำนวนขั้นและบทบาทเดิมครบถ้วน
       console.log(`[analysis] รอบ ${run.id}: สกัดและประเมินประเด็นได้ ${issues.length} ประเด็น${issues.length ? " · " + issues.slice(0, 6).map(s => `#${s.i} ${String(s.headline || "").slice(0, 40)} [${s.realization}]`).join(" | ") : ""}`);
       if (!run.replay) issues = await coop.processIssues(run, issues);   // ความร่วมมือที่อีกฝ่ายยังไม่ตอบรับ: ยังไม่มีผล ส่งข้อเสนอให้ตอบรับก่อน (ไม่ส่งข้อเสนอซ้ำตอนวิเคราะห์ย้อนหลัง)
       { // แรงกดดันตกค้าง: สร้างจากเหตุการณ์ที่เกิดแล้ว และลดลงเมื่อประเทศลงมือแก้ไขจริง (ทำงานเบื้องหลัง ไม่แจ้งผล)
@@ -354,13 +362,15 @@ async function processRun(run) {
   const bubbles = await pressure.reviewBubbles(run);                  // เพดานฟองสบู่: ทบทวนด้วยคณะวิเคราะห์ ต้องมีเหตุผลและความเชื่อมั่นสูงจึงแตก
   const PM = await pressure.activeMap();
   let aiFallbackBatches = 0;
+  if (run.replay) await replayProgress(run, "กำลังประเมินผลต่อค่าเงิน", `เตรียมประเมิน ${todo.length} สกุลเงินที่เข้าเกณฑ์ โดยใช้ผลวิเคราะห์ข่าวชุดเดียวกัน`);
   for (let k = 0; k < todo.length; k += 8) {
     const slice = todo.slice(k, k + 8), codes = new Set(slice.map(c => c.code));
+    if (run.replay) await replayProgress(run, "กำลังคำนวณผลกระทบต่อค่าเงิน", `ประเมินสกุลเงินลำดับ ${k + 1}–${Math.min(k + slice.length, todo.length)} จาก ${todo.length} สกุลเงิน`);
     const rel = issues.filter(s => !(s.affected || []).length || [...(s.affected || []), ...(s.related || [])].some(a => codes.has(String(a).toUpperCase())));
     try {
       let out = [];
       if (rel.length) {
-        if (ai) await sleep(7000);
+        if (ai) await sleep(replayStrict ? 1200 : 7000);  // ใช้จังหวะสั้นลงเฉพาะงานย้อนหลัง; ระบบปกติไม่เปลี่ยน
         ai = true;
         const relP = rel.map(s => ({ ...s, panel: s.panel ? { direct: s.panel.direct, spillover: s.panel.spill, horizon: s.panel.hz, red_team: s.panel.rt } : undefined }));
         try {
@@ -401,7 +411,9 @@ async function processRun(run) {
   }
   console.log(`[analysis] รอบ ${run.id}: ประมวลผลสกุลเงิน ${todo.length} สกุล · AI สำรองจากกฎข่าว ${aiFallbackBatches} ชุด · ล้มเหลวจริง ${failed} ชุด`);
   await pressure.endRound(run, pressureRelief);                       // นับรอบที่ยังไม่มีการแก้ไข (ใช้กับเพดานฟองสบู่)
+  if (run.replay) await replayProgress(run, "กำลังประเมินผลต่อสหภาพ", "ตรวจสอบผลกระทบต่อสกุลเงินของกลุ่มและสรุปผลตามเวลาเดิม");
   { const U = await union.analyzeUnions(run, { issues, world, done }); failed += U.failed; }
+  if (run.replay) await replayProgress(run, "กำลังบันทึกผลการวิเคราะห์", "จัดเก็บผลและปรับประวัติให้ตรงกับช่วงเวลาที่กำลังย้อนวิเคราะห์");
   if (run.replay) await phases.collapseRun(run.id, sq(run.replay.at));   // ย้อนหลัง: ใช้ผลทันที ลงเวลาในอดีต
   else await phases.tick();                                                // เฟสแรกของทุกสกุลมีผลทันที เฟสถัดไปทยอยตามเวลา   // สกุลเงินรวม: วิเคราะห์หลังสกุลเงินปกติ เพื่อใช้ผลของประเทศสมาชิกในรอบเดียวกัน
   if (!failed && !run.replay) {
@@ -446,14 +458,14 @@ async function processRun(run) {
 }
 
 // หนึ่งรอบของการวิเคราะห์ย้อนหลัง: ใช้ processRun ตัวเดียวกับระบบจริง (มาตรฐานเดียวกัน) แต่ข้อความมาจากหน่วยความจำและไม่มีผลข้างเคียง (DM/เสนอความร่วมมือ/ทองคำ)
-async function replayRound({ key, at, atMs, events, rx }) {
+async function replayRound({ key, at, atMs, events, rx, onProgress }) {
   if (running) throw new Error("ระบบกำลังวิเคราะห์อยู่");
   running = true; replayStrict = true;
   try {
     await q("insert or ignore into analysis_runs (key,kind,to_id) values (?,?,0)", [key, "replay"]);
     const run = (await q("select * from analysis_runs where key=?", [key]))[0];
     if (["done", "rolledback"].includes(run.status)) return { skipped: true };
-    run.mem = { events, rx }; run.replay = { at, atMs };
+    run.mem = { events, rx }; run.replay = { at, atMs, onProgress };
     const r = await processRun(run);
     await q("update analysis_runs set started_at=?, finished_at=? where id=?", [at, at, run.id]);
     return r;
