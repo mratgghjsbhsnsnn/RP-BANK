@@ -7,7 +7,7 @@
 //   - ไม่ประกาศ ไม่ส่งข่าว ไม่แจ้งเจ้าของหรือผู้เล่น แจ้งเฉพาะผู้ดูแลที่สั่ง
 //   - สกุลเงินละ 1 ครั้งต่อเดือน (นับตามเวลาไทย) ตรวจกี่สกุลต่อวันก็ได้ การยืนยันที่ไม่สำเร็จหรือถูกยกเลิกจะคืนสิทธิ์
 //   - AI ทำงาน 2 ขั้น: ปรับผลรายเหตุการณ์ให้สมจริง แล้ววิเคราะห์ภาพรวมเศรษฐกิจ/ค่าเงินทั้งระบบ
-//   - ไม่มีเพดานเปอร์เซ็นต์ตายตัว แต่ผลสุดท้ายต้องไม่ต่ำกว่าอัตราตั้งต้นของสกุลเงิน
+//   - ประเมินจากปัจจัยพื้นฐานโดยไม่ยึดอัตราตั้งต้นเป็นราคาขั้นต่ำ และจำกัดแรงกระแทกต่อรอบ
 //   - ค่าเริ่มต้นคือไม่ยอมรับ: รอบที่ไม่มีหลักฐานการลงมือทำถูกย้อน 85% ประกาศที่ยังไม่ทำจริงย้อน 50%
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
 import { q, getMeta, setMeta, dm, askGemini, rowSQL, sleep, COL, foot, ADMIN, eph, fmt, sgn, TZN } from "./lib.js";
@@ -123,12 +123,13 @@ ${JSON.stringify(normalized)}
 
 ข้อกำหนดการตัดสิน:
 - กำหนด adjustment_pct เป็นการปรับสุทธิจากอัตราปัจจุบัน ไม่ใช่คะแนนความรุนแรงของเรื่องเล่า
-- ใช้ raw correction เป็นขอบเขตทิศทาง: เลือกได้ตั้งแต่ 0 ถึง raw correction เท่านั้น ห้ามแก้แรงกว่าผลที่ขั้นแรกคำนวณรองรับ
-- หากหลักฐานไม่พอ ให้เลือกปรับเพียงบางส่วนหรือ 0 ไม่ใช่เดาตัวเลข
-- ห้ามใช้เพดานเปอร์เซ็นต์ตายตัวเพื่อบังคับให้ผลเล็กหรือใหญ่
-- ห้ามทำให้อัตราใหม่ต่ำกว่าอัตราตั้งต้น ${cur.initial_rate} USD เด็ดขาด หากการปรับเต็มจำนวนจะต่ำกว่า ให้คำนวณเฉพาะส่วนที่พากลับมาเท่ากับอัตราตั้งต้น
-- ไม่ต้องพยายามทำให้อัตรากลับไปเท่าค่าตั้งต้น หากปัจจัยพื้นฐานรองรับมูลค่าที่สูงกว่า
-- ถ้าค่าเงินปัจจุบันต่ำกว่าอัตราตั้งต้นอยู่แล้ว ห้ามปรับลงอีก
+- ห้ามใช้ raw correction เป็นเพดานหรือบังคับทิศทางของคำตอบ เพราะเป็นเพียงการทบทวนผลย้อนหลัง ไม่ใช่มูลค่าพื้นฐานของค่าเงิน
+- ตัดสินทิศทางขึ้น/ลง/คงเดิมจากปัจจัยเศรษฐกิจปัจจุบันและหลักฐานทั้งหมดอย่างอิสระ
+- อย่าถือว่าอัตราตั้งต้นเมื่อสร้างเป็นราคาพื้นฐานหรือราคาขั้นต่ำ เพราะเศรษฐกิจเปลี่ยนแปลงได้จริง
+- ไม่บังคับให้ค่าเงินกลับไปเท่าค่าตั้งต้น และไม่ลงโทษค่าเงินเพียงเพราะแข็งค่าขึ้น
+- หากข้อมูลสำคัญขาดหาย ขัดแย้ง หรือความเชื่อมั่นต่ำ ให้ปรับน้อยหรือคงเดิม พร้อมระบุข้อมูลที่ขาด
+- ให้ adjustment_pct เป็นการเปลี่ยนแปลงสุทธิจากอัตราปัจจุบัน โดยคำนึงถึงเสถียรภาพและความเสี่ยงของการปรับ
+- พิจารณาว่าตลาดรับรู้ปัจจัยนั้นไปแล้วหรือไม่ เพื่อป้องกันการนับผลซ้ำ
 - สรุปเหตุผลที่ตรวจสอบได้ ไม่เปิดเผยสูตรภายในหรือกล่าวอ้างว่าเป็นการประเมินจริงของหน่วยงานใด
 
 ตอบ JSON เท่านั้น:
@@ -206,16 +207,17 @@ export async function prepare(code, days, adminId) {
     const finalAI = await askGemini(holisticPrompt(cur, economy, events, normalizedRows, rawCorrectionPct), true, { deep: true });
     let requested = Number(finalAI?.adjustment_pct);
     if (!Number.isFinite(requested)) throw new Error("AI ขั้นที่ 2 ไม่ส่งค่าปรับสุทธิที่ถูกต้อง จึงยกเลิกโดยไม่เปลี่ยนค่าเงิน");
-    // บังคับให้ผลสุดท้ายอยู่ระหว่าง 0 กับผลที่ขั้นแรกคำนวณรองรับ ป้องกัน AI ขยายผลเกินข้อมูล
-    if (rawCorrectionPct >= 0) requested = Math.max(0, Math.min(rawCorrectionPct, requested));
-    else requested = Math.min(0, Math.max(rawCorrectionPct, requested));
-
-    // กติกาพื้นฐานเพียงข้อเดียวของการรีเช็ค: ห้ามต่ำกว่าอัตราตั้งต้นเมื่อสร้างสกุลเงิน
-    const floorRate = Math.max(Number(cur.initial_rate) || Number(cur.rate), 0.0000000001);
-    const floorPct = (floorRate / Number(cur.rate) - 1) * 100;
-    let ch = +Math.max(requested, floorPct).toFixed(4);
-    // หากต่ำกว่าค่าตั้งต้นอยู่ก่อนแล้ว ให้คืนขึ้นสู่พื้นฐาน ไม่ปล่อยให้เกณฑ์การเคลื่อนไหวเล็กน้อยลบล้าง floor
-    if (Math.abs(ch) < RC.minMovePct && Number(cur.rate) >= floorRate) ch = 0;
+    // ประเมินอิสระจาก raw correction: ค่านี้เป็นเพียงหลักฐานย้อนหลัง ไม่ใช่เพดานการปรับ
+    // จำกัดการเปลี่ยนแปลงสุทธิไม่เกิน 25% ต่อรอบเพื่อป้องกันแรงกระแทก; การแก้ไขส่วนที่เหลือประเมินใหม่ในรอบถัดไป
+    const maxMove = Number(RC.maxMovePct) || 25;
+    requested = Math.max(-maxMove, Math.min(maxMove, requested));
+    const confidence = Math.max(0, Math.min(1, Number(finalAI.confidence) || 0));
+    // ความเชื่อมั่นต่ำหรือมีข้อมูลไม่พอ: ไม่สร้างตัวเลขปรับจากการคาดเดา
+    if (confidence < RC.minConfidence) requested = 0;
+    const minRate = 1e-10;
+    let ch = +requested.toFixed(4);
+    if (Number(cur.rate) * (1 + ch / 100) < minRate) ch = +((minRate / Number(cur.rate) - 1) * 100).toFixed(4);
+    if (Math.abs(ch) < RC.minMovePct) ch = 0;
 
     const count = {
       adjusted: normalizedRows.filter(x => Math.abs(x.adjusted_change_pct - x.original_change_pct) > 0.001).length,
@@ -231,8 +233,8 @@ export async function prepare(code, days, adminId) {
     })).sort((a,b)=>Math.abs(b.effect_pct)-Math.abs(a.effect_pct)).slice(0,12);
 
     const proposal = { code, name: cur.name, days, month: mk, total, checked: items.length, count, rate: cur.rate,
-      initialRate: floorRate, ch, raw: +rawCorrectionPct.toFixed(4), aiRequested: +Number(finalAI.adjustment_pct).toFixed(4),
-      reason, summary: oneLine(finalAI.reason || "", 500), confidence: Math.max(0,Math.min(1,Number(finalAI.confidence)||0)),
+      initialRate: Number(cur.initial_rate) || Number(cur.rate), ch, raw: +rawCorrectionPct.toFixed(4), aiRequested: +Number(finalAI.adjustment_pct).toFixed(4),
+      reason, summary: oneLine(finalAI.reason || "", 500), confidence,
       riskFlags: Array.isArray(finalAI.risk_flags) ? finalAI.risk_flags.slice(0,6).map(x=>oneLine(x,80)) : [],
       factors: factorRows };
     await q("update currency_recheck set payload=? where id=?", [JSON.stringify(proposal), row.id]);
@@ -275,14 +277,16 @@ export async function confirm(id, adminId) {
       factors: p.factors || [],
       calc: { ai: p.raw, capped: p.ch, conf_mult: 1, floored: false, fb: false, cal: null, recheck: true },
     };
-    const floorRate = Math.max(Number(cur.initial_rate) || Number(cur.rate), 0.0000000001);
+    const minRate = 1e-10;
     const proposedRate = p.ch === 0 ? Number(cur.rate) : Number(cur.rate) * (1 + Number(p.ch) / 100);
-    const newRate = Math.max(floorRate, proposedRate);
+    const newRate = Math.max(minRate, proposedRate);
     const actualCh = (newRate / Number(cur.rate) - 1) * 100;
     d.ch = +actualCh.toFixed(4);
-    d.calc = { ai: p.raw, capped: d.ch, conf_mult: 1, floored: newRate !== proposedRate, fb: false, cal: null, recheck: true, initial_floor: floorRate };
+    d.calc = { ai: p.raw, capped: d.ch, conf_mult: 1, floored: newRate !== proposedRate, fb: false, cal: null, recheck: true, safety_min: minRate };
     written = true;
     await q(rowSQL(run.id, { code: cur.code }, d).join("\n"));
+    // เฟสของการปรับสมดุลใช้รอบตลาดเดียวกับ drift: ทุก 20 นาที ไม่เร่งซ้อนกับการเคลื่อนไหวปกติ
+    await q("update rate_phases set due_at=datetime('now','+' || ((n-1)*20) || ' minutes') where src=? and code=? and status='pending'", [`r:${run.id}`, cur.code]);
     await q("update currency_recheck set status='done', run_id=?, old_rate=?, new_rate=?, change_pct=? where id=?", [run.id, cur.rate, newRate, actualCh, id]);
     console.log(`[recheck] ${row.code} รอบ ${run.id}: ${cur.rate} → ${newRate} (${p.ch}%) · ตรวจ ${p.checked}/${p.total}`);
     return { ...p, ch: +actualCh.toFixed(4), oldRate: cur.rate, newRate, runId: run.id, mk: row.month };
@@ -303,6 +307,64 @@ export async function cancel(id, adminId) {
   return { code: row.code, month: row.month };
 }
 
+// ---------- รอบประเมินประจำเดือนอัตโนมัติ ----------
+// ต้องกำหนด RECHECK_ADMIN_ID เป็น Discord user ID สำหรับรับข้อเสนอส่วนตัว
+let monthlyRunning = false;
+export async function monthlyTick() {
+  if (monthlyRunning) return;
+  const localDate = new Date().toLocaleDateString("sv-SE", { timeZone: TZN });
+  const month = localDate.slice(0, 7);
+  let savedCursor = {};
+  try { savedCursor = JSON.parse((await getMeta("recheck_monthly_cursor")) || "{}"); } catch {}
+  // เริ่มรอบในวันที่ 1; หากเริ่มแล้วแต่ยังทำไม่ครบ ให้ทำต่อในวันถัดไปของเดือนเดียวกัน
+  if (!localDate.endsWith("-01") && savedCursor.month !== month) return;
+  const adminId = String(process.env.RECHECK_ADMIN_ID || "").trim();
+  if (!adminId) { console.error("[recheck] ตั้งค่า RECHECK_ADMIN_ID เพื่อส่งข้อเสนอประจำเดือนให้ผู้ดูแล"); return; }
+  if ((await getMeta("recheck_monthly_done")) === month) return;
+  monthlyRunning = true;
+  try {
+    await ensureTable();
+    let state = savedCursor;
+    if (state.month !== month) state = { month, index: 0 };
+    const currencies = await q("select code from currencies where coalesce(kind,'rp')='rp' and locked=0 and rate>0 and code!='USD' order by code");
+    while (state.index < currencies.length) {
+      const code = currencies[state.index].code;
+      const [existing] = await q("select id,status,payload from currency_recheck where code=? and month=?", [code, month]);
+      if (existing?.status === "pending" && existing.payload) {
+        const p = JSON.parse(existing.payload);
+        const buttons = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`rc:ok:${existing.id}`).setLabel("ยืนยันการปรับ").setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId(`rc:no:${existing.id}`).setLabel("ไม่ยืนยัน").setStyle(ButtonStyle.Danger));
+        const sent = await dm(adminId, { embeds: [proposalEmbed({ id: existing.id, ...p })], components: [buttons] }, true);
+        if (!sent) break;
+        state.index++; await setMeta("recheck_monthly_cursor", JSON.stringify(state)); break;
+      }
+      if (existing) { state.index++; await setMeta("recheck_monthly_cursor", JSON.stringify(state)); continue; }
+      if (await analysisBusy()) break;
+      try {
+        const p = await prepare(code, RC.defaultDays, adminId);
+        const buttons = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`rc:ok:${p.id}`).setLabel("ยืนยันการปรับ").setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId(`rc:no:${p.id}`).setLabel("ไม่ยืนยัน").setStyle(ButtonStyle.Danger));
+        const sent = await dm(adminId, { embeds: [proposalEmbed(p)], components: [buttons] }, true);
+        if (!sent) { await cancel(p.id, adminId).catch(() => {}); console.error(`[recheck] ส่งข้อเสนอ ${code} ไปยังผู้ดูแลไม่สำเร็จ`); break; }
+      } catch (e) {
+        if (/กำลังวิเคราะห์อยู่/.test(e.message)) break;
+        console.error(`[recheck] monthly ${code}:`, e.message);
+      }
+      state.index++;
+      await setMeta("recheck_monthly_cursor", JSON.stringify(state));
+      break; // ประมวลผลหนึ่งสกุลต่อ tick เพื่อลดภาระ AI และ D1
+    }
+    if (state.index >= currencies.length) {
+      await setMeta("recheck_monthly_done", month);
+      await setMeta("recheck_monthly_cursor", JSON.stringify({ month, index: 0 }));
+      await dm(adminId, { content: `การประเมินสมดุลประจำเดือน ${month} ครบทุกสกุลแล้ว ข้อเสนอที่ต้องอนุมัติอยู่ในข้อความส่วนตัวก่อนหน้า` }, true);
+    } else await setMeta("recheck_monthly_cursor", JSON.stringify(state));
+  } catch (e) { console.error("[recheck] monthlyTick:", e.message); }
+  finally { monthlyRunning = false; }
+}
+
 const proposalEmbed = p => new EmbedBuilder().setColor(p.ch < 0 ? COL.gold : COL.up)
   .setTitle(`ผลการตรวจเข้มข้น · ${p.code} (รอยืนยัน)`)
   .setDescription(`อัตรา **${fmt(p.rate)} → ${fmt(p.rate * (1 + p.ch / 100))} USD** (${sgn(p.ch)})\n` +
@@ -311,7 +373,7 @@ const proposalEmbed = p => new EmbedBuilder().setColor(p.ch < 0 ? COL.gold : COL
   .addFields(
     { name: "รายการที่ตรวจ", value: `${p.checked}/${p.total} รอบ · ปรับความเกินจริง ${p.count.adjusted} · คงผลบางส่วน ${p.count.retained} · ข้อมูลขั้นแรกไม่ครบ ${p.count.missing}` },
     { name: "การประเมินสองขั้น", value: "ขั้นที่ 1 ปรับผลรายเหตุการณ์ให้สมเหตุสมผล · ขั้นที่ 2 วิเคราะห์เศรษฐกิจและค่าเงินทั้งระบบ" },
-    { name: "อัตราขั้นต่ำ", value: `ห้ามต่ำกว่าอัตราตั้งต้น ${fmt(p.initialRate)} USD` },
+    { name: "ขอบเขตความปลอดภัย", value: `จำกัดการปรับไม่เกิน ${RC.maxMovePct}% ต่อรอบ · ไม่ยึดอัตราตั้งต้นเป็นพื้นราคา` },
     { name: "สรุป", value: oneLine(p.summary || p.reason, 1000) || "-" },
     { name: "อ้างอิง", value: `ช่วง ${p.days} วัน · เดือน ${p.month}` })
   .setFooter(foot());
@@ -321,7 +383,7 @@ const resultEmbed = r => new EmbedBuilder().setColor(r.ch < 0 ? COL.gold : COL.u
   .setDescription(`อัตรา **${fmt(r.oldRate)} → ${fmt(r.newRate)} USD** (${sgn(r.ch)})\n${r.ch === 0 ? "ไม่มีการปรับ เพราะผลที่ตรวจอยู่ในเกณฑ์ที่ยอมรับได้" : "ทยอยปรับเป็นเฟสตามระบบเดิม"}`)
   .addFields(
     { name: "รายการที่ตรวจ", value: `${r.checked}/${r.total} รอบ · ปรับความเกินจริง ${r.count.adjusted} · คงผลบางส่วน ${r.count.retained}` },
-    { name: "อัตราขั้นต่ำ", value: `อัตราตั้งต้น ${fmt(r.initialRate)} USD · ไม่ลดต่ำกว่าค่านี้` },
+    { name: "ขอบเขตความปลอดภัย", value: `ปรับเป็นระยะทุก 20 นาที · จำกัดความเสี่ยงต่อรอบตามเกณฑ์ระบบ` },
     { name: "สรุป", value: oneLine(r.summary || r.reason, 1000) || "-" },
     { name: "อ้างอิง", value: `รหัสรอบ ${r.runId} · ช่วง ${r.days} วัน · เดือน ${r.mk} (สกุลนี้ใช้สิทธิ์เดือนนี้แล้ว)` })
   .setFooter(foot());

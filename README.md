@@ -107,3 +107,8 @@ Migration ของ `support_tickets.ticket_type` และคอลัมน์
 ## รายงานการทดสอบ
 
 อ่านผลตรวจออฟไลน์และข้อจำกัดของรุ่นนี้ได้ที่ `TEST-REPORT-2.4.5.md` การทดสอบเชื่อมต่อ Discord, D1 และ AI Provider จริงต้องตรวจหลัง Deploy ด้วย Environment ของผู้ดูแล
+
+
+### Monthly currency stabilization (v3.2.1)
+
+Set `RECHECK_ADMIN_ID` to the Discord user ID that should privately receive monthly review proposals. On the first day of each month (Thailand time), the bot prepares one currency proposal per scheduler tick and sends it by DM. No exchange rate changes until that administrator confirms. If the DM cannot be delivered, the item remains pending and the scheduler pauses for administrator attention. Adjustments are capped at 25% per monthly review and applied in phases spaced 20 minutes apart. The initial creation rate is not treated as a permanent floor.

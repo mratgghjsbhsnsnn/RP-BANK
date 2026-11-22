@@ -1202,6 +1202,8 @@ setInterval(G(worldbank.tick), 30 * 60e3);                                    //
 setTimeout(G(worldbank.tick), 5 * 60e3);
 setInterval(G(drift.tick), drift.DRIFT_MIN * 60e3);                          // ความผันผวนระหว่างรอบ และการอ่อนตัวเมื่อเงียบนาน
 setTimeout(G(drift.tick), 3 * 60e3);                                         // ทยอยปรับค่าเงินตามเฟสทุกนาที
+setInterval(G(recheck.monthlyTick), 5 * 60e3);                         // ประเมินสมดุลทุกเดือน ส่งข้อเสนอส่วนตัวให้ Admin ยืนยัน
+setTimeout(G(recheck.monthlyTick), 60e3);                                    // ตรวจรอบเดือนเมื่อบอตเริ่มทำงาน
 phases.onApplied(async () => { feed.refreshBoard(); await admin.checkAlerts().catch(() => {}); });
 setInterval(G(gold.tickGold), 30 * 60e3);
 setTimeout(G(gold.tickGold), 120000);
