@@ -246,6 +246,21 @@ export const SCHEMA = [
      closed_at text,
      closed_by text
    );`,
+  // บันทึกการคัดกรองความเสี่ยงฟองสบู่ค่าเงิน (ทั้งการสุ่มตามธรรมชาติและคำสั่งผู้ดูแล)
+  `create table if not exists currency_bubble_events (
+     id integer primary key autoincrement,
+     code text not null,
+     trigger_type text not null,              -- natural | admin
+     risk_score real not null,
+     confidence real not null,
+     impact_pct real not null,
+     evidence text,
+     event_id integer,
+     status text default 'dispatching',       -- dispatching | sent | undelivered
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_bubble_code_date on currency_bubble_events(code, created_at);`,
+  `create index if not exists ix_bubble_created on currency_bubble_events(created_at);`,
   // เหตุการณ์ระดับโลก: หลายประเทศ (multi) / ทุกประเทศ (all)
   `create table if not exists world_events (
      id integer primary key autoincrement,
@@ -346,6 +361,7 @@ export const SCHEMA = [
 
 // คอลัมน์ใหม่ของตารางเดิม (เพิ่มได้ครั้งเดียว: ถ้ามีอยู่แล้วให้ข้าม)
 const ALTERS = [
+  "alter table currencies add column initial_rate real", // มูลค่าเริ่มต้น ณ วันที่สร้างสกุลเงิน ใช้เป็นพื้นขั้นต่ำถาวร
   "alter table awb_events add column scope text default 'state'",      // state | multi | all
   "alter table awb_events add column group_id integer",                // world_events.id (ถ้าเป็นเหตุการณ์ระดับโลก)
   "alter table awb_events add column actor_code text",                 // ประเทศผู้ก่อเหตุ/ต้นเหตุ (เช่น ประเทศที่ขึ้นภาษี) ถ้ามี
@@ -446,6 +462,11 @@ export async function ensureSchema() {
   await q("create unique index if not exists ix_strategy_one_creating_per_attacker on strategic_operations(attacker_code) where status='creating'");
 
   for (const a of ALTERS) { try { await q(a); } catch { /* มีคอลัมน์อยู่แล้ว */ } }
+  // Backfill สกุลเงินเดิมจากอัตราเริ่มต้นที่บันทึกไว้ใน rate_history; ถ้าไม่มีประวัติใช้ค่าปัจจุบัน
+  await q(`update currencies set initial_rate = coalesce(
+    (select rate from rate_history rh where rh.code=currencies.code order by rh.id asc limit 1),
+    rate
+  ) where initial_rate is null or initial_rate <= 0`).catch(() => {});
   await q("create index if not exists ix_awb_group on awb_events(group_id)").catch(() => {});
   if ((await q("select v from meta where k='schema_idx'").catch(() => []))[0]?.v !== "2.5.0") {
     await ensureIndexes();

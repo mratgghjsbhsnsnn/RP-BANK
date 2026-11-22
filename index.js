@@ -3,7 +3,7 @@ import crypto from "crypto";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
-import { REAL_MULT, stricterReal, promptPanel, explainFields, fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, decide, rowSQL, dm, announce } from "./lib.js";
+import { REAL_MULT, stricterReal, promptPanel, explainFields, fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild } from "./chatfilter.js";
 import { assessRemedies, applyRemedies } from "./remedy.js";
@@ -298,7 +298,7 @@ ${lines.join("\n")}`).slice(0, 800);
 async function processRun(run) {
   console.log(`[analysis] เริ่มรอบที่ ${run.id} (${run.key || ""})`);
   if (run.replay) await replayProgress(run, "กำลังเตรียมรอบวิเคราะห์", `เตรียมข้อมูล ${run.mem?.events?.length || 0} ข้อความ และรายการสกุลเงินที่เกี่ยวข้อง`);
-  const all = (await q("select code,name,country,rate,locked,coalesce(kind,'rp') as kind,created_at from currencies order by code"))
+  const all = (await q("select code,name,country,rate,coalesce(initial_rate,rate) as initial_rate,locked,coalesce(kind,'rp') as kind,created_at from currencies order by code"))
     .filter(c => !run.replay || !c.created_at || Date.parse(String(c.created_at).replace(" ", "T") + "Z") <= run.replay.atMs);   // ย้อนหลัง: เฉพาะสกุลเงินที่มีอยู่แล้ว ณ เวลานั้น
   const done = new Set((await q("select code from analysis_log where run_id=?", [run.id])).map(r => r.code));
   const rpAll = all.filter(c => c.kind === "rp" && c.code !== "USD");
@@ -374,13 +374,68 @@ async function processRun(run) {
         if (ai) await sleep(replayStrict ? 1200 : 7000);  // ใช้จังหวะสั้นลงเฉพาะงานย้อนหลัง; ระบบปกติไม่เปลี่ยน
         ai = true;
         const relP = rel.map(s => ({ ...s, panel: s.panel ? { direct: s.panel.direct, spillover: s.panel.spill, horizon: s.panel.hz, red_team: s.panel.rt } : undefined }));
+        // แนบข้อมูลเศรษฐกิจที่มีอยู่จริงให้ AI ไม่ต้องเดาตัวเลขมหภาค
+        const codesInBatch = slice.map(c => c.code);
+        const marks = codesInBatch.map(() => "?").join(",");
+        const profiles = await q(`select e.*, coalesce(d.debt_total,0) as debt_total from economies e
+          left join (select code,sum(principal) as debt_total from econ_debts where status='active' group by code) d on d.code=e.code
+          where e.code in (${marks})`, codesInBatch).catch(() => []);
+        const profileMap = new Map(profiles.map(e => [e.code, e]));
+        for (const c of slice) c.economyProfile = profileMap.get(c.code) || null;
+        const histRows = await q(`select code,day,growth,infl,unemp,debt,reserves,rating,stab from econ_history
+          where code in (${marks}) order by day desc limit 40`, codesInBatch).catch(() => []);
+        const histMap = new Map();
+        for (const h of histRows) { const a = histMap.get(h.code) || []; if (a.length < 4) a.push(h); histMap.set(h.code, a); }
+        const batchData = slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate,
+          initial_rate: c.initial_rate, economy: profileMap.get(c.code) || null, recent_economy_history: histMap.get(c.code) || [] }));
         try {
-          const o = await askGemini(promptBatch(world, overview, relP, slice.map(c => ({ code: c.code, name: c.name, country: c.country, rate: c.rate }))), true, { deep: true });
+          const o = await askGemini(promptBatch(world, overview, relP, batchData), true, { deep: true });
           out = Array.isArray(o) ? o : o.results || [];
         } catch (aiError) {
           if (replayStrict) throw aiError;                              // วิเคราะห์ใหม่ทั้งระบบ: ไม่ใช้กฎสำรองแทน AI
           aiFallbackBatches++;
           console.error(`[analysis] AI batch ${k / 8 + 1} unavailable; using deterministic news-impact fallback:`, aiError.message);
+        }
+      }
+      // ผลเบื้องต้นที่เกิน 4% ต้องผ่าน AI red-team อีกหนึ่งรอบ; เรียกเฉพาะสกุลที่เข้าเกณฑ์เพื่อลดเครดิต
+      if (!run.replay && rel.length && Array.isArray(out) && out.length) {
+        const highCandidates = [];
+        for (const c of slice) {
+          if (bubbles.has(c.code)) continue; // ฟองสบู่มีคณะตรวจสอบเฉพาะอยู่แล้ว
+          const candidate = out.find(x => String(x.code).toUpperCase() === c.code);
+          if (!candidate) continue;
+          const prelim = decide(c, { ...candidate, _highReviewPassed: true }, issues);
+          if (Math.abs(prelim.ch) > RULES.valuation.highReviewPct) highCandidates.push({
+            code: c.code, name: c.name, preliminary_pct: prelim.ch, severity: prelim.sev, confidence: prelim.conf,
+            reason: prelim.reason, factors: prelim.factors, economy: c.economyProfile,
+          });
+        }
+        if (highCandidates.length) {
+          try {
+            const checked = await askGemini(promptHighImpactReview(world, relP, highCandidates), true, { deep: true });
+            const checks = Array.isArray(checked) ? checked : checked.results || [];
+            const byCode = new Map(checks.map(x => [String(x.code || '').toUpperCase(), x]));
+            out = out.map(candidate => {
+              const code = String(candidate.code || '').toUpperCase();
+              if (!highCandidates.some(x => x.code === code)) return candidate;
+              const review = byCode.get(code);
+              const approved = review?.approved === true && Number.isFinite(Number(review.change_pct)) &&
+                Math.abs(Number(review.change_pct)) > RULES.valuation.highReviewPct &&
+                Number(review.confidence) >= 0.85 && Array.isArray(review.factors) && review.factors.length >= 2;
+              if (!approved) return { ...candidate, change_pct: Math.sign(Number(candidate.change_pct) || 1) * Math.min(RULES.valuation.highReviewPct, Math.abs(Number(review?.change_pct) || RULES.valuation.highReviewPct)), _highReviewPassed: false,
+                reason: review?.reason ? `ตรวจสอบผลเกินเกณฑ์แล้ว: ${String(review.reason).slice(0, 420)}` : candidate.reason };
+              return { ...candidate, change_pct: Number(review.change_pct), severity: review.severity || candidate.severity,
+                confidence: Math.min(Number(candidate.confidence) || 0, Number(review.confidence)),
+                reason: `ผ่านการตรวจสอบเชิงลึก: ${String(review.reason || candidate.reason).slice(0, 520)}`,
+                factors: review.factors, _highReviewPassed: true };
+            });
+            console.log(`[analysis] ตรวจสอบผลเกิน 4% เพิ่ม ${highCandidates.length} สกุล`);
+          } catch (reviewError) {
+            // หากขั้นตรวจสอบพิเศษล้มเหลว จะคงเพดาน 4% ไว้ ไม่ปล่อยผลสูงโดยไม่มีการยืนยัน
+            out = out.map(candidate => highCandidates.some(x => x.code === String(candidate.code || '').toUpperCase())
+              ? { ...candidate, _highReviewPassed: false } : candidate);
+            console.warn('[analysis] high-impact review unavailable; candidates held to 4%:', reviewError.message);
+          }
         }
       }
       await q(slice.flatMap(c => {
@@ -401,7 +456,8 @@ async function processRun(run) {
         }
         const ap = applyRemedies(run.id, decide(c, ai1, issues), (counts.remedies || []).filter(r => r.code === c.code));
         { const dg = ap.d.zero ? 0 : pressure.dragOf(PM.get(c.code), run.id);
-          if (dg) { ap.d.ch = +(ap.d.ch + dg).toFixed(3); ap.d.calc = { ...(ap.d.calc || {}), bg: +dg.toFixed(3) }; } }
+          if (dg) { ap.d.ch = +clamp(ap.d.ch + dg, -RULES.valuation.maxAbsPct, RULES.valuation.maxAbsPct).toFixed(3); ap.d.calc = { ...(ap.d.calc || {}), bg: +dg.toFixed(3), final_capped: true }; }
+        else ap.d.ch = +clamp(ap.d.ch, -RULES.valuation.maxAbsPct, RULES.valuation.maxAbsPct).toFixed(3); }
         ap.d.sources = issues.filter(s => [...(s.affected || []), ...(s.related || [])].some(a => String(a).toUpperCase() === c.code)).slice(0, 3).map(s => ({
           i: s.i, headline: String(s.headline || "").slice(0, 100), src: s.src, by: s.by ? String(s.by).slice(0, 30) : undefined, cred: s.credibility,
           direct: (s.affected || []).some(a => String(a).toUpperCase() === c.code), msgs: (s.src_msgs || []).slice(0, 2),
@@ -564,7 +620,7 @@ async function onContract(i, act, id) {
     const pk = p.kind === "union" ? "union" : null;
     const [mine] = pk ? [] : await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp'", [ct.user_id]);
     if (mine) { await q("update contracts set status='failed' where id=?", [id]); return i.editReply({ content: `ท่านมีสกุลเงิน ${mine.code} อยู่แล้ว`, embeds: [], components: [] }); }
-    try { await q("insert into currencies (code,name,country,rate,owner_id,kind) values (?,?,?,?,?,?)", [ct.code, p.name, p.country, p.usd, ct.user_id, pk]); }
+    try { await q("insert into currencies (code,name,country,rate,initial_rate,owner_id,kind) values (?,?,?,?,?,?,?)", [ct.code, p.name, p.country, p.usd, p.usd, ct.user_id, pk]); }
     catch { await q("update contracts set status='failed' where id=?", [id]); return i.editReply({ content: "รหัสสกุลเงินนี้ถูกใช้งานแล้ว กรุณายื่นคำขอใหม่ด้วยรหัสอื่น", embeds: [], components: [] }); }
     await q("insert into rate_history (code,rate,forecast,reason) values (?,?,?,?)", [ct.code, p.usd, p.usd, "อัตราเริ่มต้นที่เจ้าของสกุลเงินกำหนด"]);
     if (pk) await q("insert or ignore into unions (code,utype) values (?,?)", [ct.code, p.utype || "union"]);
@@ -713,7 +769,7 @@ async function onCommand(i) {
           { name: "ตลาดเทรดจำลอง AWB Exchange", value: "`/trade register` เปิดบัญชี · `/trade buy` `/trade sell` · `/trade portfolio` `/trade history` `/trade leaderboard`\n`/trade rules` กติกาและมาตรการกันโกง · `/trade close` ปิดบัญชี\nเจ้าของสกุลเงินเทรดได้แต่ไม่ใช่สกุลของตนเอง และรับกำไรเพียงส่วนแบ่ง การเทรดไม่กระทบอัตราแลกเปลี่ยน" },
           { name: "สัญญารับรองอัตราแลกเปลี่ยน", value: "ระบบส่งสัญญาทางข้อความส่วนตัว (DM) ผู้ใช้งานต้องกดยอมรับด้วยตนเอง การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์" },
           { name: "เหตุการณ์", value: `ข้อเสนอเหตุการณ์ส่งทางข้อความส่วนตัว ต้องกดยอมรับเป็นรายเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายใน ${OFFER_HOURS} ชั่วโมง เหตุการณ์จะไม่มีผลใดๆ` },
-          { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ 3 ระดับ\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`" },
+          { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ทั่วไป · `/event bubble` วิเคราะห์และเสนอเหตุการณ์ฟองสบู่แตกจากการแข็งค่าต่อเนื่อง\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`" },
           { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟ\nราคาโลกเป็นข้อมูลจริง ส่วนต่างราคาท้องถิ่นระบบสุ่มตามสกุลเงินและสถานการณ์โลก" },
           { name: "สกุลเงินรวม (สหภาพ/ทวีป/ใช้ร่วมหลายประเทศ)", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` ลงทะเบียนประเทศสมาชิกด้วย Discord ID\n`/union propose` `/union votes` `/union cohesion`\nปฏิกิริยา ✅ เพิ่มน้ำหนัก ❌ ลดน้ำหนัก สมาชิกที่ผู้สร้างรับรองมีน้ำหนักเท่ากัน บุคคลภายนอกมีน้ำหนักต่ำมาก" },
           { name: "จัดการข้อมูลของท่าน", value: "`/editcurrency` แก้ชื่อ รหัส หรือประเทศ · `/editlog` ประวัติการแก้ไข\nยศสกุลเงินมอบอัตโนมัติ (สกุลเงินรวมมียศ \"สมาชิก ชื่อสกุลเงิน\" ด้วย)\n`/transfer` โอนเจ้าของ · `/alert add|list|remove` แจ้งเตือนเมื่อราคาถึงเป้าหมาย" },

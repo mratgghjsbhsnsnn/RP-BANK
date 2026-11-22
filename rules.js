@@ -1,4 +1,4 @@
-// กติกากลางของระบบ (v2.8.0): ตัวเลขชุดเดียวที่ทั้งโค้ดเกม ข้อความสัญญา คำสั่ง /help และเอกสารใช้ร่วมกัน
+// กติกากลางของระบบ (v3.2.0): ตัวเลขชุดเดียวที่โมดูลวิเคราะห์ เหตุการณ์ และตรวจย้อนหลังใช้ร่วมกัน
 // แก้ตัวเลขที่นี่ที่เดียว สัญญาและคู่มือจะเปลี่ยนตามอัตโนมัติ จึงไม่มีข้อความสัญญาที่ขัดกับกติกาจริง
 export const RULES = Object.freeze({
   offerHours: 48,                    // เวลาตอบรับข้อเสนอเหตุการณ์/ความร่วมมือ
@@ -36,6 +36,38 @@ export const RULES = Object.freeze({
     minRate: 0, maxRate: 25,         // ช่วงดอกเบี้ยนโยบาย
     taxMin: 5, taxMax: 60, spendMin: 5, spendMax: 80,
   }),
+  // การประเมินมูลค่า: เพดานยืดหยุ่น มีการตรวจ AI ซ้ำเฉพาะผลเกิน 4%
+  valuation: Object.freeze({
+    maxAbsPct: 12,
+    highReviewPct: 4,
+    eventScale: 36,
+    offerEventScale: 4.5,
+    offerEventMaxPct: 4,
+    maxIssueDirectPct: 5.0,
+    directTotalPct: 16.0,
+    indirectPerFactorPct: 0.6,
+    indirectTotalPct: 1.2,
+    singleIssuePct: 3.5,
+    ownerOnlyPct: 0.65,
+    noProfilePct: 3.5,
+    evidenceFallback: 0.25,
+    sourceTrust: Object.freeze({ owner: 0.45, rep: 0.72, public: 0.58, reaction: 0.25, system: 1, world: 0.62 }),
+  }),
+  bubble: Object.freeze({
+    monthlyChance: 0.01,             // สุ่มทั่วโลกเดือนละครั้ง โอกาสเริ่มตรวจ 1%
+    naturalRiskMin: 86,              // ต้องผ่านทั้งเกณฑ์แนวโน้มและคะแนนความเสี่ยงของ AI
+    minAgeDays: 7,
+    lookbackDays: 60,
+    maxCandidates: 12,
+    minConsecutiveGains: 3,
+    minSharpGains: 2,
+    sharpGainPct: 8,
+    largeGainPct: 10,
+    minCumulativePct: 22,
+    cooldownDays: 90,
+    minImpactPct: 3,
+    maxImpactPct: 9,
+  }),
   // วิเคราะห์ใหม่ทั้งระบบ (v2.6.0): คำสั่งระดับโลก ใช้มาตรฐานการวิเคราะห์ปัจจุบันชุดเดียวกับทั้งประวัติ
   reanalysis: Object.freeze({
     noticeMinutes: 60, urgentMinutes: 5,         // แจ้งล่วงหน้า (ขั้นต่ำ 60 นาที เว้นแต่ผู้ดูแลระบบระบุ urgent)
@@ -52,13 +84,12 @@ export const RULES = Object.freeze({
   // ตรวจสกุลเงินเดียวย้อนหลัง (/recheck, v2.7.0): มาตรฐานเข้มข้น เดือนละครั้งต่อสกุล ไม่ประกาศ ไม่แจ้งเจ้าของหรือผู้เล่น
   recheck: Object.freeze({
     defaultDays: 90, minDays: 7, maxDays: 365,
-    maxRows: 60,                        // จำนวนรอบที่ส่งให้ผู้ตรวจ (เรียงตามผลมากสุดก่อน)
-    minRowAbsPct: 0.5,                  // รอบที่เปลี่ยนน้อยกว่านี้ไม่นำมาตรวจ
-    chunk: 20,                          // ตรวจทีละกี่รอบต่อคำขอ AI
-    floorPct: -99,                      // ต่ำสุดที่ปรับได้ต่อครั้ง (ไม่มีเพดานขึ้น และไม่ให้มูลค่าเป็นศูนย์โดยไม่ตั้งใจ)
-    confirmMinutes: 30,                 // ผู้ดูแลต้องกดยืนยันภายในกี่นาที ไม่เช่นนั้นคืนสิทธิ์
-    minMovePct: 1,                      // การปรับเล็กกว่านี้ไม่ทำ
-    keep: Object.freeze({ verified: 1, partial: 0.5, overstated: 0.35, unverified: 0.15, rejected: 0 }),   // สัดส่วนผลที่ยอมรับได้ตามสถานะหลักฐาน
+    maxRows: 80,                        // ตรวจประวัติได้ละเอียดขึ้น
+    minRowAbsPct: 0.05,                 // ไม่ทิ้งรอบเล็กที่อาจมีผลสะสม
+    chunk: 20,                          // แบ่งข้อมูลเพื่อลด token ต่อคำขอ
+    confirmMinutes: 30,                 // ผู้ดูแลต้องกดยืนยันภายในกี่นาที
+    minMovePct: 0.05,                   // เกณฑ์ตัดการเปลี่ยนแปลงที่เล็กมาก
+    // ไม่มีเพดานเปอร์เซ็นต์ตายตัว: จำกัดด้วยผลที่ AI สองขั้นตอนรองรับและมูลค่าเริ่มต้นของสกุลเงิน
   }),
   // ประเมินการแก้ไขสถานการณ์ (remedy.js, v2.7.0): เข้มขึ้น และจำกัดคะแนนเมื่อไม่มีหลักฐานการลงมือทำ
   remedy: Object.freeze({ days: 7, maxShare: 0.35, maxCh: 8, noEvidenceCap: 0.4 }),

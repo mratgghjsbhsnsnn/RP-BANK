@@ -4,7 +4,7 @@
 //   all    เหตุการณ์ระดับโลกแบบทุกประเทศ  ทุก 2 สัปดาห์ ครั้งละ 1-3 เหตุการณ์ (ทุกประเทศที่มีสิทธิ์)
 // หลักการโลกโรลเพลย์เดิมยังอยู่: ทุกเหตุการณ์ต้องให้เจ้าของสกุลเงินกดยอมรับเอง เมื่อยอมรับแล้วค่าเงินจะทยอยปรับเป็นเฟส
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder } from "discord.js";
-import { ctx, q, sq, getMeta, setMeta, dm, COL, foot, fmt, p8, sgn, dir, unix, sqlTime, histPts, lineURL, statURL, OFFER_HOURS, TZN, sleep, ADMIN, clamp, REGION, regionFactor } from "./lib.js";
+import { ctx, q, sq, getMeta, setMeta, dm, COL, foot, fmt, p8, sgn, dir, unix, sqlTime, histPts, lineURL, statURL, OFFER_HOURS, TZN, sleep, ADMIN, clamp, REGION, regionFactor, askGemini } from "./lib.js";
 import { SIGNED_SQL } from "./contract.js";
 import { regionOf, labelOf, regionNames } from "./region.js";
 import { RULES } from "./rules.js";
@@ -180,7 +180,13 @@ export async function createOffer(c, opts = {}) {
     if (!actor) return "none";                                              // ไม่มีต้นเหตุที่เป็นประเทศจริง จึงไม่สร้างเหตุการณ์ที่อ้างถึงผู้กระทำ
   }
   const vars = { c: c.country || c.code, a: actor ? (actor.country || actor.code) : "", r: opts.regionId ? labelOf(opts.regionId) : "" };
-  const impact = opts.impact ?? between(e.imp);
+  const requestedImpact = Number(opts.impact ?? between(e.imp));
+  // เหตุการณ์ทั่วไปถูกลดความชันแบบไม่เป็นเส้นตรงก่อนใช้เพดาน เพื่อไม่ให้ข่าวครั้งเดียวสร้างช็อกสูงเกินจริง
+  // เช่น ผลดิบ 12% จะกลายเป็น 4% ส่วนเหตุการณ์ Bubble Burst ใช้กรอบการปรับฐานเฉพาะและไม่ผ่านการบีบนี้
+  const softenedImpact = Math.sign(requestedImpact) * (Math.abs(requestedImpact) / (1 + Math.abs(requestedImpact) / RULES.valuation.offerEventScale));
+  const impact = e.id === "bubble_burst"
+    ? -clamp(Math.abs(requestedImpact), RULES.bubble.minImpactPct, RULES.bubble.maxImpactPct)
+    : clamp(softenedImpact, -RULES.valuation.offerEventMaxPct, RULES.valuation.offerEventMaxPct);
   const body = opts.body || fill(e.desc, vars);
   const cause = opts.cause ?? (e.cause ? fill(e.cause, vars) : "");
   await q("insert into awb_events (code,owner_id,type,title,body,impact,expires_at,scope,group_id,actor_code,cause,region_id) values (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -293,6 +299,150 @@ export async function fireWorld(scope, opts = {}) {
   return { sent: sent.length, fail, id: w.id, title: e.title, targets: pool.length, actor: actor?.code || null, region: regionId ? labelOf(regionId) : null };
 }
 
+// ================= Currency Bubble Burst =================
+// ตรวจจากการแข็งค่าติดต่อกันหลายรอบ + ความเปราะบางมหภาค ไม่ใช้ราคา USD ต่อหน่วยเป็นตัวตัดสิน
+const BUBBLE = RULES.bubble;
+const monthKey = () => new Date().toLocaleDateString("sv-SE", { timeZone: TZN }).slice(0, 7);
+const cleanAI = (v, max = 700) => String(v || "").replace(/@everyone|@here|<@!?\d+>/g, "[mention]").replace(/[<>]/g, "").replace(/\s+/g, " ").trim().slice(0, max);
+
+export function bubbleMomentum(history = []) {
+  const recent = [...history].slice(0, 12);
+  let streak = 0, sharpGains = 0, largeGains = 0, product = 1;
+  for (const row of recent) {
+    const ch = Number(row.change_pct);
+    if (!Number.isFinite(ch) || ch <= 0) break;
+    streak++;
+    product *= 1 + ch / 100;
+    if (ch >= BUBBLE.sharpGainPct) sharpGains++;
+    if (ch >= BUBBLE.largeGainPct) largeGains++;
+  }
+  const cumulativePct = (product - 1) * 100;
+  const naturalQualified = streak >= BUBBLE.minConsecutiveGains && sharpGains >= BUBBLE.minSharpGains &&
+    largeGains >= 2 && cumulativePct >= BUBBLE.minCumulativePct;
+  return { streak, sharpGains, largeGains, cumulativePct: +cumulativePct.toFixed(2), naturalQualified };
+}
+
+async function bubbleCandidatePool({ natural = false } = {}) {
+  const pool = await eligible({ minAgeDays: BUBBLE.minAgeDays });
+  if (!pool.length) return [];
+  const since = `-${BUBBLE.lookbackDays} day`;
+  const logs = await q(`select l.code,l.change_pct,r.started_at,r.kind from analysis_log l
+    join analysis_runs r on r.id=l.run_id
+    where r.started_at>=datetime('now',?) and coalesce(r.kind,'')!='recheck'
+    order by r.started_at desc limit 1800`, [since]);
+  const byCode = new Map();
+  for (const row of logs) {
+    const key = String(row.code).toUpperCase();
+    if (!byCode.has(key)) byCode.set(key, []);
+    const a = byCode.get(key);
+    if (a.length < 12) a.push({ change_pct: Number(row.change_pct) || 0, started_at: row.started_at });
+  }
+  const econRows = await q(`select e.code,e.gdp,e.growth,e.infl,e.unemp,e.stab,e.reserves,e.rating,e.trade_bal,
+      coalesce((select sum(d.principal) from econ_debts d where d.code=e.code and d.status='active'),0) as debt
+    from economies e`);
+  const econ = new Map(econRows.map(x => [String(x.code).toUpperCase(), x]));
+  const cooldown = await q(`select distinct code from currency_bubble_events where created_at>=datetime('now',?) and status!='undelivered'`, [`-${BUBBLE.cooldownDays} day`]);
+  const cooling = new Set(cooldown.map(x => String(x.code).toUpperCase()));
+  const out = [];
+  for (const c of pool) {
+    if (cooling.has(c.code)) continue;
+    const h = byCode.get(c.code) || [];
+    const momentum = bubbleMomentum(h);
+    if (natural && !momentum.naturalQualified) continue;
+    const e = econ.get(c.code) || null;
+    const gdp = Number(e?.gdp) || 0, debt = Number(e?.debt) || 0, reserves = Number(e?.reserves) || 0;
+    const macro = {
+      gdp_usd: gdp || null,
+      growth_pct: e ? Number(e.growth) : null,
+      inflation_pct: e ? Number(e.infl) : null,
+      unemployment_pct: e ? Number(e.unemp) : null,
+      stability: e ? Number(e.stab) : null,
+      debt_gdp_pct: gdp > 0 ? +(debt / gdp * 100).toFixed(1) : null,
+      reserves_gdp_pct: gdp > 0 ? +(reserves / gdp * 100).toFixed(1) : null,
+      rating: e?.rating || null,
+      trade_balance_usd: e ? Number(e.trade_bal) : null,
+    };
+    let fragility = 0;
+    if (macro.inflation_pct != null && macro.inflation_pct >= 8) fragility += 12;
+    if (macro.growth_pct != null && macro.growth_pct < 0) fragility += 12;
+    if (macro.stability != null && macro.stability < 45) fragility += 12;
+    if (macro.debt_gdp_pct != null && macro.debt_gdp_pct >= 80) fragility += 8;
+    if (macro.reserves_gdp_pct != null && macro.reserves_gdp_pct < 5) fragility += 8;
+    const momentumScore = Math.min(60, momentum.streak * 7 + momentum.sharpGains * 7 + Math.max(0, momentum.cumulativePct) * 0.55);
+    out.push({ code: c.code, name: c.name, country: c.country, owner_id: c.owner_id, rate: Number(c.rate),
+      momentum, macro, preRisk: Math.min(100, Math.round(momentumScore + fragility)) });
+  }
+  return out.sort((a, b) => b.preRisk - a.preRisk || b.momentum.cumulativePct - a.momentum.cumulativePct).slice(0, BUBBLE.maxCandidates);
+}
+
+const bubblePrompt = (candidates, forced) => `คุณคือคณะผู้ประเมินความเสี่ยงมูลค่าค่าเงินในระบบเศรษฐกิจจำลอง
+ภารกิจ: เลือกประเทศเดียวที่มีความเสี่ยงต่อการปรับฐาน/ฟองสบู่แตกสูงที่สุดจากข้อมูลที่ให้มา
+${forced ? 'เป็นการเรียกเหตุการณ์โดยผู้ดูแลระบบ ให้เลือกผู้ที่มีความเสี่ยงสูงสุดในกลุ่ม แม้ยังไม่ถึงระดับวิกฤตเต็มรูปแบบ และปรับความรุนแรงให้เหมาะสม' : 'เป็นการตรวจตามธรรมชาติ ต้องเลือกเฉพาะกรณีที่มีสัญญาณรุนแรงและสอดคล้องหลายด้าน หากไม่มีผู้เข้าเกณฑ์ให้ส่ง target_code เป็น null'}
+หลักเกณฑ์สำคัญ:
+- ห้ามใช้ราคาแลกเปลี่ยน USD ต่อหนึ่งหน่วยเป็นเหตุผลว่าค่าเงินแพงหรือเป็นฟองสบู่ เพราะหน่วยเงินแต่ละประเทศต่างกัน
+- ให้น้ำหนักกับการแข็งค่าติดต่อกันหลายรอบ (consecutive gains), การเพิ่มขึ้นสะสม และความเร็วที่เพิ่มขึ้น
+- เปรียบเทียบการแข็งค่ากับการเติบโต ผลิตภาพ ดุลการค้า ทุนสำรอง เงินเฟ้อ หนี้ ความมั่นคง และความสามารถรองรับเงินทุน
+- การแข็งค่าหลายครั้งอย่างเดียวเป็นสัญญาณเตือน ไม่ใช่ข้อพิสูจน์ฟองสบู่ ต้องพิจารณาว่าปัจจัยพื้นฐานรองรับหรือไม่
+- หากไม่มีข้อมูลเศรษฐกิจ ให้ลดความเชื่อมั่นและอย่าสมมติว่าข้อมูลที่ขาดหายเป็นปัจจัยลบ
+- เลือกเพียงหนึ่งประเทศจากรายการเท่านั้น ห้ามสร้างรหัสประเทศใหม่
+- ประเมินขนาดการปรับฐานอย่างมีสัดส่วน ไม่ใช้ความเสียหายรุนแรงเกินจำเป็น
+ข้อมูลผู้สมัคร: ${JSON.stringify(candidates)}
+ตอบ JSON เดียว: {"target_code":"รหัสจากรายการหรือ null","risk_score":0-100,"confidence":0-1,"correction_pct":3-9,"reason":"เหตุผลสั้น ๆ ที่ชี้ทั้งแรงแข็งค่าและความเปราะบาง/ปัจจัยพื้นฐานที่รองรับ","event_body":"ข้อความเหตุการณ์ภาษาไทยไม่เกิน 350 ตัวอักษร"}`;
+
+async function assessBubble({ forced = false, natural = false } = {}) {
+  const candidates = await bubbleCandidatePool({ natural });
+  if (!candidates.length) return { sent: false, why: natural ? "ไม่มีประเทศที่มีการแข็งค่าติดต่อกันถึงเกณฑ์คัดกรอง" : "ไม่มีสกุลเงินที่มีสิทธิ์รับเหตุการณ์" };
+  const ai = await askGemini(bubblePrompt(candidates, forced), true, { deep: false, spread: true });
+  const target = String(ai?.target_code || '').toUpperCase();
+  const chosen = candidates.find(c => c.code === target);
+  if (!chosen) return { sent: false, why: "AI ไม่ได้เลือกสกุลเงินจากรายชื่อที่ตรวจสอบได้" };
+  const risk = clamp(Number(ai.risk_score) || 0, 0, 100);
+  const confidence = clamp(Number(ai.confidence) || 0, 0, 1);
+  if (!forced && (risk < BUBBLE.naturalRiskMin || confidence < 0.7)) {
+    return { sent: false, why: "ผลประเมินยังไม่ถึงระดับความเสี่ยงที่กำหนดสำหรับการเกิดตามธรรมชาติ", code: chosen.code, risk };
+  }
+  const requested = Number(ai.correction_pct);
+  const magnitude = clamp(Number.isFinite(requested) && requested > 0 ? requested : 3 + Math.max(0, risk - 60) * 0.12,
+    BUBBLE.minImpactPct, BUBBLE.maxImpactPct);
+  const impact = -Math.round(magnitude * 10) / 10;
+  const title = "การปรับฐานมูลค่าค่าเงินหลังแรงแข็งค่าสะสม";
+  const fallbackBody = `ค่าเงิน ${chosen.code} แข็งค่าขึ้นอย่างรวดเร็วต่อเนื่องหลายรอบ ทำให้ผู้ลงทุนเริ่มทบทวนมูลค่าและความคาดหวังต่อเศรษฐกิจ เกิดแรงขายและการปรับฐานของตลาด`;
+  const body = cleanAI(ai.event_body, 350) || fallbackBody;
+  const reason = cleanAI(ai.reason, 500) || "พบสัญญาณการแข็งค่ารวดเร็วร่วมกับความเสี่ยงด้านปัจจัยพื้นฐาน";
+  await q(`insert into currency_bubble_events (code,trigger_type,risk_score,confidence,impact_pct,evidence,status)
+    values (?,?,?,?,?,?,'dispatching')`, [chosen.code, forced ? 'admin' : 'natural', risk, confidence, impact,
+    JSON.stringify({ momentum: chosen.momentum, macro: chosen.macro, reason })]);
+  const [log] = await q("select id from currency_bubble_events where code=? order by id desc limit 1", [chosen.code]);
+  const event = { id: 'bubble_burst', title, desc: fallbackBody, cause: reason, imp: [impact, impact] };
+  const how = await createOffer(chosen, { event, impact, body, cause: reason, scope: 'state' });
+  const [sentEvent] = await q("select id from awb_events where code=? and type='bubble_burst' order by id desc limit 1", [chosen.code]);
+  await q("update currency_bubble_events set event_id=?,status=? where id=?", [sentEvent?.id || null, how === 'none' ? 'undelivered' : 'sent', log.id]);
+  if (how === 'none') return { sent: false, why: "สร้างข้อเสนอแล้วแต่ส่งถึงเจ้าของไม่ได้ และไม่ได้คิดผลต่อค่าเงิน", code: chosen.code, risk };
+  console.log(`[bubble] ${forced ? 'admin' : 'natural'} target=${chosen.code} risk=${risk} impact=${impact} offer=${sentEvent?.id || '-'}`);
+  return { sent: true, code: chosen.code, country: chosen.country, risk, impact, reason, how, eventId: sentEvent?.id || null };
+}
+
+export async function triggerBubbleBurst() {
+  return assessBubble({ forced: true, natural: false });
+}
+
+async function tickNaturalBubble() {
+  if ((await getMeta('events_on')) === '0') return;
+  const month = monthKey(), key = `bubble:natural:${month}`;
+  const old = await getMeta(key);
+  if (old === 'done' || (old && old.startsWith('running:') && Date.now() - Number(old.slice(8)) < 30 * 60e3)) return;
+  await setMeta(key, `running:${Date.now()}`);
+  try {
+    if (Math.random() >= BUBBLE.monthlyChance) { await setMeta(key, 'done'); return; }
+    const result = await assessBubble({ forced: false, natural: true });
+    console.log('[bubble] monthly natural check:', JSON.stringify(result));
+  } catch (e) {
+    console.error('[bubble] monthly check failed:', e.message);
+  } finally {
+    await setMeta(key, 'done');
+  }
+}
+
 // ปิดเหตุการณ์ระดับโลกเมื่อทุกข้อเสนอมีผลตอบรับหรือหมดเวลาแล้ว แล้วโพสต์สรุปเป็นข้อความเดียว
 async function closeWorld() {
   for (const w of await q("select * from world_events where status='open'")) {
@@ -331,6 +481,7 @@ export async function tick() {
       }
       if (changed) await setMeta(key, JSON.stringify(plan));
     }
+    await tickNaturalBubble();
     await closeWorld();
   } catch (e) { console.error("events.tick:", e.message); }
 }
@@ -398,6 +549,7 @@ export const command = new SlashCommandBuilder().setName("event").setDescription
   .addSubcommand(s => s.setName("all").setDescription("สั่งเหตุการณ์ระดับโลกแบบทุกประเทศทันที")
     .addBooleanOption(o => o.setName("confirm").setDescription("ยืนยันการส่งข้อเสนอให้ทุกประเทศ").setRequired(true))
     .addStringOption(o => o.setName("event").setDescription("เลือกเหตุการณ์ (เว้นว่าง = สุ่ม)").addChoices(...worldChoices(ALL_EVENTS))))
+  .addSubcommand(s => s.setName("bubble").setDescription("สั่งวิเคราะห์และส่งเหตุการณ์ฟองสบู่แตกไปยังประเทศที่มีความเสี่ยงสูงสุด (ผู้ดูแลระบบ)"))
   .addSubcommand(s => s.setName("rate").setDescription("ตั้งความถี่การสุ่มของแต่ละระดับ (จำนวนครั้งต่อช่วงเวลา)")
     .addStringOption(o => o.setName("scope").setDescription("ระดับเหตุการณ์").setRequired(true).addChoices({ name: "state · ระดับรัฐ (ต่อวัน)", value: "state" }, { name: "multi · หลายประเทศ (ต่อสัปดาห์)", value: "multi" }, { name: "all · ทุกประเทศ (ต่อ 2 สัปดาห์)", value: "all" }))
     .addIntegerOption(o => o.setName("min").setDescription("จำนวนครั้งต่ำสุด").setMinValue(0).setMaxValue(10).setRequired(true))
@@ -409,6 +561,19 @@ export async function handle(i, say) {
   if (i.commandName !== "event") return false;
   const sub = i.options.getSubcommand();
   if (sub === "state") return false;                                  // ให้ multi.js จัดการ (รองรับหลายสกุล/ALL)
+  if (sub === "bubble") {
+    await say("กำลังประเมินแนวโน้มค่าเงินและความเปราะบางทางเศรษฐกิจของประเทศที่มีสิทธิ์...");
+    const result = await triggerBubbleBurst();
+    if (!result.sent) return say(`ยังไม่ส่งเหตุการณ์ฟองสบู่แตก: ${result.why || "ไม่พบประเทศที่เหมาะสม"}`);
+    return say({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("ส่งข้อเสนอ Currency Bubble Burst แล้ว")
+      .setDescription(`**ประเทศเป้าหมาย:** ${result.country} (${result.code})
+**การปรับฐานที่เสนอ:** ${sgn(result.impact)}
+**ระดับความเสี่ยงจากการประเมิน:** ${result.risk}/100
+**สถานะ:** ส่งข้อเสนอให้เจ้าของสกุลเงินแล้ว ยังไม่มีการเปลี่ยนค่าเงินจนกว่าเจ้าของจะยอมรับ
+
+${result.reason}`)
+      .setFooter(foot()).setTimestamp()] });
+  }
   if (sub === "toggle") {
     const on = i.options.getBoolean("on");
     await setMeta("events_on", on ? "1" : "0");

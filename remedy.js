@@ -95,5 +95,5 @@ export function applyRemedies(runId, d, list) {
   }
   add = Math.min(MAX_CH, add);
   const note = list.map(r => `แก้ไขสถานการณ์ "${r.title}" ได้คะแนน ${Math.round(r.score * 100)}/100 (${sgn(r.ch)})`).join(" · ");
-  return { d: { ...d, ch: +(d.ch + add).toFixed(3), factors, reason: `${d.reason ? d.reason + " · " : ""}${note}`.slice(0, 800) }, sql };
+  return { d: { ...d, ch: +clamp(d.ch + add, -RULES.valuation.maxAbsPct, RULES.valuation.maxAbsPct).toFixed(3), factors, reason: `${d.reason ? d.reason + " · " : ""}${note}`.slice(0, 800) }, sql };
 }

@@ -8,8 +8,8 @@
 //   3) เหตุการณ์ใหม่บวกสะสมได้ (เช่น รัฐประหารอีกครั้ง 9.5 → 19)
 //   4) ทุกรอบวิเคราะห์ แรงกดดันที่ค้างอยู่กดค่าเงินเล็กน้อยในเบื้องหลัง (ตามหน่วยที่เหลือ) ไม่ประกาศในช่องและไม่ถูกนับเป็นข่าวใหม่
 //      ข้อความเก่าไม่ถูกนำมาวิเคราะห์ซ้ำเป็นเหตุการณ์ใหม่
-//   5) เพดานฟองสบู่: เมื่อแรงกดดันรวมถึงเพดานและไม่มีการแก้ไขต่อเนื่องหลายรอบ ระบบเรียกคณะวิเคราะห์ทบทวนว่าฟองสบู่ควรแตกหรือไม่
-//      แตกได้เมื่อมีเหตุผลหลายด้านและความเชื่อมั่นสูงเท่านั้น ผลอาจรุนแรงจนเกือบหมดมูลค่า
+//   5) การทบทวนแรงกดดันวิกฤตสะสม: เมื่อแรงกดดันถึงเพดานและไม่มีการแก้ไขหลายรอบ ระบบเรียกคณะวิเคราะห์เพื่อประเมินการปรับฐาน
+//      กลไกนี้แยกจาก Currency Bubble Burst ที่ตรวจการแข็งค่าต่อเนื่อง และผลต่อรอบต้องอยู่ในเพดานมาตรฐาน
 //   6) ข่าวดีของประเทศที่ยังมีแรงกดดันสูงถูกลดน้ำหนัก (ตลาดไม่เชื่อมั่นเต็มที่ระหว่างวิกฤตยังไม่คลี่คลาย)
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } from "discord.js";
 import { q, sq, E, COL, foot, fmt, sgn, unix, clamp, askGemini, REAL_MULT, sleep } from "./lib.js";
@@ -139,22 +139,22 @@ export async function endRound(run, reliefCodes = new Set()) {
 }
 
 // ---------- ทบทวนฟองสบู่ ----------
-const promptBubble = (c, rows, info) => `คุณคือคณะผู้วิเคราะห์ระดับโลก 10 คน (มหภาค การคลัง นโยบายการเงิน ดุลการชำระเงิน เงินทุนเคลื่อนย้าย การเมืองและสถาบัน โภคภัณฑ์ พฤติกรรมตลาด นักประวัติศาสตร์เศรษฐกิจ และผู้ตรวจสอบเชิงโต้แย้ง) ประชุมเพื่อตัดสินว่า "ฟองสบู่" ของสกุลเงินในโลกโรลเพลย์สมมติควรแตกหรือไม่ ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
+const promptBubble = (c, rows, info) => `คุณคือคณะผู้วิเคราะห์เศรษฐกิจและผู้ตรวจสอบเชิงโต้แย้ง ประเมินว่าแรงกดดันวิกฤตสะสมของสกุลเงินในโลกโรลเพลย์สมมติควรนำไปสู่การปรับฐานเพิ่มเติมหรือไม่ ใช้ภาษาไทยทางการ ไม่ใช้อิโมจิ
 
 สกุลเงิน ${c.code} (${c.country || c.name}) อัตราปัจจุบัน ${fmt(c.rate)} USD
-แรงกดดันตกค้างรวม ${r2(info.U)} หน่วย (เพดานฟองสบู่ ${PCFG.BUBBLE_UNITS}) ไม่มีการแก้ไขติดต่อกัน ${info.idle} รอบ
+แรงกดดันตกค้างรวม ${r2(info.U)} หน่วย (เกณฑ์ทบทวนวิกฤต ${PCFG.BUBBLE_UNITS}) ไม่มีการแก้ไขติดต่อกัน ${info.idle} รอบ
 รายการแรงกดดัน (JSON): ${JSON.stringify(rows.map(p => ({ cause: p.headline, kind: p.kind, units: r2(p.units), units0: r2(p.units0), drag_pct: p.drag_pct, opened_run: p.created_run })))}
 ข้อมูลเพิ่มเติม: ค่าเงินเทียบ 30 วันก่อน ${info.vs30 == null ? "ไม่ทราบ" : sgn(info.vs30)} · ประเทศไม่มีความเคลื่อนไหวมา ${info.idleDays} วัน
 
-หลักการตัดสิน (ห้ามมั่วซั่ว ต้องมีเหตุผลหลายด้านที่สอดคล้องกัน):
+หลักการตัดสิน (ห้ามมั่ว ต้องมีเหตุผลหลายด้านที่สอดคล้องกัน):
 1) ตรวจว่าปัญหาลุกลามจริงหรือไม่: ความเชื่อมั่นของนักลงทุน ทุนสำรอง งบประมาณ หนี้ การค้าและการผลิต เสถียรภาพทางการเมือง (ใช้ Mundell–Fleming, sudden stop, แบบจำลองการโจมตีค่าเงินของ Krugman/Obstfeld, อัตราฐานจากเหตุการณ์ในอดีต)
 2) ตรวจว่าไม่มีกลไกพยุง (การแก้ไขโดยประเทศ ความช่วยเหลือ ทุนสำรอง) ที่ควรชะลอผล
 3) ผู้ตรวจสอบเชิงโต้แย้ง ต้องพยายามหักล้างข้อสรุปว่าแตก: ผลที่ตลาดรับรู้ไปแล้ว การนับซ้ำกับผลที่ปรับไปแล้ว ความเชื่อมโยงที่เกินจริง
-4) แตกได้เมื่อมีเหตุผลเพียงพอและ confidence ไม่ต่ำกว่า 0.7 เท่านั้น ถ้าไม่แน่ใจให้ burst=false
-5) ขนาด severity_pct (ติดลบ ระหว่าง -20 ถึง -95) ตามความรุนแรงที่สอดคล้องกับแรงกดดันและหลักฐาน -95 คือเกือบหมดมูลค่า ใช้เมื่อทุกด้านพังพร้อมกันเท่านั้น
+4) เสนอการปรับฐานได้เมื่อมีเหตุผลเพียงพอและ confidence ไม่ต่ำกว่า 0.7 เท่านั้น ถ้าไม่แน่ใจให้ burst=false
+5) ขนาด severity_pct (ติดลบ ระหว่าง -3 ถึง -6) เป็นผลปรับฐานจากแรงกดดันส่วนที่ยังเหลือ ไม่ใช่การล้างมูลค่าค่าเงิน และต้องไม่เกินเพดานต่อรอบ
 
 ตอบเป็น JSON object เดียว:
-{"burst":false,"severity_pct":-40,"confidence":0.8,"reason":"250-500 ตัวอักษร ระบุกลไกที่ทำให้แตก ผลของแต่ละด้าน และข้อสังเกตของผู้ตรวจสอบเชิงโต้แย้ง","views":["macro: ...","fiscal: ...","capital: ...","politics: ...","redteam: ..."]}`;
+{"burst":false,"severity_pct":-4,"confidence":0.8,"reason":"250-500 ตัวอักษร ระบุกลไกที่ทำให้แตก ผลของแต่ละด้าน และข้อสังเกตของผู้ตรวจสอบเชิงโต้แย้ง","views":["macro: ...","fiscal: ...","capital: ...","politics: ...","redteam: ..."]}`;
 
 // คืน Map(code -> x) สำหรับใช้แทนผลของ AI ในรอบนี้ (x มี _bypass เพื่อข้ามการปรับตามสถานะ เพราะเป็นผลสะสมของแรงกดดัน ไม่ใช่ประเด็นใหม่)
 export async function reviewBubbles(run) {
@@ -171,22 +171,21 @@ export async function reviewBubbles(run) {
       const idleDays = la?.last_active ? Math.floor((Date.now() - new Date(la.last_active.replace(" ", "T") + "Z").getTime()) / 86400000) : 0;
       await sleep(7000);
       let o; try { o = await askGemini(promptBubble(c, e.rows, { U: e.U, idle: st.idle_rounds, vs30: old?.rate > 0 ? (c.rate / old.rate - 1) * 100 : null, idleDays }), true, { deep: true }); } catch (err) { console.error("bubble review:", err.message); continue; }
-      const conf = Number(o.confidence) || 0, sev = clamp(Number(o.severity_pct) || 0, -95, -20);
+      const conf = Number(o.confidence) || 0, sev = clamp(Number(o.severity_pct) || 0, -6, -3);
       if (o.burst === true && conf >= 0.7 && String(o.reason || "").length >= 120) {
-        const major = sev <= -50;
-        res.set(code, { code, change_pct: sev, severity: major ? "severe" : "major", confidence: 1, _bypass: true,
-          reason: `ฟองสบู่แตก: แรงกดดันตกค้างสะสม ${r2(e.U)} หน่วยโดยไม่มีการแก้ไขติดต่อกัน ${st.idle_rounds} รอบ ${String(o.reason).slice(0, 560)}`,
-          factors: [{ src: "system", label: "ฟองสบู่แตกจากแรงกดดันสะสม", kind: "direct", mech: (Array.isArray(o.views) ? o.views.slice(0, 2).join(" | ") : "").slice(0, 190) || "ปัญหาสะสมลุกลามโดยไม่มีการแก้ไข", effect_pct: sev, weight: +clamp(conf, 0, 1).toFixed(2) }] });
+        res.set(code, { code, change_pct: sev, severity: "major", confidence: 1, _bypass: true,
+          reason: `ปรับฐานจากแรงกดดันสะสม: แรงกดดันตกค้างสะสม ${r2(e.U)} หน่วยโดยไม่มีการแก้ไขติดต่อกัน ${st.idle_rounds} รอบ ${String(o.reason).slice(0, 560)}`,
+          factors: [{ src: "system", label: "การปรับฐานจากแรงกดดันวิกฤตสะสม", kind: "direct", mech: (Array.isArray(o.views) ? o.views.slice(0, 2).join(" | ") : "").slice(0, 190) || "ปัญหาสะสมลุกลามโดยไม่มีการแก้ไข", effect_pct: sev, weight: +clamp(conf, 0, 1).toFixed(2) }] });
         for (const p of e.rows) {                                                         // วิกฤตเกิดแล้ว: ผลพวงที่เหลือลดลง ไม่หายไป
           const nu = r2(p.units * 0.4);
           await q("update pressures set units=?, drag_pct=?, updated_run=? where id=?", [nu, p.drag_pct * 0.5, run.id, p.id]);
-          await q("insert into pressure_log (pressure_id,code,run_id,kind,delta_units,note) values (?,?,?,?,?,?)", [p.id, code, run.id, "burst", r2(nu - p.units), `ฟองสบู่แตก ${sgn(sev)} (ความเชื่อมั่น ${conf})`]);
+          await q("insert into pressure_log (pressure_id,code,run_id,kind,delta_units,note) values (?,?,?,?,?,?)", [p.id, code, run.id, "burst", r2(nu - p.units), `ปรับฐานจากแรงกดดันสะสม ${sgn(sev)} (ความเชื่อมั่น ${conf})`]);
         }
-        console.log(`[pressure] ${code} ฟองสบู่แตก ${sev}% (ความเชื่อมั่น ${conf}) แรงกดดันรวมเดิม ${r2(e.U)} หน่วย`);
+        console.log(`[pressure] ${code} ปรับฐานจากแรงกดดันสะสม ${sev}% (ความเชื่อมั่น ${conf}) แรงกดดันรวมเดิม ${r2(e.U)} หน่วย`);
         await q("update pressure_state set idle_rounds=0, bursts=bursts+1, next_review_run=? where code=?", [run.id + PCFG.REVIEW_COOLDOWN, code]);
       } else {
         await q("update pressure_state set next_review_run=? where code=?", [run.id + PCFG.REVIEW_COOLDOWN, code]);
-        await q("insert into pressure_log (pressure_id,code,run_id,kind,delta_units,note) values (0,?,?,?,0,?)", [code, run.id, "review", `คณะไม่ให้ฟองสบู่แตก (ความเชื่อมั่น ${conf}): ${String(o.reason || "").slice(0, 220)}`]);
+        await q("insert into pressure_log (pressure_id,code,run_id,kind,delta_units,note) values (0,?,?,?,0,?)", [code, run.id, "review", `คณะยังไม่เสนอการปรับฐาน (ความเชื่อมั่น ${conf}): ${String(o.reason || "").slice(0, 220)}`]);
       }
     }
   } catch (e) { console.error("pressure.reviewBubbles:", e.message); }
@@ -213,7 +212,7 @@ export async function handle(i, say) {
     if (!map.size) return say("ไม่มีแรงกดดันตกค้างในขณะนี้");
     const st = Object.fromEntries((await q("select code,idle_rounds,bursts from pressure_state")).map(r => [r.code, r]));
     return say({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`แรงกดดันตกค้าง (${map.size} สกุล)`)
-      .setDescription([...map].sort((a, b) => b[1].U - a[1].U).map(([c, e]) => `**${c}** · รวม ${r2(e.U)} หน่วย (เพดาน ${PCFG.BUBBLE_UNITS}) · แรงกด ${sgn(dragOf(e, -1))}/รอบ · ไม่แก้ไขมา ${st[c]?.idle_rounds ?? 0} รอบ${st[c]?.bursts ? ` · ฟองสบู่แตกมาแล้ว ${st[c].bursts} ครั้ง` : ""}`).join("\n").slice(0, 4000)).setFooter(foot())] });
+      .setDescription([...map].sort((a, b) => b[1].U - a[1].U).map(([c, e]) => `**${c}** · รวม ${r2(e.U)} หน่วย (เกณฑ์ทบทวน ${PCFG.BUBBLE_UNITS}) · แรงกด ${sgn(dragOf(e, -1))}/รอบ · ไม่แก้ไขมา ${st[c]?.idle_rounds ?? 0} รอบ${st[c]?.bursts ? ` · ฟองสบู่แตกมาแล้ว ${st[c].bursts} ครั้ง` : ""}`).join("\n").slice(0, 4000)).setFooter(foot())] });
   }
   const code = U(i.options.getString("code"));
   if (sub === "show") {

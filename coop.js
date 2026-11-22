@@ -4,7 +4,7 @@
 //  - เมื่อยอมรับแล้วค่าเงินของทั้งสองฝ่ายจึงทยอยปรับเป็นเฟส · ปฏิเสธหรือหมดเวลา = ไม่มีผลใดๆ
 //  - ถ้าข้อความใหม่แสดงว่าเจ้าของ/ผู้แทนของอีกฝ่ายตอบรับด้วยตนเอง (accepted_by) ถือว่าตกลงร่วมกันแล้ว ไม่ต้องส่งข้อเสนอ
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
-import { ctx, q, sq, getMeta, dm, COL, foot, fmt, sgn, dir, unix, sqlTime, OFFER_HOURS, KIND_BASE } from "./lib.js";
+import { ctx, q, sq, getMeta, dm, COL, foot, fmt, sgn, dir, unix, sqlTime, OFFER_HOURS, clamp } from "./lib.js";
 import * as phases from "./phases.js";
 import * as feed from "./feed.js";
 import { pairBlock } from "./contract.js";
@@ -65,11 +65,16 @@ export async function processIssues(run, issues) {
     const accepted = new Set((s.accepted_by || []).map(U)); accepted.add(proposer);
     const pending = parties.filter(c => !accepted.has(c));
     if (!pending.length) { out.push({ ...s, coop: "mutual" }); continue; }              // ทุกฝ่ายตอบรับด้วยตนเองแล้ว
-    const pb = s.panel?.direct || {}, kindBase = KIND_BASE[s.kind] || KIND_BASE.other;
-    const est = c => { const b = Number(pb[c]?.base); return Number.isFinite(b) && b !== 0 ? b : kindBase.pos; };
+    const pb = s.panel?.direct || {};
+    // ไม่เดาคะแนนจากชนิดเหตุการณ์: ต้องมีประมาณการรายประเทศจากคณะผู้วิเคราะห์ก่อนจึงเสนอความร่วมมือ
+    const est = c => { const b = Number(pb[c]?.base); return Number.isFinite(b) && b > 0.05 ? b : 0; };
     const made = [];
     for (const t of pending) {
-      const id = await create({ kind: s.kind, title: s.headline, detail: s.detail, proposer, target: t, impT: Math.max(0.5, est(t)) * 0.6, impP: Math.max(0.3, est(proposer)) * 0.6, source: "analysis", runId: run.id }).catch(() => null);
+      const et = est(t), ep = est(proposer);
+      if (!et) continue;
+      const id = await create({ kind: s.kind, title: s.headline, detail: s.detail, proposer, target: t,
+        impT: clamp(et * 0.45, 0.2, 3), impP: ep ? clamp(ep * 0.35, 0.1, 2) : 0,
+        source: "analysis", runId: run.id }).catch(() => null);
       if (id) made.push(t);
     }
     const strip = a => (a || []).filter(c => !pending.includes(U(c)));

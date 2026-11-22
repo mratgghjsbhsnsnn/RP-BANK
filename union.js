@@ -11,11 +11,13 @@ import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { queueSync } from "./roles.js";
 import { E, q, sq, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, MAX_REACT_MSGS, SUP, OPP, norm, unix, clamp, sleep,
   askGemini, rowSQL, announce, histPts, lineURL, donutURL } from "./lib.js";
+import { RULES as BANK_RULES } from "./rules.js";
 
 const UNION_MAX = Number(E.UNION_MAX) || 3, MEMBER_MAX = Number(E.UNION_MEMBER_MAX) || 30;
 const PASS = 0.35;                     // สัดส่วนที่การเคลื่อนไหวของสกุลเงินสมาชิกส่งผ่านถึงสกุลเงินรวม
-const UP = { none: 0.5, minor: 3, moderate: 10, major: 25, severe: 50, collapse: 0 };
-const DOWN = { none: 0.5, minor: 3, moderate: 10, major: 25, severe: 50, collapse: 100 };
+const UNION_MOVE_MAX = BANK_RULES.valuation.maxAbsPct;
+const UP = { none: 0.5, minor: 1.5, moderate: 3, major: 4.5, severe: UNION_MOVE_MAX, collapse: 0 };
+const DOWN = { none: 0.5, minor: 1.5, moderate: 3, major: 4.5, severe: UNION_MOVE_MAX, collapse: 100 };
 const UTYPE = { union: "สหภาพ", continent: "ทวีป", shared: "ใช้ร่วมหลายประเทศ" };
 const SRC_OK = new Set(["owner", "rep", "public", "reaction", "system", "world", "member"]);
 const MANAGE_TH = "เฉพาะผู้สร้างสกุลเงินรวมหรือผู้ดูแลระบบเท่านั้นที่สามารถดำเนินการนี้ได้";
@@ -216,10 +218,10 @@ function mergeAI(B, C) {
 
 // ---------- กำหนดอัตราของสกุลเงินรวม (กฎอยู่ในโค้ด) ----------
 export function decideUnion(x, m) {
-  const basket = clamp(m.basket * PASS, -15, 15), factors = [];
+  const basket = clamp(m.basket * PASS, -UNION_MOVE_MAX, UNION_MOVE_MAX), factors = [];
   if (Math.abs(basket) >= 0.005) factors.push({ src: "basket", label: `สกุลเงินประเทศสมาชิกเคลื่อนไหวถ่วงน้ำหนัก ${sgn(m.basket)} (ส่งผ่าน ${PASS * 100}%)`, effect_pct: +basket.toFixed(2), weight: PASS });
   if (!x) {
-    const tot = +clamp(basket, -80, 60).toFixed(3);
+    const tot = +clamp(basket, -UNION_MOVE_MAX, UNION_MOVE_MAX).toFixed(3);
     return { ch: tot, zero: false, sev: Math.abs(tot) <= 0.5 ? "none" : "minor", conf: 1, owner: false, factors,
       reason: m.members ? (Math.abs(tot) > 0.005 ? "เคลื่อนไหวตามสกุลเงินของประเทศสมาชิก ไม่พบเหตุการณ์ใหม่ที่เกี่ยวข้องกับสหภาพ" : "ไม่พบเหตุการณ์ใหม่ที่เกี่ยวข้อง") : "สหภาพยังไม่มีประเทศสมาชิกที่ลงทะเบียน" };
   }
@@ -237,7 +239,7 @@ export function decideUnion(x, m) {
       effect_pct: +(adj - ch).toFixed(2), weight: +Math.abs(m.coh).toFixed(2) });
     ch = adj;
   }
-  const tot = +clamp(basket + ch, -80, 60).toFixed(3);
+  const tot = +clamp(basket + ch, -UNION_MOVE_MAX, UNION_MOVE_MAX).toFixed(3);
   return { ch: tot, zero: false, sev, conf: +conf.toFixed(2), owner: false, factors, reason: String(x.reason || "").slice(0, 200) };
 }
 
