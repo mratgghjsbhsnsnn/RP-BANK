@@ -40,6 +40,14 @@ async function sendOffer(p) {
   return false;
 }
 
+// ส่งข้อเสนอความร่วมมือที่ยังค้างอยู่ให้เจ้าของใหม่อีกครั้งหลังการโอนบัญชี
+export async function resendPendingOwnerOffers(code, ownerId) {
+  const pending = await q("select * from coop_proposals where target_code=? and target_owner=? and status='pending' order by id", [U(code), String(ownerId)]);
+  let sent = 0;
+  for (const proposal of pending) if (await sendOffer(proposal)) sent++;
+  return { sent, total: pending.length };
+}
+
 // สร้างข้อเสนอ (ใช้ทั้งจากการวิเคราะห์และคำสั่ง) คืน id หรือ null ถ้าซ้ำ/ไม่มีเจ้าของ
 async function create({ kind, title, detail, proposer, target, impT, impP, source, runId }) {
   const tg = await owned(target); if (!tg) return null;

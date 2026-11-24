@@ -81,6 +81,17 @@ export const SCHEMA = [
      new_v text,
      created_at text default (datetime('now'))
    );`,
+  `create table if not exists account_admin_log (
+     id integer primary key autoincrement,
+     actor_id text not null,
+     action text not null,
+     code text not null,
+     old_owner_id text,
+     new_owner_id text not null,
+     reason text not null,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_account_admin_code on account_admin_log(code,id);`,
   // ยศอัตโนมัติ: ยศที่ระบบสร้าง และรายการที่ระบบเป็นผู้มอบ (ถอนเฉพาะที่ตัวเองมอบ)
   `create table if not exists currency_roles (
      code text not null,

@@ -91,8 +91,24 @@ export const commands = [
     .addStringOption(o => o.setName("name").setDescription("ชื่อสกุลเงินใหม่").setMaxLength(40))
     .addStringOption(o => o.setName("country").setDescription("ชื่อประเทศหรือภูมิภาคใหม่").setMaxLength(40)),
   new SlashCommandBuilder().setName("editlog").setDescription("ดูประวัติการแก้ไขข้อมูลสกุลเงิน").addStringOption(codeOpt()),
-  new SlashCommandBuilder().setName("transfer").setDescription("โอนความเป็นเจ้าของสกุลเงิน (ผู้เป็นเจ้าของหรือผู้ดูแลระบบ)")
-    .addUserOption(o => o.setName("user").setDescription("เจ้าของคนใหม่").setRequired(true)).addStringOption(codeOpt()),
+  new SlashCommandBuilder().setName("transfer").setDescription("โอนความเป็นเจ้าของสกุลเงิน (เจ้าของหรือผู้ดูแลระบบ)")
+    .addUserOption(o => o.setName("user").setDescription("เจ้าของคนใหม่").setRequired(true)).addStringOption(codeOpt())
+    .addBooleanOption(o => o.setName("force").setDescription("ผู้ดูแลระบบโอนโดยไม่ต้องให้เจ้าของเดิมดำเนินการ (ต้องระบุเหตุผล)"))
+    .addStringOption(o => o.setName("reason").setDescription("เหตุผลในการโอน โดยเฉพาะเมื่อใช้ force").setMaxLength(160)),
+  new SlashCommandBuilder().setName("บัญชี").setDescription("เครื่องมือดูแลบัญชีและสิทธิ์เจ้าของสกุลเงิน (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
+    .addSubcommand(s => s.setName("ตรวจสอบ").setDescription("ตรวจสอบบัญชี ผู้ถือครอง และสถานะการใช้งาน")
+      .addStringOption(o => o.setName("ผู้ใช้").setDescription("Discord User ID ของบัญชีที่ต้องการตรวจสอบ").setRequired(true).setMinLength(17).setMaxLength(20)))
+    .addSubcommand(s => s.setName("รายการ").setDescription("แสดงสกุลเงินและเจ้าของทั้งหมดในระบบ"))
+    .addSubcommand(s => s.setName("ประวัติ").setDescription("ตรวจสอบประวัติการโอนเจ้าของโดยแอดมิน")
+      .addStringOption(o => o.setName("รหัส").setDescription("กรองตามรหัสสกุลเงิน (ไม่ระบุ = ล่าสุดทั้งหมด)").setMinLength(3).setMaxLength(10)))
+    .addSubcommand(s => s.setName("โอนย้าย").setDescription("บังคับย้ายเจ้าของ แม้เจ้าของเดิมเข้าเซิร์ฟเวอร์ไม่ได้")
+      .addStringOption(o => o.setName("รหัส").setDescription("รหัสสกุลเงิน").setRequired(true).setMinLength(3).setMaxLength(10))
+      .addStringOption(o => o.setName("เจ้าของใหม่").setDescription("Discord User ID ของสมาชิกใหม่").setRequired(true).setMinLength(17).setMaxLength(20))
+      .addStringOption(o => o.setName("เหตุผล").setDescription("เหตุผลในการบังคับโอน ซึ่งจะถูกบันทึกในประวัติ").setRequired(true).setMaxLength(160))
+      .addBooleanOption(o => o.setName("ยืนยัน").setDescription("ยืนยันการเปลี่ยนเจ้าของทันที").setRequired(true)))
+    .addSubcommand(s => s.setName("แจ้งเตือน").setDescription("เปิดหรือปิดการแจ้งเตือนส่วนตัวแทนผู้ใช้")
+      .addStringOption(o => o.setName("ผู้ใช้").setDescription("Discord User ID").setRequired(true).setMinLength(17).setMaxLength(20))
+      .addBooleanOption(o => o.setName("เปิด").setDescription("เปิดหรือปิดการแจ้งเตือน").setRequired(true))),
   new SlashCommandBuilder().setName("alert").setDescription("ตั้งแจ้งเตือนเมื่ออัตราแลกเปลี่ยนหรือราคาทองคำถึงเป้าหมาย")
     .addSubcommand(s => s.setName("add").setDescription("เพิ่มการแจ้งเตือน (ราคาเทียบ USD ต่อ 1 หน่วย; ทองคำ XAU ต่อทรอยออนซ์)")
       .addStringOption(codeOpt(true))
@@ -158,8 +174,137 @@ export async function reconcileRates() {
   return { checked: cs.length, repaired, missing };
 }
 
+const validDiscordId = id => /^\d{17,20}$/.test(String(id || ""));
+
+// โอนเจ้าของแบบรวมศูนย์ เพื่อให้คำสั่งของเจ้าของและคำสั่งแอดมินใช้กฎเดียวกัน
+async function transferOwnership({ code, newOwner, actorId, force = false, reason = "", deps }) {
+  const C = String(code || "").trim().toUpperCase();
+  const targetId = String(newOwner?.id || "");
+  if (!/^[A-Z0-9]{3,10}$/.test(C)) return { error: "รหัสสกุลเงินไม่ถูกต้อง" };
+  if (!validDiscordId(targetId)) return { error: "Discord User ID ของเจ้าของใหม่ไม่ถูกต้อง" };
+  if (!newOwner || newOwner.bot) return { error: "ไม่สามารถโอนให้บัญชีบอทได้" };
+
+  const [c] = await q("select *, coalesce(kind,'rp') as k from currencies where code=?", [C]);
+  if (!c || !EDITABLE.has(c.k)) return { error: "ไม่พบสกุลเงินโรลเพลย์หรือสกุลเงินรวมที่สามารถโอนได้" };
+  if (c.owner_id === targetId) return { error: "บัญชีนี้เป็นเจ้าของสกุลเงินดังกล่าวอยู่แล้ว" };
+
+  // ยังคงรักษากฎ 1 บัญชีต่อ 1 สกุลเงินโรลเพลย์ เพื่อไม่ให้ข้อมูลเจ้าของซ้ำซ้อน
+  if (c.k === "rp") {
+    const [has] = await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp' and code!=? limit 1", [targetId, C]);
+    if (has) return { error: `ผู้รับมีสกุลเงินโรลเพลย์ ${has.code} อยู่แล้ว ต้องจัดการบัญชีนั้นก่อนจึงจะรับ ${C} ได้` };
+  }
+
+  // แม้แอดมินจะเป็นผู้สั่งโอนแทนเจ้าของเดิม ก็ยังคงป้องกันผู้รับที่ถือสกุลเงินนี้ในตลาดเทรด
+  const block = await roleBlock(targetId, [C]);
+  if (block) return { error: block };
+  if (force && !String(reason || "").trim()) return { error: "การโอนแบบบังคับต้องระบุเหตุผลเพื่อบันทึกการตรวจสอบ" };
+
+  const oldOwner = c.owner_id || "";
+  const reasonText = String(reason || (force ? "การโอนโดยผู้ดูแลระบบ" : "เจ้าของเดิมร้องขอ")).trim().slice(0, 160);
+  const sql = [
+    `update currencies set owner_id=${sq(targetId)} where code=${sq(C)};`,
+    `update contracts set status='terminated' where code=${sq(C)} and status in ('pending','accepted');`,
+    `delete from representatives where code=${sq(C)} and user_id=${sq(targetId)};`,
+    // ส่งต่อรายการที่ยังรอการตอบรับให้เจ้าของใหม่ ไม่เปลี่ยนประวัติที่เสร็จสิ้นแล้ว
+    `update awb_events set owner_id=${sq(targetId)} where code=${sq(C)} and status='pending';`,
+    `update coop_proposals set target_owner=${sq(targetId)} where target_code=${sq(C)} and status='pending';`,
+    `insert into edit_log (code,by_id,field,old_v,new_v) values (${sq(C)},${sq(actorId)},'owner',${sq(oldOwner)},${sq(targetId)});`,
+  ];
+  if (force) sql.push(`insert into account_admin_log (actor_id,action,code,old_owner_id,new_owner_id,reason) values (${sq(actorId)},'forced_owner_transfer',${sq(C)},${sq(oldOwner)},${sq(targetId)},${sq(reasonText)});`);
+  await q(sql.join("\n"));
+
+  contractMod.invalidate();
+  queueSync(C);
+  deps.noteMember(newOwner, newOwner.displayName || newOwner.globalName || newOwner.username);
+  const [eventOffers, coopOffers] = await Promise.all([
+    deps.resendPendingEvents ? deps.resendPendingEvents(C, targetId).catch(() => ({ sent: 0, total: 0 })) : Promise.resolve({ sent: 0, total: 0 }),
+    deps.resendPendingCoop ? deps.resendPendingCoop(C, targetId).catch(() => ({ sent: 0, total: 0 })) : Promise.resolve({ sent: 0, total: 0 }),
+  ]);
+  const delivery = await deps.sendContract(targetId, C, null);
+  const e = new EmbedBuilder().setColor(COL.blue).setTitle(`${force ? "บังคับโอน" : "โอน"}ความเป็นเจ้าของ${kindTh(c.k)} · ${C}`)
+    .setDescription(`${c.name} (${C})\nจาก ${oldOwner ? `<@${oldOwner}>` : "ไม่มีเจ้าของเดิม"} ไปยัง <@${targetId}>\nดำเนินการโดย <@${actorId}>\nเหตุผล: ${reasonText}`)
+    .setFooter(foot()).setTimestamp();
+  announce({ embeds: [e] });
+  return { code: C, oldOwner, newOwner: targetId, contractSent: !!delivery?.sent, eventOffers, coopOffers, kind: c.k, name: c.name, reason: reasonText };
+}
+
 export async function handle(i, say, deps) {
   const n = i.commandName, sub = i.options.getSubcommand(false), isAdmin = !!i.memberPermissions?.has(ADMIN), uid = i.user.id;
+
+  if (n === "บัญชี") {
+    if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
+
+    if (sub === "ตรวจสอบ") {
+      const targetId = i.options.getString("ผู้ใช้").trim();
+      if (!validDiscordId(targetId)) return say("รูปแบบ Discord User ID ไม่ถูกต้อง");
+      const [user, currencies, trader, lots, flags, alerts, contracts] = await Promise.all([
+        i.client.users.fetch(targetId).catch(() => null),
+        q("select code,name,country,coalesce(kind,'rp') as kind,rate,locked from currencies where owner_id=? order by kind,code", [targetId]),
+        q("select status,cash,start_cash,note,created_at from traders where user_id=?", [targetId]),
+        q("select count(*) as n,count(distinct code) as codes,coalesce(sum(qty),0) as qty from trade_lots where user_id=?", [targetId]),
+        q("select count(*) as n from trade_flags where user_id=? and status='open'", [targetId]),
+        q("select count(*) as n from alerts where user_id=? and fired_at is null", [targetId]),
+        q("select code,status,version,created_at from contracts where user_id=? order by id desc limit 5", [targetId]),
+      ]);
+      const t = trader[0], l = lots[0] || { n: 0, codes: 0, qty: 0 };
+      const tStatus = { active: "ใช้งาน", review: "รอตรวจสอบ", suspended: "ระงับ", closed: "ปิดแล้ว" };
+      const cStatus = { accepted: "ยอมรับแล้ว", pending: "รอยอมรับ", terminated: "ยุติแล้ว", expired: "หมดอายุ", declined: "ปฏิเสธ", superseded: "ถูกแทนที่" };
+      const owned = currencies.length ? currencies.map(c => `**${c.code}** · ${c.name} (${c.kind === "union" ? "สกุลเงินรวม" : "โรลเพลย์"}) · ${fmt(c.rate)} USD${c.locked ? " · ล็อกอัตรา" : ""}`).join("\n") : "ไม่มีสกุลเงินที่เป็นเจ้าของ";
+      const contractText = contracts.length ? contracts.map(c => `${c.code} · ${cStatus[c.status] || c.status} · v${c.version}`).join("\n") : "ไม่พบประวัติสัญญา";
+      const e = new EmbedBuilder().setColor(COL.blue).setTitle("ผลตรวจสอบบัญชีผู้ใช้")
+        .setDescription(`ผู้ใช้: ${user ? `${user.globalName || user.username} (${user.username})` : "ไม่สามารถเรียกข้อมูลโปรไฟล์ได้"}\nDiscord ID: ${targetId}\nสถานะการแจ้งเตือน: ${(await getMeta("dm:" + targetId)) === "0" ? "ปิด" : "เปิด"}`)
+        .addFields(
+          { name: `สกุลเงินที่เป็นเจ้าของ (${currencies.length})`, value: owned.slice(0, 1000) },
+          { name: "บัญชีตลาดจำลอง", value: t ? `สถานะ: ${tStatus[t.status] || t.status}\nเงินคงเหลือ: ${fmt(t.cash)} USD-equivalent\nเงินตั้งต้น: ${fmt(t.start_cash)} USD-equivalent\nถือครอง ${l.n} รายการ · ${l.codes} สกุลเงิน · ปริมาณรวม ${fmt(l.qty)}\nรายการรอตรวจสอบ: ${flags[0]?.n || 0}` : "ยังไม่มีบัญชีตลาดจำลอง" },
+          { name: "การแจ้งเตือน", value: `รายการที่ยังทำงาน: ${alerts[0]?.n || 0}` , inline: true },
+          { name: "สัญญาล่าสุด", value: contractText.slice(0, 1000) });
+      return say({ embeds: [e.setFooter(foot()).setTimestamp()] });
+    }
+
+    if (sub === "รายการ") {
+      const [total] = await q("select count(*) as n from currencies where coalesce(kind,'rp') in ('rp','union')");
+      const [owned] = await q("select count(*) as n from currencies where coalesce(kind,'rp') in ('rp','union') and owner_id is not null");
+      const rs = await q("select code,name,coalesce(kind,'rp') as kind,owner_id from currencies where coalesce(kind,'rp') in ('rp','union') order by code limit 35");
+      const lines = rs.map(c => `**${c.code}** · ${c.name} · ${c.kind === "union" ? "รวม" : "RP"} · ${c.owner_id ? `<@${c.owner_id}>` : "ไม่มีเจ้าของ"}`);
+      const e = new EmbedBuilder().setColor(COL.blue).setTitle("ทะเบียนเจ้าของสกุลเงิน")
+        .setDescription(`สกุลเงินทั้งหมด ${total.n} · มีเจ้าของ ${owned.n} · ไม่มีเจ้าของ ${total.n - owned.n}\n\n${lines.join("\n") || "ไม่มีข้อมูล"}${total.n > rs.length ? `\n\nแสดง ${rs.length} จาก ${total.n} รายการแรก` : ""}`)
+        .setFooter(foot()).setTimestamp();
+      return say({ embeds: [e] });
+    }
+
+    if (sub === "ประวัติ") {
+      const code = i.options.getString("รหัส")?.trim().toUpperCase() || null;
+      const logs = await q(`select actor_id,code,old_owner_id,new_owner_id,reason,created_at from account_admin_log ${code ? "where code=?" : ""} order by id desc limit 15`, code ? [code] : []);
+      if (!logs.length) return say("ไม่พบประวัติการโอนแบบแอดมิน" + (code ? ` ของ ${code}` : ""));
+      const lines = logs.map(r => `<t:${unix(r.created_at)}:R> **${r.code}**\n${r.old_owner_id ? `<@${r.old_owner_id}>` : "ไม่มีเจ้าของเดิม"} → <@${r.new_owner_id}> · โดย <@${r.actor_id}>\n> ${String(r.reason || "-").slice(0, 180)}`);
+      const e = new EmbedBuilder().setColor(COL.blue).setTitle(`ประวัติการโอนเจ้าของโดยแอดมิน${code ? " · " + code : ""}`)
+        .setDescription(lines.join("\n\n").slice(0, 3900)).setFooter(foot()).setTimestamp();
+      return say({ embeds: [e] });
+    }
+
+    if (sub === "โอนย้าย") {
+      if (!i.options.getBoolean("ยืนยัน")) return say("ยังไม่ได้ยืนยันการโอน ระบบยังไม่มีการเปลี่ยนแปลงข้อมูล");
+      const targetId = i.options.getString("เจ้าของใหม่").trim();
+      if (!validDiscordId(targetId)) return say("รูปแบบ Discord User ID ของเจ้าของใหม่ไม่ถูกต้อง");
+      const member = await i.guild.members.fetch(targetId).catch(() => null);
+      if (!member || member.user?.bot) return say("ไม่พบสมาชิกปลายทางในเซิร์ฟเวอร์ หรือบัญชีปลายทางเป็นบอท กรุณาใช้ ID ของสมาชิกที่ยังอยู่ในเซิร์ฟเวอร์");
+      const result = await transferOwnership({ code: i.options.getString("รหัส"), newOwner: member.user, actorId: uid, force: true,
+        reason: i.options.getString("เหตุผล"), deps });
+      if (result.error) return say(result.error);
+      return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("บังคับโอนเจ้าของสำเร็จ")
+        .setDescription(`สกุลเงิน **${result.code} · ${result.name}**\nเจ้าของเดิม: ${result.oldOwner ? `<@${result.oldOwner}>` : "ไม่มีเจ้าของเดิม"}\nเจ้าของใหม่: <@${result.newOwner}>\nผู้ดำเนินการ: <@${uid}>\nเหตุผล: ${result.reason}\n\n${result.contractSent ? "ส่งสัญญาฉบับปัจจุบันให้เจ้าของใหม่ทาง DM แล้ว" : "ส่ง DM ไม่สำเร็จ เจ้าของใหม่สามารถใช้ /mycurrency เพื่อตรวจสอบสัญญาได้"}
+ส่งต่อข้อเสนอเหตุการณ์ ${result.eventOffers?.sent || 0}/${result.eventOffers?.total || 0} รายการ · ความร่วมมือ ${result.coopOffers?.sent || 0}/${result.coopOffers?.total || 0} รายการ`)
+        .setFooter(foot()).setTimestamp()] });
+    }
+
+    if (sub === "แจ้งเตือน") {
+      const targetId = i.options.getString("ผู้ใช้").trim();
+      if (!validDiscordId(targetId)) return say("รูปแบบ Discord User ID ไม่ถูกต้อง");
+      const on = i.options.getBoolean("เปิด");
+      await setMeta("dm:" + targetId, on ? "1" : "0");
+      return say(`${on ? "เปิด" : "ปิด"}การแจ้งเตือนส่วนตัวให้ <@${targetId}> เรียบร้อยแล้ว`);
+    }
+  }
 
   if (n === "reconcile") {
     if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");
@@ -223,23 +368,17 @@ export async function handle(i, say, deps) {
   }
 
   if (n === "transfer") {
-    const c = await loadMine(uid, i.options.getString("code")), u = i.options.getUser("user");
+    const u = i.options.getUser("user"), code = i.options.getString("code");
+    const requestedForce = !!i.options.getBoolean("force"), reason = i.options.getString("reason") || "";
+    if (requestedForce && !isAdmin) return say("เฉพาะผู้ดูแลระบบเท่านั้นที่ใช้การโอนแบบบังคับได้");
+    const c = await loadMine(uid, code);
     if (!c || !EDITABLE.has(c.k)) return say("ไม่พบสกุลเงินที่สามารถโอนได้");
     if (c.owner_id !== uid && !isAdmin) return say("เฉพาะเจ้าของสกุลเงินหรือผู้ดูแลระบบเท่านั้นที่สามารถโอนได้");
-    if (u.bot || u.id === c.owner_id) return say("ไม่สามารถโอนให้บอทหรือเจ้าของเดิมได้");
-    { const tb = await roleBlock(u.id, [c.code]); if (tb) return say(tb); }       // ผู้ที่ถือสกุลเงินนี้ในบัญชีเทรด รับโอนไม่ได้จนกว่าจะขายหมด
-    const [has] = await q("select code from currencies where owner_id=? and coalesce(kind,'rp')=?", [u.id, c.k]);
-    if (has && c.k === "rp") return say(`<@${u.id}> มีสกุลเงิน ${has.code} อยู่แล้ว (1 บัญชีต่อ 1 สกุลเงินโรลเพลย์)`);
-    deps.noteMember(u, i.options.getMember("user")?.displayName);
-    await q([`update currencies set owner_id=${sq(u.id)} where code=${sq(c.code)};`,
-      `update contracts set status='terminated' where code=${sq(c.code)} and status in ('pending','accepted');`,
-      `delete from representatives where code=${sq(c.code)} and user_id=${sq(u.id)};`,
-      `insert into edit_log (code,by_id,field,old_v,new_v) values (${sq(c.code)},${sq(uid)},'owner',${sq(c.owner_id || "")},${sq(u.id)});`].join("\n"));
-    queueSync(c.code);                                      // ย้ายยศจากเจ้าของเดิมไปเจ้าของใหม่
-    const r = await deps.sendContract(u.id, c.code, null);
-    announce({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`โอนความเป็นเจ้าของ${kindTh(c.k)} · ${c.code}`)
-      .setDescription(`${c.name} (${c.code}) โอนจาก ${c.owner_id ? `<@${c.owner_id}>` : "ระบบ"} ไปยัง <@${u.id}>`).setFooter(foot()).setTimestamp()] });
-    return say(`โอนสกุลเงิน ${c.code} ให้ <@${u.id}> เรียบร้อยแล้ว ${r.sent ? "ระบบส่งสัญญาให้เจ้าของใหม่ทางข้อความส่วนตัวแล้ว" : "ไม่สามารถส่งสัญญาทางข้อความส่วนตัวได้ ให้เจ้าของใหม่ใช้คำสั่ง /mycurrency เพื่อยอมรับสัญญา"}`);
+    const force = requestedForce || c.owner_id !== uid;
+    if (force && !reason.trim()) return say("การโอนโดยผู้ดูแลระบบต้องระบุเหตุผลในช่อง reason เพื่อบันทึกการตรวจสอบ");
+    const result = await transferOwnership({ code: c.code, newOwner: u, actorId: uid, force, reason, deps });
+    if (result.error) return say(result.error);
+    return say(`โอนสกุลเงิน ${result.code} ให้ <@${result.newOwner}> เรียบร้อยแล้ว ${result.contractSent ? "ระบบส่งสัญญาให้เจ้าของใหม่ทางข้อความส่วนตัวแล้ว" : "ไม่สามารถส่งสัญญาทางข้อความส่วนตัวได้ ให้เจ้าของใหม่ใช้คำสั่ง /mycurrency เพื่อตรวจสอบสัญญา"}`);
   }
 
   if (n === "alert") {

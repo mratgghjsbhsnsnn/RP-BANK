@@ -219,6 +219,31 @@ export async function createOffer(c, opts = {}) {
   return how;
 }
 
+// ส่งข้อเสนอที่ยังรอการตอบรับให้เจ้าของใหม่อีกครั้งหลังการโอนบัญชี
+export async function resendPendingOwnerOffers(code, ownerId) {
+  const C = String(code || "").toUpperCase();
+  const [c] = await q("select code,name,country,rate from currencies where code=?", [C]);
+  if (!c) return { sent: 0, total: 0 };
+  const pending = await q("select * from awb_events where code=? and owner_id=? and status='pending' order by id", [C, String(ownerId)]);
+  let sent = 0;
+  for (const ev of pending) {
+    const payload = await offerPayload(ev, c);
+    let ok = await dm(ownerId, payload);
+    if (!ok) {
+      try {
+        const id = await feed.channelOf("events") || await getMeta("announce");
+        if (id) {
+          const ch = await ctx.bot.channels.fetch(id);
+          await ch.send({ content: `<@${ownerId}> มีข้อเสนอเหตุการณ์ที่ยังรอการตอบรับสำหรับสกุลเงิน ${C}`, ...payload, allowedMentions: { users: [String(ownerId)] } });
+          ok = true;
+        }
+      } catch (err) { console.error("event owner transfer offer:", err.message); }
+    }
+    if (ok) sent++;
+  }
+  return { sent, total: pending.length };
+}
+
 // สกุลเงินที่มีสิทธิ์รับเหตุการณ์: มีเจ้าของ ไม่ล็อก ยังมีมูลค่า เจ้าของยอมรับสัญญาฉบับปัจจุบัน เลือกภูมิภาคแล้ว ไม่มีข้อเสนอค้าง และเจ้าของไม่ปิดการแจ้งเตือน
 async function eligible({ minAgeDays = NEW_CURRENCY_DAYS, cooldownDays = 0 } = {}) {
   const rs = await q(`select c.code,c.name,c.country,c.rate,c.owner_id from currencies c
