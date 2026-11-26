@@ -367,6 +367,13 @@ export const SCHEMA = [
      code text not null, kind text not null, amount real, detail text, created_at text default (datetime('now'))
    );`,
   `create index if not exists ix_elog_code on econ_log(code, kind, created_at);`,
+  // ===== v3.4.0 บัญชีเว็บ =====
+  `create table if not exists web_accounts (user_id text primary key, salt text not null, pw_hash text not null, is_admin integer default 0, disabled integer default 0, created_at text default (datetime('now')), last_login text);`,
+  `create table if not exists web_codes (user_id text primary key, code_hash text not null, is_admin integer default 0, issued_by text, expires_at text not null);`,
+  `create table if not exists web_sessions (token_hash text primary key, user_id text not null, expires_at text not null, created_at text default (datetime('now')));`,
+  `create index if not exists ix_ws_user on web_sessions(user_id);`,
+  `create table if not exists web_audit (id integer primary key autoincrement, user_id text, kind text, detail text, created_at text default (datetime('now')));`,
+  `create index if not exists ix_wa_user on web_audit(user_id, kind, created_at);`,
 
 ];
 

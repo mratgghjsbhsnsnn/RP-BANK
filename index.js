@@ -17,6 +17,7 @@ import * as feed from "./feed.js";
 import * as phases from "./phases.js";
 import * as extras from "./extras.js";
 import * as trade from "./trade.js";
+import * as webacct from "./webacct.js";
 import * as coop from "./coop.js";
 import * as drift from "./drift.js";
 import * as pressure from "./pressure.js";
@@ -650,29 +651,29 @@ const chOpt = o => o.setName("channel").setDescription("ห้อง หมว�
   .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildForum, ChannelType.GuildCategory);
 const usdOpt = o => o.setName("usd").setDescription("อัตราแลกเปลี่ยนต่อ 1 หน่วย เป็นดอลลาร์สหรัฐ").setRequired(true).setMinValue(0.0001).setMaxValue(10000);
 const commands = [
-  new SlashCommandBuilder().setName("help").setDescription("แสดงคู่มือการใช้งานระบบ AWB"),
-  new SlashCommandBuilder().setName("rate").setDescription("ตรวจสอบอัตราแลกเปลี่ยนและแนวโน้ม (เลือกได้หลายสกุลหรือทั้งตลาด)")
+  new SlashCommandBuilder().setName("help").setDescription("ดูวิธีใช้คำสั่งและระบบ AWB"),
+  new SlashCommandBuilder().setName("rate").setDescription("ดูอัตราแลกเปลี่ยนและแนวโน้มของสกุลเงินที่เลือก หรือดูทั้งตลาด")
     .addStringOption(multiOpt(false, "สกุลเงิน หลายสกุลได้ เช่น THB,JPY หรือ ALL (เว้นว่าง = ทั้งตลาด)"))
     .addStringOption(o => o.setName("sort").setDescription("เรียงลำดับเมื่อแสดงหลายสกุล").addChoices({ name: "การเปลี่ยนแปลงมากสุด", value: "change" }, { name: "รหัส", value: "code" }, { name: "อัตรา", value: "rate" }, { name: "แนวโน้ม 7 วัน", value: "week" }))
     .addIntegerOption(o => o.setName("limit").setDescription("จำนวนที่แสดง 5 ถึง 40 (ค่าเริ่มต้น 25)").setMinValue(5).setMaxValue(40)),
-  new SlashCommandBuilder().setName("market").setDescription("แสดงภาวะตลาดสกุลเงินโดยสรุป"),
-  new SlashCommandBuilder().setName("convert").setDescription("แปลงสกุลเงินพร้อมแสดงแนวโน้มของคู่สกุลเงิน")
+  new SlashCommandBuilder().setName("market").setDescription("ดูภาพรวมว่าตลาดค่าเงินกำลังเป็นอย่างไร"),
+  new SlashCommandBuilder().setName("convert").setDescription("คำนวณแลกเงินระหว่างสองสกุล พร้อมดูแนวโน้มราคา")
     .addNumberOption(o => o.setName("amount").setDescription("จำนวนเงิน").setRequired(true))
     .addStringOption(o => o.setName("from").setDescription("สกุลเงินต้นทาง").setRequired(true))
     .addStringOption(o => o.setName("to").setDescription("สกุลเงินปลายทาง").setRequired(true)),
-  new SlashCommandBuilder().setName("createcurrency").setDescription("ยื่นคำขอเปิดสกุลเงิน (ระบบส่งสัญญาทางข้อความส่วนตัว)")
+  new SlashCommandBuilder().setName("createcurrency").setDescription("ขอเปิดสกุลเงินใหม่ แล้วรอรับสัญญาทางข้อความส่วนตัว")
     .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน 3 ตัวอักษร เช่น XYZ").setRequired(true).setMinLength(3).setMaxLength(3))
     .addStringOption(o => o.setName("name").setDescription("ชื่อสกุลเงิน").setRequired(true).setMaxLength(40))
     .addStringOption(o => o.setName("country").setDescription("ประเทศ").setRequired(true).setMaxLength(40))
     .addNumberOption(usdOpt),
-  new SlashCommandBuilder().setName("mycurrency").setDescription("แสดงข้อมูลสกุลเงิน สถิติเหตุการณ์ และสถานะสัญญาของท่าน").addStringOption(multiOpt(false, "สกุลเงินที่จะดู หลายสกุลได้ หรือ ALL = สรุปทุกสกุลของท่าน")),
-  new SlashCommandBuilder().setName("events").setDescription("แสดงเหตุการณ์ล่าสุดที่เจ้าของสกุลเงินยอมรับแล้ว").addStringOption(multiOpt(false, "กรองตามสกุลเงิน หลายสกุลได้ (เว้นว่าง = ทั้งหมด)"))
+  new SlashCommandBuilder().setName("mycurrency").setDescription("ดูข้อมูลสกุลเงิน เหตุการณ์ และสถานะสัญญาของตัวเอง").addStringOption(multiOpt(false, "สกุลเงินที่จะดู หลายสกุลได้ หรือ ALL = สรุปทุกสกุลของท่าน")),
+  new SlashCommandBuilder().setName("events").setDescription("ดูเหตุการณ์ล่าสุดที่เจ้าของสกุลเงินกดยอมรับแล้ว").addStringOption(multiOpt(false, "กรองตามสกุลเงิน หลายสกุลได้ (เว้นว่าง = ทั้งหมด)"))
     .addStringOption(o => o.setName("status").setDescription("สถานะเหตุการณ์ (ค่าเริ่มต้น ที่ยอมรับแล้ว)").addChoices({ name: "ยอมรับแล้ว", value: "accepted" }, { name: "ปฏิเสธ", value: "declined" }, { name: "สิ้นสุดระยะเวลา", value: "expired" }, { name: "รอตอบรับ", value: "pending" }, { name: "ทั้งหมด", value: "all" })),
-  new SlashCommandBuilder().setName("situation").setDescription("บันทึกสถานการณ์หรือประกาศเพื่อประกอบการวิเคราะห์")
+  new SlashCommandBuilder().setName("situation").setDescription("ส่งข่าวหรือเล่าเหตุการณ์ที่เกิดขึ้น เพื่อให้ระบบนำไปวิเคราะห์")
     .addStringOption(o => o.setName("text").setDescription("ข้อความสถานการณ์หรือประกาศ").setRequired(true).setMaxLength(1500)),
-  new SlashCommandBuilder().setName("notify").setDescription("ตั้งค่าการรับการแจ้งเตือนทางข้อความส่วนตัว")
+  new SlashCommandBuilder().setName("notify").setDescription("เลือกว่าจะรับข้อความแจ้งเตือนส่วนตัวหรือไม่")
     .addBooleanOption(o => o.setName("on").setDescription("เปิดการแจ้งเตือน").setRequired(true)),
-  new SlashCommandBuilder().setName("audit").setDescription("ตรวจสอบเหตุผลและประวัติการเปลี่ยนแปลงอัตราแลกเปลี่ยน")
+  new SlashCommandBuilder().setName("audit").setDescription("ดูประวัติว่าอัตราแลกเปลี่ยนเปลี่ยนไปเมื่อไร และเพราะอะไร")
     .addSubcommand(s => s.setName("code").setDescription("ประวัติการเปลี่ยนแปลงของสกุลเงิน").addStringOption(codeOpt))
     .addSubcommand(s => s.setName("why").setDescription("ดูเหตุผล ที่มา และวิธีคำนวณการเปลี่ยนแปลงของสกุลเงินในรอบที่ระบุ").addStringOption(codeOpt).addIntegerOption(o => o.setName("id").setDescription("เลขรอบ (เว้นว่าง = รอบล่าสุดที่มีการเปลี่ยนแปลง)")))
     .addSubcommand(s => s.setName("run").setDescription("สรุปรอบการวิเคราะห์ (ผู้ดูแลระบบ)").addIntegerOption(o => o.setName("id").setDescription("เลขรอบ (เว้นว่าง = ล่าสุด)")))
@@ -708,11 +709,11 @@ const commands = [
     .addSubcommand(s => s.setName("remove").setDescription("นำออกจากรายการ").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
-  ...attack.commands, ...region.commands, ...economy.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
+  ...attack.commands, ...region.commands, ...economy.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
 ].map(c => c.setDMPermission(false));
 
 const ADMIN_CMDS = new Set(["recheck", "dbusage", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "autochannel", "event", "watch", "rep", "contract", "tradeadmin", "pressure", "logs", "บัญชี"]);
-const EPH = new Set(["recheck", "aimodels", "reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "coop", "pressure", "logs", "บัญชี"]);
+const EPH = new Set(["recheck", "aimodels", "reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -755,7 +756,7 @@ async function onCommand(i) {
         .addFields({ name: "คำสั่งที่กินโควตามากที่สุด", value: ("```\n" + (r.top.map(t => `${String(t.k).slice(0, 38).padEnd(38)} x${t.n} r${t.r} w${t.w}`).join("\n") || "-") + "\n```").slice(0, 1000) })
         .setFooter(foot())] });
     }
-    for (const m of [events, feed, logger, extras, trade, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, ra, aimodels, recheck]) if ((await m.handle(i, say, deps)) !== false) return;
+    for (const m of [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, ra, aimodels, recheck]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
         .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ")
