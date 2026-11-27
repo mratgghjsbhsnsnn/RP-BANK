@@ -43,15 +43,21 @@ export const RULES = Object.freeze({
     eventScale: 36,
     offerEventScale: 4.5,
     offerEventMaxPct: 4,
-    maxIssueDirectPct: 5.0,
+    maxIssueDirectPct: 9.0,            // เพดานผลต่อ 1 ประเด็น (v4.0.0: จาก 5.0) ยังถูกจำกัดด้วยค่า high ของคณะผู้วิเคราะห์ และต้องมีหลายประเด็น/หลายแหล่งจึงเกิน 3.5% ได้
     directTotalPct: 16.0,
     indirectPerFactorPct: 0.6,
     indirectTotalPct: 1.2,
     singleIssuePct: 3.5,
+    lowEvidencePct: 3.0,               // ถ้ามีแต่ประกาศแผน/พูดลอย (ไม่มีเรื่องที่ in_progress หรือ done เลย) ผลรวมไม่เกินร้อยละนี้ (v4.0.0)
     ownerOnlyPct: 0.65,
     noProfilePct: 3.5,
     evidenceFallback: 0.25,
     sourceTrust: Object.freeze({ owner: 0.45, rep: 0.72, public: 0.58, reaction: 0.25, system: 1, world: 0.62 }),
+    // น้ำหนักตามสถานะความเป็นจริงของเรื่อง (v4.0.0) — เดิม done 1 / in_progress 0.42 / announced 0.12 / rhetoric 0.025
+    // ถูกคูณซ้อนกับคุณภาพหลักฐานและความน่าเชื่อถือของแหล่งข่าว ทำให้ผลวิเคราะห์ปกติเหลือเพียง 0.0x–0.2% ปรับใหม่ให้ผลที่มีหลักฐานเห็นได้ชัด
+    realMult: Object.freeze({ done: 1, in_progress: 0.75, announced: 0.5, rhetoric: 0.1 }),
+    // ความน่าเชื่อถือของแหล่ง: ใช้สูตร floor + (1 - floor) × trust แทนการคูณตรง ๆ (คุณภาพหลักฐานถูกนับไปแล้วอีกชั้น) ใส่ 0 เพื่อกลับไปใช้สูตรเดิม
+    sourceTrustFloor: 0.5,
   }),
   bubble: Object.freeze({
     monthlyChance: 0.01,             // สุ่มทั่วโลกเดือนละครั้ง โอกาสเริ่มตรวจ 1%

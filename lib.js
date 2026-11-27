@@ -512,6 +512,7 @@ J. Red team: เหตุใดผลอาจน้อยกว่า กลั
 - ห้ามใช้ความรุนแรงของถ้อยคำเป็นตัวแทนขนาดเศรษฐกิจ
 - หากไม่มีข้อมูลเศรษฐกิจประเทศ ให้ลด confidence และห้ามสร้างตัวเลข GDP/ทุนสำรอง/เงินทุนขึ้นเอง
 - ผลรอบปกติต้องสมดุลกับหลักฐาน ไม่จำกัดให้ทุกสกุลเงินเปลี่ยนเพียงเล็กน้อย หากผลสุทธิเกิน 4% ต้องมีหลักฐานอิสระหลายประเด็นและข้อมูลเศรษฐกิจรองรับ พร้อมผ่านการตรวจสอบเชิงลึกอีกหนึ่งขั้น; ห้ามใช้ระดับวิกฤตจากถ้อยคำหรือเหตุการณ์เดียว
+- เหตุการณ์ดีหรือร้ายมาก ๆ ที่ \"done\" ชัดเจน กระทบเศรษฐกิจสกุลนั้นโดยตรงอย่างหนัก และมีหลักฐานอิสระจากหลายประเด็นหลายแหล่ง อาจประเมินผลสุทธิในช่วง 8–12% ได้ (ตัวเลขในตัวอย่าง JSON เป็นเพียงรูปแบบ ไม่ใช่ขนาดที่ควรให้) แต่ถ้อยคำ ประกาศแผน หรือเหตุการณ์เดียวห้ามเกิน 4% และอย่าให้ทุกสกุลเงินใกล้เพดาน
 - confidence สะท้อนคุณภาพและความเป็นอิสระของหลักฐาน ไม่ใช่ความมั่นใจในการเขียน
 - factors ไม่เกิน 4 รายการ ต้องอ้าง issue จริง ระบุ direct/indirect และกลไกส่งผ่าน
 - หากปัจจัยบวกและลบหักล้างกัน ให้รายงานผลสุทธิใกล้ศูนย์ได้
@@ -536,9 +537,12 @@ const promptHighImpactReview = (world, rel, candidates) => `คุณเป็�
 // ================= กำหนดอัตราใหม่ (กฎอยู่ในโค้ด) =================
 // ไม่มีคะแนนฐานตามชนิดข่าวหรือระดับถ้อยคำอีกต่อไป: หากคณะผู้วิเคราะห์ไม่ให้ค่าที่มีหลักฐานรองรับ ระบบไม่สร้างคะแนนสำรองขึ้นเอง
 // ตัวคูณตามสถานะความเป็นจริง: สิ่งที่เกิดขึ้นแล้วมีน้ำหนักเต็ม นโยบายที่ยังไม่ลงมือทำมีน้ำหนักน้อยมาก
-const REAL_MULT = { done: 1, in_progress: 0.42, announced: 0.12, rhetoric: 0.025 };
+const REAL_MULT = RULES.valuation.realMult;   // ปรับได้ที่ rules.js (valuation.realMult)
 const smoothImpact = value => { const n = Number(value) || 0, a = Math.abs(n); return a < 0.001 ? 0 : Math.sign(n) * (a / (1 + a / RULES.valuation.eventScale)); };
-const sourceTrust = src => Number(RULES.valuation.sourceTrust?.[String(src || "world").toLowerCase()]) || 0.5;
+const sourceTrust = src => {
+  const t = Number(RULES.valuation.sourceTrust?.[String(src || "world").toLowerCase()]) || 0.5, f = Number(RULES.valuation.sourceTrustFloor) || 0;
+  return f + (1 - f) * t;
+};
 const evidenceQuality = issue => {
   const c = Number(issue?.credibility), r = Number(issue?.relevance);
   if (Number.isFinite(c) && Number.isFinite(r)) return clamp(Math.sqrt(clamp(c, 0, 1) * clamp(r, 0, 1)), 0.15, 1);
@@ -679,6 +683,7 @@ function decide(c, x, issues) {
     const before = ch;
     ch = cal.ch === 0 ? 0 : Math.sign(before) === Math.sign(cal.ch) ? Math.sign(cal.ch) * Math.min(Math.abs(cal.ch), Math.abs(before)) : cal.ch;
     calc.cal = { before: +before.toFixed(2), after: +ch.toFixed(2), rows: cal.rows.slice(0, 5) };
+    if (cal.low) { const lo = RULES.valuation.lowEvidencePct; ch = clamp(ch, -lo, lo); calc.low_evidence = true; }   // ไม่มีเรื่องที่ลงมือแล้ว: ผลไม่เกิน lowEvidencePct
   }
 
   // Collapse ต้องมาจากเหตุการณ์วิกฤตที่ผ่านระบบเฉพาะ ไม่อนุญาตให้ข้อความ RP หรือโมเดลตั้งสถานะเอง
