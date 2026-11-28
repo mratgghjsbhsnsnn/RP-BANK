@@ -5,7 +5,8 @@ import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, But
 import { q, dm, COL, foot, CONTRACT_VERSION, sleep, getMeta, setMeta, fmt } from "./lib.js";
 import { RULES as R } from "./rules.js";
 
-const W = R.war, S = R.shield, EC = R.economy, RE = R.reanalysis;
+const W = R.war, S = R.shield, EC = R.economy, RE = R.reanalysis, V = R.valuation;
+const pc = x => Math.round(Number(x) * 100);
 const stakeList = W.stakes.map(x => `${x}%`).join(" · ");
 
 export const CONTRACT_PAGES = [
@@ -21,10 +22,11 @@ export const CONTRACT_PAGES = [
 **หมวด 2 วิธีกำหนดค่าเงิน (ผู้เล่นรับทราบและยอมรับ)**
 2.1 ระบบวิเคราะห์ข้อความโรลเพลย์ในห้องที่ผู้ดูแลระบบกำหนดให้อ่าน คำสั่ง /situation และปฏิกิริยา (✅ ❌) ทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่ง ข้อความถือเป็นข้อเท็จจริงในโลกโรลเพลย์ แต่ไม่ใช่คำสั่งกำหนดอัตรา
 2.2 น้ำหนักข้อมูล: เจ้าของสกุลเงินสูงสุดเมื่อพูดถึงสกุลเงินตน · เจ้าหน้าที่รัฐและผู้แทนที่ผู้ดูแลระบบยืนยันรองลงมา · ผู้เล่นทั่วไปต้องประเมินความน่าเชื่อถือ · ปฏิกิริยาเป็นเพียงหลักฐานประกอบ
-2.3 ผลขึ้นกับสถานะความเป็นจริงของเหตุการณ์: เกิดขึ้นแล้ว 100% · กำลังดำเนินการ 60% · ประกาศหรือสัญญา 25% · พูดลอยๆ 8% คำพูดไม่เท่ากับการกระทำ
-2.4 ผลทางอ้อมต่อประเทศอื่นเกิดเมื่อมีความเชื่อมโยงจริงเท่านั้น ไม่เกิน ±3% ต่อประเด็น และ ±6% รวมต่อรอบ ประเทศที่ไม่เกี่ยวข้องไม่ได้รับผล
+2.3 ผลขึ้นกับสถานะความเป็นจริงของเหตุการณ์: เกิดขึ้นแล้ว ${pc(V.realMult.done)}% · กำลังดำเนินการ ${pc(V.realMult.in_progress)}% · ประกาศหรือสัญญา ${pc(V.realMult.announced)}% · พูดลอยๆ ${pc(V.realMult.rhetoric)}% (น้ำหนักนี้คูณกับคุณภาพหลักฐานและความน่าเชื่อถือของแหล่งข่าวอีกชั้น) คำพูดไม่เท่ากับการกระทำ
+2.4 ผลทางอ้อมต่อประเทศอื่นเกิดเมื่อมีความเชื่อมโยงจริงเท่านั้น ไม่เกิน ±${V.indirectPerFactorPct}% ต่อประเด็น และ ±${V.indirectTotalPct}% รวมต่อรอบ ประเทศที่ไม่เกี่ยวข้องไม่ได้รับผล
 2.5 ทุกการเปลี่ยนแปลงทยอยปรับเป็น 2 ถึง 10 เฟส เฟสละ ${R.phaseMinutes} นาที ไม่กระโดดทีเดียว และสามารถสูญเสียมูลค่าทั้งหมดได้เมื่อมีเหตุผลหนักแน่น
-2.6 ทุกการเปลี่ยนแปลงบันทึกเหตุผลและที่มา ตรวจย้อนหลังด้วย /audit why ผู้เล่นยื่นข้อสงสัยด้วย /dispute ผู้ดูแลระบบอาจแก้ไขหรือย้อนกลับรอบการวิเคราะห์ได้ และการแก้ไขถูกบันทึกในบันทึกตรวจสอบ`,
+2.6 ทุกการเปลี่ยนแปลงบันทึกเหตุผลและที่มา ตรวจย้อนหลังด้วย /audit why ผู้เล่นยื่นข้อสงสัยด้วย /dispute ผู้ดูแลระบบอาจแก้ไขหรือย้อนกลับรอบการวิเคราะห์ได้ และการแก้ไขถูกบันทึกในบันทึกตรวจสอบ
+2.7 เพดานผลต่อสกุลเงินต่อรอบ ±${V.maxAbsPct}% · ผลเกิน ${V.highReviewPct}% ต้องมีหลักฐานอิสระหลายประเด็นหลายแหล่งและผ่านการตรวจซ้ำเชิงลึก · ประเด็นเดียวหรือแหล่งเดียวไม่เกิน ${V.singleIssuePct}% · ถ้อยคำของเจ้าของสกุลเงินฝ่ายเดียวไม่เกิน ${V.ownerOnlyPct}% · มีแต่ประกาศหรือพูดลอยๆ ไม่เกิน ${V.lowEvidencePct}%`,
 
 `**สัญญา AWB ฉบับที่ ${CONTRACT_VERSION}** · หน้า 2/7
 
@@ -179,7 +181,7 @@ export const gateText = `ท่านยังไม่ได้ยอมรั�
 // ---------- ส่งสัญญาฉบับใหม่ให้ทุกคนย้อนหลัง ----------
 export async function sendCurrentTo(uid, code) {
   await q("update contracts set status='superseded' where user_id=? and code=? and status='pending' and payload is null", [uid, code]);
-  await q("insert into contracts (user_id,code,version,status,payload,expires_at,signed_at) values (?,?,?,?,NULL,NULL,NULL)", [uid, code, CONTRACT_VERSION, "pending"]);
+  await q("insert into contracts (user_id,code,version,status,payload,expires_at,signed_at,created_at) values (?,?,?,?,NULL,NULL,NULL,datetime('now'))", [uid, code, CONTRACT_VERSION, "pending"]);
   const [ct] = await q("select id from contracts where user_id=? and code=? order by id desc limit 1", [uid, code]);
   return { id: ct.id, sent: await sendMessages(uid, contractMessages(ct.id, null, code)) };
 }
@@ -208,7 +210,7 @@ export async function autoRollout() {
 // เตือนผู้ที่ยังไม่ยอมรับ: วันละไม่เกินหนึ่งครั้ง สูงสุด 3 ครั้ง
 export async function tick() {
   try {
-    const rs = await q(`select k.id,k.user_id,k.code,k.created_at from contracts k where k.status='pending' and k.payload is null and k.version=? and k.created_at<datetime('now','-1 day')`, [CONTRACT_VERSION]);
+    const rs = await q(`select k.id,k.user_id,k.code,k.created_at from contracts k where k.status='pending' and k.payload is null and k.version=? and coalesce(k.created_at, datetime('now','-2 days'))<datetime('now','-1 day')`, [CONTRACT_VERSION]);
     for (const k of rs) {
       const key = "ctrem:" + k.id, st = (await getMeta(key)) || "0:0";
       const [n, last] = st.split(":").map(Number);

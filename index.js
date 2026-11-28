@@ -18,6 +18,7 @@ import * as phases from "./phases.js";
 import * as extras from "./extras.js";
 import * as trade from "./trade.js";
 import * as webacct from "./webacct.js";
+import * as sitepages from "./sitepages.js";
 import * as coop from "./coop.js";
 import * as drift from "./drift.js";
 import * as pressure from "./pressure.js";
@@ -717,7 +718,7 @@ const EPH = new Set(["recheck", "aimodels", "reanalyze", "economy", "terms", "re
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
-  await q("insert into contracts (user_id,code,version,status,payload,expires_at,signed_at) values (?,?,?,?,?,?,NULL)",
+  await q("insert into contracts (user_id,code,version,status,payload,expires_at,signed_at,created_at) values (?,?,?,?,?,?,NULL,datetime('now'))",
     [uid, code, CONTRACT_VERSION, "pending", payload ? JSON.stringify(payload) : null, payload ? sqlTime(Date.now() + CONTRACT_HOURS * 3600e3) : null]);
   const [ct] = await q("select id from contracts where user_id=? and code=? order by id desc limit 1", [uid, code]);
   const msgs = contractMod.contractMessages(ct.id, payload, code);
@@ -1090,18 +1091,21 @@ const watchedSources = async g => {
 ra.init({ replayRound, flush, sources: watchedSources, isAnalysisRunning: () => running, reconcile: () => admin.reconcileRates() });
 const G = fn => (...a) => (ra.isBusy() ? undefined : fn(...a));        // ตัวตั้งเวลาทุกระบบหยุดระหว่างวิเคราะห์ใหม่ทั้งระบบ
 
+let CMD_JSON = [];
 bot.once(Events.ClientReady, async () => {
   logger.start();
   try {
     for (const g of bot.guilds.cache.values()) if (g.id !== E.GUILD_ID) g.leave();
     const g = await bot.guilds.fetch(E.GUILD_ID);
     const json = commands.map(c => localizeCommandJSON(c.toJSON()));
+    CMD_JSON = json;
     const h = crypto.createHash("sha1").update(JSON.stringify(json)).digest("hex");
     if ((await getMeta("cmd_hash").catch(() => null)) !== h) { await g.commands.set(json); await setMeta("cmd_hash", h).catch(() => {}); }
     console.log("ลงทะเบียนคำสั่งแล้ว:", json.length);
   } catch (e) { console.error("ลงทะเบียนคำสั่งไม่สำเร็จ:", e.message); }
   try {
     await ensureSchema();
+    await sitepages.publish(CMD_JSON).catch(e => console.error("sitepages:", e.message));   // เผยแพร่กฎ/รายการคำสั่งให้เว็บไซต์
     await region.loadRegions();
     await economy.loadProfiled(true);
     await ra.ready();

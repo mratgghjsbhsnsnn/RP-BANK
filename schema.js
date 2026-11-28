@@ -368,6 +368,7 @@ export const SCHEMA = [
    );`,
   `create index if not exists ix_elog_code on econ_log(code, kind, created_at);`,
   // ===== v3.4.0 บัญชีเว็บ =====
+  `create table if not exists site_pages (slug text primary key, title text not null, body text not null, hash text, updated_at text default (datetime('now')));`,
   `create table if not exists web_accounts (user_id text primary key, salt text not null, pw_hash text not null, is_admin integer default 0, disabled integer default 0, created_at text default (datetime('now')), last_login text);`,
   `create table if not exists web_codes (user_id text primary key, code_hash text not null, is_admin integer default 0, issued_by text, expires_at text not null);`,
   `create table if not exists web_sessions (token_hash text primary key, user_id text not null, expires_at text not null, created_at text default (datetime('now')));`,
@@ -389,6 +390,7 @@ const ALTERS = [
   "alter table world_events add column cause text",
   "alter table strategic_plans add column stake real",
   "alter table strategic_plans add column scouted integer default 0",
+  "alter table contracts add column created_at text",          // เวลาที่ออกสัญญา (v4.0.0: contract.tick และ /audit อ้างคอลัมน์นี้)
 ];
 
 // ตรวจและเพิ่มคอลัมน์ให้ตาราง Ticket ที่มีอยู่ก่อนหน้า โดยไม่ลบหรือสร้างตารางทับข้อมูลเดิม
@@ -485,6 +487,7 @@ export async function ensureSchema() {
     (select rate from rate_history rh where rh.code=currencies.code order by rh.id asc limit 1),
     rate
   ) where initial_rate is null or initial_rate <= 0`).catch(() => {});
+  await q("update contracts set created_at = coalesce(signed_at, datetime('now')) where created_at is null").catch(() => {});   // เติมค่าให้สัญญาเดิม
   await q("create index if not exists ix_awb_group on awb_events(group_id)").catch(() => {});
   if ((await q("select v from meta where k='schema_idx'").catch(() => []))[0]?.v !== "2.5.0") {
     await ensureIndexes();
