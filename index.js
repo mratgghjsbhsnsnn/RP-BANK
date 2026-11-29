@@ -37,6 +37,7 @@ import * as recheck from "./currency-recheck.js";
 import { REGION, d1Report, liteMode, loadAiModels } from "./lib.js";
 import { RULES } from "./rules.js";
 import { localizeCommandJSON } from "./command-locales.js";
+import { ADMIN_ONLY_COMMANDS, applyCommandVisibility } from "./command-visibility.js";
 logger.install();                                                    // ส่งทุกอย่างที่บอทบันทึกไปช่อง log (เปิดใช้งานเมื่อตั้งช่อง)
 import { autocomplete as acHandler, multiOpt } from "./targets.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
@@ -657,6 +658,7 @@ const chOpt = o => o.setName("channel").setDescription("ห้อง หมว�
 const usdOpt = o => o.setName("usd").setDescription("อัตราแลกเปลี่ยนต่อ 1 หน่วย เป็นดอลลาร์สหรัฐ").setRequired(true).setMinValue(0.0001).setMaxValue(10000);
 const commands = [
   new SlashCommandBuilder().setName("help").setDescription("ดูวิธีใช้คำสั่งและระบบ AWB"),
+  new SlashCommandBuilder().setName("helpadmin").setDescription("คู่มือคำสั่งและเครื่องมือสำหรับผู้ดูแลระบบ").setDefaultMemberPermissions(ADMIN),
   new SlashCommandBuilder().setName("rate").setDescription("ดูอัตราแลกเปลี่ยนและแนวโน้มของสกุลเงินที่เลือก หรือดูทั้งตลาด")
     .addStringOption(multiOpt(false, "สกุลเงิน หลายสกุลได้ เช่น THB,JPY หรือ ALL (เว้นว่าง = ทั้งตลาด)"))
     .addStringOption(o => o.setName("sort").setDescription("เรียงลำดับเมื่อแสดงหลายสกุล").addChoices({ name: "การเปลี่ยนแปลงมากสุด", value: "change" }, { name: "รหัส", value: "code" }, { name: "อัตรา", value: "rate" }, { name: "แนวโน้ม 7 วัน", value: "week" }))
@@ -716,10 +718,11 @@ const commands = [
   serverAccess.command,
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
   ...attack.commands, ...region.commands, ...economy.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
-].map(c => c.setDMPermission(false));
+];
+const COMMANDS_WITH_VISIBILITY = applyCommandVisibility(commands, ADMIN);
 
-const ADMIN_CMDS = new Set(["recheck", "dbusage", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "autochannel", "event", "watch", "rep", "contract", "tradeadmin", "pressure", "logs", "บัญชี"]);
-const EPH = new Set(["serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี"]);
+const ADMIN_CMDS = new Set(ADMIN_ONLY_COMMANDS);
+const EPH = new Set(["serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -734,8 +737,9 @@ async function sendContract(uid, code, payload) {
 async function onCommand(i) {
   const n = i.commandName;
   const sub = i.options.getSubcommand(false);
-  if ((ADMIN_CMDS.has(n) || (n === "audit" && !["code", "why"].includes(sub))) && !i.memberPermissions?.has(ADMIN)) return i.reply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ", ...eph });
-  await i.deferReply(EPH.has(n) || (n === "union" && union.isEph(i)) ? eph : {});
+  if ((ADMIN_CMDS.has(n) || (n === "audit" && !["code", "why"].includes(sub))) && !i.memberPermissions?.has(ADMIN)) return i.editReply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ" });
+  // InteractionCreate จะ defer ก่อนตรวจนโยบาย/เรียก D1 เพื่อให้ Discord รับคำสั่งภายใน deadline
+  if (!i.deferred && !i.replied) await i.deferReply(EPH.has(n) || (n === "union" && union.isEph(i)) ? eph : {});
   const say = c => i.editReply(typeof c === "string"
     ? { content: c.slice(0, 1990), allowedMentions: { parse: [] } }
     : { content: null, ...c, allowedMentions: { parse: [] } });
@@ -765,7 +769,10 @@ async function onCommand(i) {
     }
     for (const m of [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, ra, aimodels, recheck]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
-      return say({ embeds: [buildHelpEmbed()] });
+      return say({ embeds: [buildHelpEmbed(false)] });
+    }
+    if (n === "helpadmin") {
+      return say({ embeds: [buildHelpEmbed(true)] });
     }
     if (n === "rate") {
       const [c] = await q("select * from currencies where code=?", [i.options.getString("code").toUpperCase()]);
@@ -1079,7 +1086,7 @@ ra.init({ replayRound, flush, sources: watchedSources, isAnalysisRunning: () => 
 const G = fn => (...a) => (ra.isBusy() ? undefined : fn(...a));        // ตัวตั้งเวลาทุกระบบหยุดระหว่างวิเคราะห์ใหม่ทั้งระบบ
 
 // คู่มือการใช้งานระบบ (ใช้ทั้ง /help และช่องอัตโนมัติหัวข้อ guide)
-const buildHelpEmbed = () => new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
+const buildHelpEmbed = (includeAdmin = false) => new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
         .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ")
         .addFields(
           { name: "คำสั่งสำหรับผู้ใช้งาน", value: "`/createcurrency` ยื่นคำขอเปิดสกุลเงิน\n`/mycurrency` ข้อมูลสกุลเงิน สถิติ และสถานะสัญญา\n`/rate` อัตราแลกเปลี่ยนและแนวโน้ม\n`/convert` แปลงสกุลเงิน\n`/market` ภาวะตลาด\n`/situation` บันทึกสถานการณ์หรือประกาศ\n`/audit code` ตรวจสอบเหตุผลของการเปลี่ยนแปลง\n`/events` เหตุการณ์ล่าสุด · `/notify` การแจ้งเตือน" },
@@ -1089,15 +1096,17 @@ const buildHelpEmbed = () => new EmbedBuilder().setColor(COL.blue).setTitle("ค
           { name: "สงครามค่าเงิน (เกมวางกลยุทธ์ RP · เดิมพันด้วยมูลค่าค่าเงินจริง)", value: `\`/attack plan\` วางแผนทีละขั้น (กลยุทธ์ → เดิมพัน → แนวทาง → ยืนยัน) · \`/attack preview\` ดูโอกาสโดยไม่เสียอะไร · \`/attack defend\` เสี่ยงเปิดเกราะ · \`/attack status\` \`history\` \`stats\`\nเดิมพัน ${RULES.war.stakes.join("/")}% ของมูลค่าค่าเงินท่านเอง · ศึก ${RULES.war.rounds} ยก ชนะกี่ยกกำหนดผลต่อทั้งสองฝ่าย · พัก ${RULES.war.cooldownHours} ชม. · เดิมพันรวมไม่เกิน ${RULES.war.dailyStakeCap}% ต่อวัน\nเกราะ ${RULES.shield.hours} ชม. สำเร็จ ${RULES.shield.chance}% / ล้มเหลว ${100 - RULES.shield.chance}% เสียมูลค่า ${RULES.shield.costPct}% ทุกครั้งที่ลอง คูลดาวน์ ${RULES.shield.cooldownHours} ชม.` },
           { name: "ภูมิภาคและสัญญา", value: "`/region pick` เลือกภูมิภาค (ต้องเลือก) · `/terms` อ่านสัญญาฉบับปัจจุบันและกดยอมรับ · ผู้ที่ยังไม่ยอมรับฉบับปัจจุบันใช้ปฏิบัติการ ความร่วมมือ เทรด สหภาพ และรับเหตุการณ์ไม่ได้" },
           { name: "เศรษฐกิจประเทศ (ไม่ใช้ AI)", value: "`/economy setup` ตั้งค่าประเทศ (ต้องทำ: เลือกพรีเซ็ตคลิกเดียว) · `overview` ภาพรวม GDP/ประชากร/รายได้ต่อหัว/หนี้ · `budget` ภาษีและงบ · `rate` ดอกเบี้ย · `borrow` กู้ (ต้องระบุแหล่งเงินและวัตถุประสงค์) · `repay` · `print` พิมพ์เงิน (เงินเฟ้อ) · `loans` · `top` · `compare` · `history`\n1 วัน = 1 ไตรมาส เศรษฐกิจเดินเอง ผลต่อค่าเงินทยอยเป็นเฟส" },
-          { name: "แอดมิน", value: "`/region ...` · `/economy admin ...` · `/dbusage` · `/reanalyze schedule` วิเคราะห์ใหม่ทั้งระบบ (ล็อกพิมพ์ ปิดทุกคำสั่ง ย้อนอ่านตั้งแต่ข้อความแรก) · `/reanalyze status` ใครก็ดูได้" },
           { name: "ตลาดเทรดจำลอง AWB Exchange", value: "`/trade register` เปิดบัญชี · `/trade buy` `/trade sell` · `/trade portfolio` `/trade history` `/trade leaderboard`\n`/trade rules` กติกาและมาตรการกันโกง · `/trade close` ปิดบัญชี\nเจ้าของสกุลเงินเทรดได้แต่ไม่ใช่สกุลของตนเอง และรับกำไรเพียงส่วนแบ่ง การเทรดไม่กระทบอัตราแลกเปลี่ยน" },
           { name: "สัญญารับรองอัตราแลกเปลี่ยน", value: "ระบบส่งสัญญาทางข้อความส่วนตัว (DM) ผู้ใช้งานต้องกดยอมรับด้วยตนเอง การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์" },
           { name: "เหตุการณ์", value: `ข้อเสนอเหตุการณ์ส่งทางข้อความส่วนตัว ต้องกดยอมรับเป็นรายเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายใน ${OFFER_HOURS} ชั่วโมง เหตุการณ์จะไม่มีผลใดๆ` },
-          { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ทั่วไป · `/event bubble` วิเคราะห์และเสนอเหตุการณ์ฟองสบู่แตกจากการแข็งค่าต่อเนื่อง\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`\n`/บัญชี ตรวจสอบ|รายการ` ดูบัญชีและเจ้าของ · `/บัญชี ประวัติ` ดูประวัติการโอน · `/บัญชี โอนย้าย` บังคับโอนเจ้าของพร้อมบันทึกเหตุผล · `/บัญชี แจ้งเตือน` ตั้งค่า DM แทนผู้ใช้" },
+          ...(includeAdmin ? [
+            { name: "แอดมิน", value: "`/region ...` · `/economy admin ...` · `/dbusage` · `/reanalyze schedule` วิเคราะห์ใหม่ทั้งระบบ (ล็อกพิมพ์ ปิดทุกคำสั่ง ย้อนอ่านตั้งแต่ข้อความแรก) · `/reanalyze status` ใครก็ดูได้" },
+            { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ทั่วไป · `/event bubble` วิเคราะห์และเสนอเหตุการณ์ฟองสบู่แตกจากการแข็งค่าต่อเนื่อง\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`\n`/บัญชี ตรวจสอบ|รายการ` ดูบัญชีและเจ้าของ · `/บัญชี ประวัติ` ดูประวัติการโอน · `/บัญชี โอนย้าย` บังคับโอนเจ้าของพร้อมบันทึกเหตุผล · `/บัญชี แจ้งเตือน` ตั้งค่า DM แทนผู้ใช้" },
+          ] : []),
           { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟ\nราคาโลกเป็นข้อมูลจริง ส่วนต่างราคาท้องถิ่นระบบสุ่มตามสกุลเงินและสถานการณ์โลก" },
           { name: "สกุลเงินรวม (สหภาพ/ทวีป/ใช้ร่วมหลายประเทศ)", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` ลงทะเบียนประเทศสมาชิกด้วย Discord ID\n`/union propose` `/union votes` `/union cohesion`\nปฏิกิริยา ✅ เพิ่มน้ำหนัก ❌ ลดน้ำหนัก สมาชิกที่ผู้สร้างรับรองมีน้ำหนักเท่ากัน บุคคลภายนอกมีน้ำหนักต่ำมาก" },
           { name: "จัดการข้อมูลของท่าน", value: "`/editcurrency` แก้ชื่อ รหัส หรือประเทศ · `/editlog` ประวัติการแก้ไข\nยศสกุลเงินมอบอัตโนมัติ (สกุลเงินรวมมียศ \"สมาชิก ชื่อสกุลเงิน\" ด้วย)\n`/transfer` โอนเจ้าของ · `/alert add|list|remove` แจ้งเตือนเมื่อราคาถึงเป้าหมาย" },
-          { name: "เลือกหลายสกุลเงิน", value: "`/rate` `/events` `/gold price` `/setrate` `/event state` `/resetrate` รองรับหลายสกุล เช่น `THB,JPY` หรือ `ALL` `RP` `UNION` `MINE` และ `ALL -THB` เพื่อยกเว้น พิมพ์แล้วบอทจะแนะนำรหัสให้" })
+          { name: "เลือกหลายสกุลเงิน", value: "`/rate` `/events` `/gold price` รองรับหลายสกุล เช่น `THB,JPY` หรือ `ALL` `RP` `UNION` `MINE` และ `ALL -THB` เพื่อยกเว้น พิมพ์แล้วบอทจะแนะนำรหัสให้" })
         .setFooter(foot());
 let CMD_JSON = [];
 let guildRegistryReady = false;
@@ -1123,7 +1132,7 @@ bot.once(Events.ClientReady, async () => {
   } catch (e) { console.error("สร้างตาราง/ตรวจฐานข้อมูลไม่สำเร็จ:", e.message); }
   try {
     if (!E.GUILD_ID) throw new Error("ไม่ได้กำหนด GUILD_ID ซึ่งเป็นเซิร์ฟเวอร์หลักของระบบ");
-    const json = commands.map(c => localizeCommandJSON(c.toJSON()));
+    const json = COMMANDS_WITH_VISIBILITY.map(c => localizeCommandJSON(c.toJSON()));
     CMD_JSON = json;
     docs.setSources({ commandsJson: json, helpEmbed: buildHelpEmbed });
     const g = await bot.guilds.fetch(E.GUILD_ID);
@@ -1220,23 +1229,48 @@ for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRe
 }
 
 bot.on(Events.InteractionCreate, async i => {
+  const interactionStartedAt = Date.now();
+  let policyElapsedMs = 0;
+  let ackElapsedMs = 0;
   try {
+    // Autocomplete ไม่มี deferReply ตามข้อกำหนด Discord: ทำเฉพาะเซิร์ฟเวอร์หลัก
+    // และไม่เรียก D1 gate เพราะไม่มี side effect; คำสั่งจริงยังผ่าน gate ด้านล่างเสมอ
+    if (i.isAutocomplete?.()) {
+      if (i.guildId !== E.GUILD_ID) return await i.respond([]).catch(() => {});
+      if (ra.isBusy()) return await i.respond([]).catch(() => {});
+      if (i.commandName === "region") await region.autocomplete(i); else await acHandler(i);
+      return;
+    }
+
+    // สำคัญ: ตอบรับ Slash Command ทันที ก่อน network / Cloudflare D1 / policy lookup
+    // มิฉะนั้น D1 ที่ช้าจะทำให้ Discord หมดเวลาและผู้ใช้เห็น "กำลังคิด" โดยไม่มีคำตอบ
+    if (i.isChatInputCommand?.() && !i.deferred && !i.replied) {
+      const commandSub = (() => { try { return i.options.getSubcommand(false); } catch { return ""; } })();
+      const adminOnly = ADMIN_CMDS.has(i.commandName) || (i.commandName === "audit" && !["code", "why"].includes(commandSub));
+      const deniedAdmin = adminOnly && !i.memberPermissions?.has(ADMIN);
+      // รักษาความเป็นส่วนตัวเดิมของคำสั่งแอดมินที่ถูกปฏิเสธ และข้อความช่วง maintenance
+      const privateReply = EPH.has(i.commandName) || deniedAdmin || ra.isBusy() || (i.commandName === "union" && union.isEph(i));
+      await i.deferReply(privateReply ? eph : {});
+      ackElapsedMs = Date.now() - interactionStartedAt;
+    }
+
     // ด่านกลาง: ทุกคำสั่ง ปุ่ม และเมนูในเซิร์ฟเวอร์ที่บล็อก/ไม่รองรับจะถูกปฏิเสธก่อนเข้าระบบย่อย
     if (i.guildId) {
+      const policyStartedAt = Date.now();
       const policy = await serverAccess.getGuildPolicy(i.guildId);
+      policyElapsedMs = Date.now() - policyStartedAt;
       const commandName = i.isChatInputCommand?.() ? i.commandName : "";
       const decision = serverAccess.guildInteractionDecision(i.guildId, i.user?.id, commandName, policy);
       if (!decision.allowed) {
-        // Autocomplete รับได้เฉพาะ respond() เท่านั้น จึงต้องตอบรายการว่างแทน reply()
-        if (i.isAutocomplete?.()) return await i.respond([]).catch(() => {});
         const payload = { content: decision.message, ...eph };
+        if (i.deferred && i.isChatInputCommand?.()) return await i.editReply(payload).catch(() => {});
         if (i.deferred || i.replied) return await i.followUp(payload).catch(() => {});
         return await i.reply(payload).catch(() => {});
       }
     }
     // ระหว่างวิเคราะห์ใหม่ทั้งระบบ: ทุกคำสั่ง ปุ่ม เมนู ปิดหมด (เหลือเฉพาะ /reanalyze)
     if (ra.isBusy() && !(i.isChatInputCommand?.() && ["reanalyze", "serveradmin"].includes(i.commandName))) {
-      if (i.isAutocomplete?.()) return await i.respond([]).catch(() => {});
+      if (i.deferred && i.isChatInputCommand?.()) return await i.editReply({ content: ra.maintenanceText() }).catch(() => {});
       return await i.reply({ content: ra.maintenanceText(), ...eph }).catch(() => {});
     }
     if (i.isButton()) {
@@ -1253,16 +1287,19 @@ bot.on(Events.InteractionCreate, async i => {
     }
     if (i.isStringSelectMenu?.() && i.customId.startsWith("rg:")) return await region.onSelect(i);
     if (i.isStringSelectMenu?.() && i.customId.startsWith("ec:")) return await economy.onSelect(i);
-    if (i.isAutocomplete?.()) { if (i.guildId === E.GUILD_ID) { if (i.commandName === "region") await region.autocomplete(i); else await acHandler(i); } return; }
     if (!i.isChatInputCommand() || (i.guildId !== E.GUILD_ID && i.commandName !== "serveradmin")) return;
     const t0 = Date.now(), sub = (() => { try { return i.options.getSubcommand(false) || ""; } catch { return ""; } })();
     const opts = (i.options?.data || []).flatMap(o => o.options ? o.options : [o]).map(o => `${o.name}=${String(o.value ?? "").replace(/\s+/g, " ").slice(0, 60)}`).join(" ");
-    console.log(`[cmd] ${i.user?.tag || i.user?.id} (${i.user?.id}) /${i.commandName}${sub ? " " + sub : ""}${opts ? " " + opts : ""}`);
+    console.log(`[cmd] ${i.user?.tag || i.user?.id} (${i.user?.id}) /${i.commandName}${sub ? " " + sub : ""}${opts ? " " + opts : ""} | ack=${ackElapsedMs}ms policy=${policyElapsedMs}ms`);
     await onCommand(i);
-    console.log(`[cmd] /${i.commandName}${sub ? " " + sub : ""} เสร็จใน ${Date.now() - t0}ms`);
+    console.log(`[cmd] /${i.commandName}${sub ? " " + sub : ""} เสร็จใน ${Date.now() - t0}ms (รวมรับคำสั่ง ${Date.now() - interactionStartedAt}ms)`);
   } catch (e) {
-    console.error("interaction:", e.message);
-    if (i.isButton?.()) i.followUp({ content: "ระบบไม่สามารถดำเนินการได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง หรือแจ้งผู้ดูแลระบบ", ...eph }).catch(() => {});
+    console.error("interaction:", e?.stack || e?.message || e);
+    if (i.isChatInputCommand?.() && i.deferred) {
+      await i.editReply({ content: "ระบบใช้เวลาประมวลผลเกินกำหนดหรือบริการฐานข้อมูลขัดข้อง กรุณาลองอีกครั้งในภายหลัง", allowedMentions: { parse: [] } }).catch(() => {});
+    } else if (i.isButton?.() || i.isStringSelectMenu?.()) {
+      i.followUp({ content: "ระบบไม่สามารถดำเนินการได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง หรือแจ้งผู้ดูแลระบบ", ...eph }).catch(() => {});
+    }
   }
 });
 

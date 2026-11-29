@@ -72,27 +72,42 @@ function d1Note(sql, metas) {
 const liteMode = () => { d1Roll(); return d1.limited || d1.writes >= D1_WRITE_LIMIT * LITE_AT || d1.reads >= D1_READ_LIMIT * LITE_AT; };
 const d1Report = () => { d1Roll(); return { ...d1, limitW: D1_WRITE_LIMIT, limitR: D1_READ_LIMIT, lite: liteMode(), top: [...d1.by].map(([k, v]) => ({ k, ...v })).sort((a, b) => (b.r + b.w * 50) - (a.r + a.w * 50)).slice(0, 12) }; };
 
+const D1_REQUEST_TIMEOUT_MS = Math.max(3000, Math.min(20000, Number(E.D1_REQUEST_TIMEOUT_MS) || 10000));
 async function q(sql, params = [], attempt = 0) {
+  const startedAt = Date.now();
   let j;
   try {
     const r = await fetch(
       `https://api.cloudflare.com/client/v4/accounts/${E.CF_ACCOUNT}/d1/database/${E.CF_DB}/query`,
       { method: "POST",
         headers: { Authorization: `Bearer ${E.CF_TOKEN}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ sql, params }) });
-    if ((r.status === 429 || r.status >= 500) && attempt < 2) { await new Promise(res => setTimeout(res, 800 * (attempt + 1) + Math.random() * 400)); return q(sql, params, attempt + 1); }
+        body: JSON.stringify({ sql, params }),
+        signal: AbortSignal.timeout(D1_REQUEST_TIMEOUT_MS) });
+    if ((r.status === 429 || r.status >= 500) && attempt < 1) { await new Promise(res => setTimeout(res, 500)); return q(sql, params, attempt + 1); }
     j = await r.json();
   } catch (e) {
-    if (attempt < 2) { await new Promise(res => setTimeout(res, 800 * (attempt + 1))); return q(sql, params, attempt + 1); }
-    d1.errors++; throw e;
+    // Timeout ไม่ retry เพราะจะทำให้คำสั่งผู้ใช้รอซ้ำเป็นเวลานานโดยไม่ช่วยให้ผลลัพธ์ดีขึ้น
+    if (e?.name !== "TimeoutError" && e?.name !== "AbortError" && attempt < 1) {
+      await new Promise(res => setTimeout(res, 350));
+      return q(sql, params, attempt + 1);
+    }
+    d1.errors++;
+    const elapsed = Date.now() - startedAt;
+    if (elapsed >= 1500) console.warn(`[D1 slow/error] ${elapsed}ms ${String(sql).trim().replace(/\s+/g, " ").slice(0, 90)}`);
+    if (e?.name === "TimeoutError" || e?.name === "AbortError") throw new Error(`D1 request timed out after ${D1_REQUEST_TIMEOUT_MS}ms`);
+    throw e;
   }
   if (!j.success) {
     d1.errors++;
+    const elapsed = Date.now() - startedAt;
+    if (elapsed >= 1500) console.warn(`[D1 slow/error] ${elapsed}ms ${String(sql).trim().replace(/\s+/g, " ").slice(0, 90)}`);
     const msg = JSON.stringify(j.errors);
     if (/exceed|limit|quota|too many/i.test(msg)) d1.limited = true;        // โควตา D1 เต็มจริง: เข้าโหมดประหยัดทันที
     throw new Error("D1: " + msg);
   }
   d1Note(sql, (j.result || []).map(x => x.meta));
+  const elapsed = Date.now() - startedAt;
+  if (elapsed >= 1500) console.warn(`[D1 slow] ${elapsed}ms ${String(sql).trim().replace(/\s+/g, " ").slice(0, 90)}`);
   return j.result[0]?.results || [];
 }
 // meta อ่านบ่อยมาก (ช่องประกาศ สวิตช์ระบบ ตั้งค่าแจ้งเตือนรายคน) จึงแคชในหน่วยความจำสั้นๆ และอัปเดตทันทีเมื่อเขียน

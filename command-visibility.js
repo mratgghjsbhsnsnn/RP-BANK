@@ -1,0 +1,29 @@
+// Centralized Discord command visibility policy.
+// Admin-only commands remain available to Discord Administrators by default;
+// server administrators may explicitly grant additional roles in
+// Server Settings > Integrations > RP-BANK > Manage.
+// The bot cannot write role-specific command overwrites with a bot token.
+
+export const ADMIN_ONLY_COMMANDS = Object.freeze([
+  "recheck", "dbusage", "roles", "reconcile", "resetall", "goldadmin",
+  "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal",
+  "announce", "autochannel", "event", "watch", "rep", "contract",
+  "tradeadmin", "pressure", "logs", "บัญชี", "aimodels", "helpadmin",
+]);
+
+// Bot-creator-only command. Set to zero so it is hidden by default; the creator
+// should be explicitly added as an allowed member in the Discord Integrations UI.
+export const OWNER_ONLY_COMMANDS = Object.freeze(["serveradmin"]);
+
+const ADMIN_SET = new Set(ADMIN_ONLY_COMMANDS);
+const OWNER_SET = new Set(OWNER_ONLY_COMMANDS);
+
+export function applyCommandVisibility(commands, adminPermission = 8n) {
+  return commands.map(command => {
+    const name = command.toJSON().name;
+    if (OWNER_SET.has(name)) command.setDefaultMemberPermissions(0n);
+    else if (ADMIN_SET.has(name)) command.setDefaultMemberPermissions(adminPermission);
+    command.setDMPermission(false);
+    return command;
+  });
+}
