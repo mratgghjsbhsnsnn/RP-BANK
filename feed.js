@@ -11,6 +11,8 @@ import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, barURL, lineUR
 import * as phases from "./phases.js";
 import { stressIndex } from "./gold.js";
 import * as tickets from "./tickets.js";
+import * as docs from "./docchannels.js";
+import { RULES } from "./rules.js";
 
 export const TOPICS = {
   rates:  { th: "กระดานอัตราแลกเปลี่ยน", about: "ตารางอัตราของทุกสกุลเงิน อัปเดตสด (ข้อความเดียว แก้ไขตลอด)" },
@@ -27,6 +29,7 @@ export const TOPICS = {
   ticket_ping_user: { th: "ผู้ใช้ที่ถูกแท็กใน Ticket", about: "ผู้ใช้ที่จะถูกแท็กเมื่อมีการเปิด Ticket (ไม่ตั้งก็ได้)" },
   ticket_access_role: { th: "Role ที่เข้า Ticket ได้", about: "Role เพิ่มเติมที่มองเห็นและตอบในทุก Ticket ได้ (ไม่ตั้งก็ได้)" },
   ticket_access_user: { th: "ผู้ใช้ที่เข้า Ticket ได้", about: "ผู้ใช้เพิ่มเติมที่มองเห็นและตอบในทุก Ticket ได้ (ไม่ตั้งก็ได้)" },
+  ...docs.DOC_TOPICS,          // guide · commands · rules · faq (ช่องเอกสาร: บอทโพสต์และแก้ไขข้อความให้ตรงกับระบบเสมอ)
 };
 const LEGACY_TOPICS = new Set(["market", "events"]);        // หัวข้อที่ระบบเดิม (/announce) เคยรับ
 
@@ -123,7 +126,8 @@ export const refreshBoardNow = async () => { boardBusy = true; try { return awai
 // ================= ภาพรวมตลาด (ตัวเลขล้วน) =================
 export async function marketEmbed(r, title) {
   const ch = r.changes.map(x => ({ ...x, p: x.n === 0 ? -100 : pct(x.n, x.o) }));
-  const up = ch.filter(x => x.p > 0.05), dn = ch.filter(x => x.p < -0.05 && x.n > 0), zero = ch.filter(x => x.n === 0), flat = ch.length - up.length - dn.length - zero.length;
+  const TH = RULES.valuation.reportMinPct;
+  const up = ch.filter(x => x.p > TH), dn = ch.filter(x => x.p < -TH && x.n > 0), zero = ch.filter(x => x.n === 0), flat = ch.length - up.length - dn.length - zero.length;
   const avg = ch.length ? ch.reduce((a, b) => a + Math.max(b.p, -100), 0) / ch.length : 0;
   const pend = await phases.pendingMap();
   const tot = await q("select coalesce(kind,'rp') as kind,count(*) as n from currencies where code!='USD' group by 1");
@@ -141,7 +145,7 @@ export async function marketEmbed(r, title) {
     return `• ${String(x.headline).slice(0, 75)}\n  ${codes.join(" · ")}`;
   });
   if (linked.length) e.addFields({ name: "ผลกระทบจากข่าวที่เชื่อมกับค่าเงิน", value: linked.join("\n").slice(0, 1000) });
-  const top = [...ch].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > 0.05).slice(0, 12);
+  const top = [...ch].sort((a, b) => Math.abs(b.p) - Math.abs(a.p)).filter(x => Math.abs(x.p) > RULES.valuation.reportMinPct).slice(0, 12);
   if (top.length) e.setImage(barURL(top.map(x => x.code), top.map(x => +Math.max(x.p, -100).toFixed(2))));
   e.setFooter({ text: `AWB · ตรวจสอบละเอียดด้วย /audit run id:${r.run.id}` }).setTimestamp();
   return e;
@@ -264,7 +268,7 @@ export const commands = [
       .addUserOption(o => o.setName("user").setDescription("ผู้ใช้ที่จะกำหนด (ใช้กับหัวข้อ Ticket แบบผู้ใช้)")) )
     .addSubcommand(s => s.setName("clear").setDescription("ยกเลิกช่องของหัวข้อ").addStringOption(o => o.setName("topic").setDescription("หัวข้อ").setRequired(true).addChoices(...topicChoices)))
     .addSubcommand(s => s.setName("list").setDescription("แสดงช่องที่ตั้งไว้ทั้งหมด"))
-    .addSubcommand(s => s.setName("refresh").setDescription("สร้าง/อัปเดตกระดานอัตราแลกเปลี่ยนทันที")),
+    .addSubcommand(s => s.setName("refresh").setDescription("สร้าง/อัปเดตกระดานอัตราแลกเปลี่ยนและช่องคู่มือ คำสั่ง กฎ คำถามที่พบบ่อยทันที")),
   new SlashCommandBuilder().setName("currencies").setDescription("ดูรายชื่อสกุลเงินทั้งหมดพร้อมประเทศ")
     .addStringOption(o => o.setName("search").setDescription("ค้นหาจากรหัส ชื่อสกุลเงิน หรือประเทศ (เว้นว่าง = ทั้งหมด)").setMaxLength(40))
     .addIntegerOption(o => o.setName("page").setDescription("หน้าที่ (หน้าละ 25 สกุล)").setMinValue(1)),
@@ -295,13 +299,15 @@ export async function handle(i, say) {
     return say(`${rows.join("\n")}\n\nช่องประกาศแบบเดิม (/announce): ${legacy ? `<#${legacy}>` : "ยังไม่ได้ตั้ง"}${legacy ? "\nช่องนี้รับเฉพาะ ภาพรวมตลาด และ เหตุการณ์ ของหัวข้อที่ยังไม่ได้ตั้งช่อง" : ""}`);
   }
   if (sub === "refresh") {
-    if (!(await channelOf("rates"))) return say("ยังไม่ได้ตั้งช่อง rates (ใช้ /autochannel set topic:rates)");
-    const r = await refreshBoardNow().catch(e => ({ err: e.message }));
-    return say(r.err ? `ไม่สามารถอัปเดตกระดานได้: ${r.err}` : `อัปเดตกระดานอัตราแลกเปลี่ยนเรียบร้อยแล้ว (${r.n} ข้อความ)`);
+    const lines = [];
+    if (await channelOf("rates")) { const r = await refreshBoardNow().catch(e => ({ err: e.message })); lines.push(r.err ? `กระดานอัตรา: ไม่สำเร็จ ${r.err}` : `กระดานอัตรา: อัปเดตแล้ว (${r.n} ข้อความ)`); }
+    lines.push(...(await docs.syncAll(true)).map(l => `ช่องเอกสาร ${l}`));
+    return say(lines.length ? lines.join("\n") : "ยังไม่ได้ตั้งช่อง rates, guide, commands, rules หรือ faq (ใช้ /autochannel set)");
   }
   const topic = i.options.getString("topic");
   if (sub === "clear") {
     if (topic === "tickets") await tickets.removePanel().catch(e => console.error("ticket.removePanel:", e.message));
+    if (docs.DOC_TOPICS[topic]) await docs.removeDoc(topic).catch(e => console.error("docs.remove:", e.message));
     await q("delete from meta where k=?", ["ch:" + topic]);
     if (topic === "rates") await q("delete from meta where k='board:rates'");
     return say(`ล้างการตั้งค่า${TOPICS[topic].th}เรียบร้อยแล้ว`);
@@ -328,6 +334,19 @@ export async function handle(i, say) {
   }
   if (![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(ch.type)) {
     return say(topic === "tickets" ? "หัวข้อ tickets ต้องเลือก Text Channel หรือ Announcement Channel สำหรับแสดงแผงปุ่ม" : "หัวข้อนี้ต้องเลือก Text Channel หรือ Announcement Channel เท่านั้น");
+  }
+  if (docs.DOC_TOPICS[topic]) {
+    try {
+      const old = await channelOf(topic);
+      if (old && old !== ch.id) await docs.removeDoc(topic);                  // ย้ายช่อง: ลบข้อความเดิมของช่องเก่าก่อน
+      await setMeta("ch:" + topic, ch.id);
+      const r = await docs.syncDoc(topic, { force: true });
+      return say(`กำหนดช่อง${TOPICS[topic].th}เป็น <#${ch.id}> เรียบร้อยแล้ว · โพสต์ ${r.n} ข้อความ\nบอทจะแก้ไขข้อความเหล่านี้ให้ตรงกับระบบเสมอ (ทุกครั้งที่บอทเริ่มทำงาน หรือเมื่อสั่ง /autochannel refresh) ไม่ต้องโพสต์ซ้ำ`);
+    } catch (e) {
+      await q("delete from meta where k=?", ["ch:" + topic]).catch(() => {});
+      console.error(`docs.set(${topic}):`, e.message);
+      return say(`ไม่สามารถโพสต์ใน <#${ch.id}> ได้ กรุณาให้บอทมีสิทธิ์ View Channel, Send Messages, Embed Links และ Read Message History ในช่องนี้ แล้วลองใหม่: ${String(e.message).slice(0, 160)}`);
+    }
   }
   if (topic === "tickets") {
     try {

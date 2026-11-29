@@ -471,6 +471,7 @@ const promptPanel = (world, issues, overview) => `คุณคือคณะก
 8) เปรียบเทียบกรณีใกล้เคียงโดยระบุข้อจำกัด ห้ามใช้กรณีเทียบแทนหลักฐานประเทศ
 9) ผู้ตรวจสอบเชิงโต้แย้งต้องระบุการกล่าวเกินจริงและเหตุผลที่ควรลดน้ำหนัก
 10) ห้ามเปิดเผยสูตร น้ำหนัก คะแนนภายใน หรือรายละเอียดการสอบเทียบของระบบ
+11) ค่า low/base/high ของแต่ละประเทศคือผลเต็มเมื่อเรื่องนั้นเกิดขึ้นจริง หน่วย % ก่อนถ่วงตามสถานะ realization (ระบบถ่วง announced/rhetoric และความน่าเชื่อถือของแหล่งให้เองอีกชั้น ห้ามลดตัวเลขซ้ำเพราะเรื่องยังไม่ลงมือ) แต่ต้องไม่เกินขนาดที่เศรษฐกิจของประเทศนั้นรองรับ ประเด็นทั่วไปที่มีช่องทางส่งผลจริงอยู่ราว 0.3–2% ประเด็นหนักแน่นมากจึงเกิน 3%
 
 ตอบ JSON object เดียว:
 {"issues":[{"i":1,"realization":"done|in_progress|announced|rhetoric","realization_reason":"หลักฐานสั้น ๆ","channels":["trade"],"views":["macro: ...","fiscal: ...","monetary: ...","trade: ...","capital: ...","politics: ...","commodity: ...","behavior: ...","history: ...","redteam: ..."],"direct":{"XYZ":{"low":-1.2,"base":-0.6,"high":0.4}},"spillover":[{"code":"ABC","base":-0.2,"link":"ความเชื่อมโยงที่พิสูจน์ได้"}],"horizon":"วัน|สัปดาห์|เดือน","analogs":"กรณีเปรียบเทียบและข้อจำกัด","red_team":"ข้อกล่าวเกินจริงหรือเหตุผลที่ควรลดน้ำหนัก"}]}
@@ -513,6 +514,7 @@ J. Red team: เหตุใดผลอาจน้อยกว่า กลั
 - หากไม่มีข้อมูลเศรษฐกิจประเทศ ให้ลด confidence และห้ามสร้างตัวเลข GDP/ทุนสำรอง/เงินทุนขึ้นเอง
 - ผลรอบปกติต้องสมดุลกับหลักฐาน ไม่จำกัดให้ทุกสกุลเงินเปลี่ยนเพียงเล็กน้อย หากผลสุทธิเกิน 4% ต้องมีหลักฐานอิสระหลายประเด็นและข้อมูลเศรษฐกิจรองรับ พร้อมผ่านการตรวจสอบเชิงลึกอีกหนึ่งขั้น; ห้ามใช้ระดับวิกฤตจากถ้อยคำหรือเหตุการณ์เดียว
 - เหตุการณ์ดีหรือร้ายมาก ๆ ที่ \"done\" ชัดเจน กระทบเศรษฐกิจสกุลนั้นโดยตรงอย่างหนัก และมีหลักฐานอิสระจากหลายประเด็นหลายแหล่ง อาจประเมินผลสุทธิในช่วง 8–12% ได้ (ตัวเลขในตัวอย่าง JSON เป็นเพียงรูปแบบ ไม่ใช่ขนาดที่ควรให้) แต่ถ้อยคำ ประกาศแผน หรือเหตุการณ์เดียวห้ามเกิน 4% และอย่าให้ทุกสกุลเงินใกล้เพดาน
+- effect_pct ของแต่ละ factor คือผลเมื่อเรื่องนั้นเกิดขึ้นจริงตามประมาณการของคณะผู้เชี่ยวชาญ (ระบบถ่วงตามสถานะ announced/rhetoric และความน่าเชื่อถือให้เองอีกชั้น ห้ามลดซ้ำ) และ change_pct ต้องสอดคล้องกับผลรวมสุทธิของ factors ห้ามตอบ 0 โดยปริยายเมื่อมีประเด็นที่เกี่ยวข้องและมีค่าประมาณการรองรับ
 - confidence สะท้อนคุณภาพและความเป็นอิสระของหลักฐาน ไม่ใช่ความมั่นใจในการเขียน
 - factors ไม่เกิน 4 รายการ ต้องอ้าง issue จริง ระบุ direct/indirect และกลไกส่งผ่าน
 - หากปัจจัยบวกและลบหักล้างกัน ให้รายงานผลสุทธิใกล้ศูนย์ได้
@@ -625,7 +627,7 @@ function fallbackFromIssues(code, issues) {
     const realization = issue.realization in REAL_MULT ? issue.realization : 'announced';
     const panelDirect = direct ? issue.panel?.direct?.[codeKey] : null;
     const base = Number(direct ? panelDirect?.base : spill?.base);
-    if (!Number.isFinite(base) || Math.abs(base) < 0.05) continue;
+    if (!Number.isFinite(base) || Math.abs(base) < RULES.valuation.minEffectPct) continue;
     const direction = issue.direction === 'positive' ? 1 : issue.direction === 'negative' ? -1 : 0;
     if (direction && Math.sign(base) !== direction) continue;
 
@@ -634,7 +636,7 @@ function fallbackFromIssues(code, issues) {
     const grounded = Math.sign(base) * Math.min(Math.abs(base), bound);
     let raw = grounded * REAL_MULT[realization] * quality;
     if (indirect) raw = clamp(raw * 0.45 * regionFactor(affected, codeKey), -INDIRECT_CAP, INDIRECT_CAP);
-    if (Math.abs(raw) < 0.05) continue;
+    if (Math.abs(raw) < RULES.valuation.minEffectPct) continue;
     rows.push({
       src: issue.src === 'owner' ? 'owner' : issue.src === 'rep' ? 'rep' : issue.src === 'public' ? 'public' : 'world',
       label: String(issue.headline || 'ประเด็นเศรษฐกิจ').slice(0, 80),
@@ -683,7 +685,8 @@ function decide(c, x, issues) {
     const before = ch;
     ch = cal.ch === 0 ? 0 : Math.sign(before) === Math.sign(cal.ch) ? Math.sign(cal.ch) * Math.min(Math.abs(cal.ch), Math.abs(before)) : cal.ch;
     calc.cal = { before: +before.toFixed(2), after: +ch.toFixed(2), rows: cal.rows.slice(0, 5) };
-    if (cal.low) { const lo = RULES.valuation.lowEvidencePct; ch = clamp(ch, -lo, lo); calc.low_evidence = true; }   // ไม่มีเรื่องที่ลงมือแล้ว: ผลไม่เกิน lowEvidencePct
+    if (cal.low) { const lo = RULES.valuation.lowEvidencePct; ch = clamp(ch, -lo, lo); calc.low_evidence = true; }
+    if (cal.low || ownerOnly) calc.unverified = true;      // ยังไม่มีหลักฐานลงมือจริง: นับเข้างบสะสม (applyUnverifiedBudget)   // ไม่มีเรื่องที่ลงมือแล้ว: ผลไม่เกิน lowEvidencePct
   }
 
   // Collapse ต้องมาจากเหตุการณ์วิกฤตที่ผ่านระบบเฉพาะ ไม่อนุญาตให้ข้อความ RP หรือโมเดลตั้งสถานะเอง
@@ -711,6 +714,25 @@ function decide(c, x, issues) {
   }
   if (ch > 0 && c.pressureU > 0) { const f = 1 - Math.min(DAMP_MAX, c.pressureU / 80); ch *= f; calc.damp = +f.toFixed(2); }
   return { ch: +ch.toFixed(3), zero, sev, conf: +conf.toFixed(2), owner: ownerOnly, reason: String(x.reason || "").slice(0, 700), factors, calc };
+}
+
+// งบผลสะสมของข่าวที่ยังไม่มีหลักฐานลงมือจริง ต่อสกุลเงิน: ผลสะสมทิศทางเดียวกันใน 24 ชม./7 วันไม่เกิน unverifiedDailyPct/unverifiedWeeklyPct
+// used = { d1, d7 } ผลรวมเปอร์เซ็นต์ (มีเครื่องหมาย) ของรอบก่อนหน้าที่นับเป็น unverified ทิศตรงข้ามไม่ถูกจำกัด (ช่วยลดยอดสะสมได้)
+function applyUnverifiedBudget(d, used = {}) {
+  if (!d || d.zero || !d.calc || !d.calc.unverified || !d.ch) return d;
+  const V = RULES.valuation, s = Math.sign(d.ch);
+  const room = Math.max(0, Math.min(V.unverifiedDailyPct - Math.max(0, s * (Number(used.d1) || 0)), V.unverifiedWeeklyPct - Math.max(0, s * (Number(used.d7) || 0))));
+  if (Math.abs(d.ch) > room) { d.calc.budget = { room: +room.toFixed(3), from: d.ch }; d.ch = +(s * room).toFixed(3); }
+  return d;
+}
+async function unverifiedUsage(codes, runId) {
+  const out = new Map();
+  if (!codes.length) return out;
+  const rows = await q(`select l.code, sum(case when r.started_at>=datetime('now','-1 day') then l.change_pct else 0 end) as d1, sum(l.change_pct) as d7
+    from analysis_log l join analysis_runs r on r.id=l.run_id
+    where l.code in (${codes.map(() => "?").join(",")}) and l.run_id!=? and r.started_at>=datetime('now','-7 day') and l.factors like '%"unverified":true%' group by l.code`, [...codes, runId || 0]).catch(() => []);
+  for (const r of rows) out.set(r.code, { d1: Number(r.d1) || 0, d7: Number(r.d7) || 0 });
+  return out;
 }
 
 // ================= คำอธิบายเหตุผลของการเปลี่ยนแปลง (ใช้ในแจ้งเตือนเจ้าของสกุลเงินและ /audit why) =================
@@ -821,4 +843,4 @@ async function announce(payload) {
   } catch (e) { console.error("announce:", e.message); return false; }
 }
 
-export { d1, d1Report, liteMode, dropMeta, REGION, regionFactor, REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce };
+export { applyUnverifiedBudget, unverifiedUsage, d1, d1Report, liteMode, dropMeta, REGION, regionFactor, REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce };
