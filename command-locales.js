@@ -90,6 +90,7 @@ export const THAI_COMMAND_NAMES = Object.freeze({
   goldadmin: "จัดการทองคำ",
   government: "รูปแบบการปกครอง",
   help: "วิธีใช้",
+  helpadmin: "คู่มือแอดมิน",
   history: "ประวัติ",
   hours: "ชั่วโมง",
   id: "เลขที่",

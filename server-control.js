@@ -20,7 +20,7 @@ function endPolicyChange(id) {
   else policyChangesInFlight.delete(key);
   invalidatePolicy(key);
 }
-const POLICY_TTL_MS = 3000;
+const POLICY_TTL_MS = 30000; // ลด D1 round-trip ในทุก interaction; การ block/unblock จะ invalidate ทันที
 const invalidatePolicy = id => {
   const key = String(id);
   policyGeneration.set(key, (policyGeneration.get(key) || 0) + 1);
@@ -39,7 +39,8 @@ export const command = new SlashCommandBuilder()
     .addStringOption(o => o.setName("reason").setDescription("เหตุผลในการบล็อก").setMaxLength(300)))
   .addSubcommand(s => s.setName("unblock").setDescription("ปลดบล็อกเซิร์ฟเวอร์")
     .addStringOption(o => o.setName("guild_id").setDescription("Discord Server ID").setRequired(true)))
-  .setDMPermission(false);
+  .setDMPermission(false)
+  .setDefaultMemberPermissions(0n);
 
 export function commandJSON() {
   return localizeCommandJSON(command.toJSON());
