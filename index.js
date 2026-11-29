@@ -25,6 +25,7 @@ import * as drift from "./drift.js";
 import * as pressure from "./pressure.js";
 import * as worldbank from "./worldbank.js";
 import * as logger from "./logger.js";
+import * as serverAccess from "./server-control.js";
 import * as tickets from "./tickets.js";
 import * as attack from "./attack.js";
 import * as region from "./region.js";
@@ -712,12 +713,13 @@ const commands = [
     .addSubcommand(s => s.setName("ignore").setDescription("ยกเว้นห้องหรือหมวดหมู่นี้ (มีผลเหนือการอ่านทั้งหมวด)").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("remove").setDescription("นำออกจากรายการ").addChannelOption(chOpt))
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
+  serverAccess.command,
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
   ...attack.commands, ...region.commands, ...economy.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
 ].map(c => c.setDMPermission(false));
 
 const ADMIN_CMDS = new Set(["recheck", "dbusage", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal", "announce", "autochannel", "event", "watch", "rep", "contract", "tradeadmin", "pressure", "logs", "บัญชี"]);
-const EPH = new Set(["recheck", "aimodels", "reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี"]);
+const EPH = new Set(["serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -738,6 +740,7 @@ async function onCommand(i) {
     ? { content: c.slice(0, 1990), allowedMentions: { parse: [] } }
     : { content: null, ...c, allowedMentions: { parse: [] } });
   try {
+    if (n === "serveradmin") return await serverAccess.handle(i, say, CMD_JSON);
     const deps = { sendContract, noteMember, flush, rateEmbed, createOffer: events.createOffer,
       resendPendingEvents: events.resendPendingOwnerOffers, resendPendingCoop: coop.resendPendingOwnerOffers };
     // บล็อกเจ้าของสกุลเงินที่ยังไม่ยอมรับสัญญาฉบับปัจจุบัน (คำสั่งปฏิสัมพันธ์/แก้ไขข้อมูล) และผู้ที่ยังไม่เลือกภูมิภาค (ปฏิบัติการ/ความร่วมมือ/เทรด/สหภาพ)
@@ -1097,20 +1100,51 @@ const buildHelpEmbed = () => new EmbedBuilder().setColor(COL.blue).setTitle("ค
           { name: "เลือกหลายสกุลเงิน", value: "`/rate` `/events` `/gold price` `/setrate` `/event state` `/resetrate` รองรับหลายสกุล เช่น `THB,JPY` หรือ `ALL` `RP` `UNION` `MINE` และ `ALL -THB` เพื่อยกเว้น พิมพ์แล้วบอทจะแนะนำรหัสให้" })
         .setFooter(foot());
 let CMD_JSON = [];
+let guildRegistryReady = false;
+const pendingGuildEvents = [];
+async function registerGuildAccess(guild) {
+  await serverAccess.ensureGuildRecord(guild);
+  const payload = await serverAccess.commandPayloadForGuild(guild.id, CMD_JSON);
+  await guild.commands.set(payload);
+  console.log(`[server-control] ลงทะเบียนคำสั่ง ${payload.length} รายการใน ${guild.name} (${guild.id})`);
+}
+async function handleGuildJoin(guild) {
+  try { await registerGuildAccess(guild); }
+  catch (e) { console.error(`[server-control] บันทึกเซิร์ฟเวอร์ ${guild.id} ไม่สำเร็จ:`, e.message); }
+}
+async function handleGuildLeave(guild) {
+  try { await serverAccess.markGuildLeft(guild.id); }
+  catch (e) { console.error(`[server-control] บันทึกการออกจาก ${guild.id} ไม่สำเร็จ:`, e.message); }
+}
 bot.once(Events.ClientReady, async () => {
   logger.start();
   try {
-    for (const g of bot.guilds.cache.values()) if (g.id !== E.GUILD_ID) g.leave();
-    const g = await bot.guilds.fetch(E.GUILD_ID);
+    await ensureSchema();
+  } catch (e) { console.error("สร้างตาราง/ตรวจฐานข้อมูลไม่สำเร็จ:", e.message); }
+  try {
+    if (!E.GUILD_ID) throw new Error("ไม่ได้กำหนด GUILD_ID ซึ่งเป็นเซิร์ฟเวอร์หลักของระบบ");
     const json = commands.map(c => localizeCommandJSON(c.toJSON()));
     CMD_JSON = json;
     docs.setSources({ commandsJson: json, helpEmbed: buildHelpEmbed });
-    const h = crypto.createHash("sha1").update(JSON.stringify(json)).digest("hex");
-    if ((await getMeta("cmd_hash").catch(() => null)) !== h) { await g.commands.set(json); await setMeta("cmd_hash", h).catch(() => {}); }
-    console.log("ลงทะเบียนคำสั่งแล้ว:", json.length);
+    const g = await bot.guilds.fetch(E.GUILD_ID);
+    await serverAccess.ensureGuildRecord(g);
+    const payload = await serverAccess.commandPayloadForGuild(g.id, json);
+    const h = crypto.createHash("sha1").update(JSON.stringify(payload)).digest("hex");
+    if ((await getMeta("cmd_hash").catch(() => null)) !== h) { await g.commands.set(payload); await setMeta("cmd_hash", h).catch(() => {}); }
+    // เก็บทะเบียนทุกเซิร์ฟเวอร์ที่บอทอยู่ แต่เซิร์ฟเวอร์อื่นมีเฉพาะคำสั่งจัดการของผู้สร้าง
+    for (const other of bot.guilds.cache.values()) {
+      if (other.id === g.id) continue;
+      try { await registerGuildAccess(other); }
+      catch (e) { console.error(`[server-control] ลงทะเบียน ${other.id} ไม่สำเร็จ:`, e.message); }
+    }
+    guildRegistryReady = true;
+    for (const item of pendingGuildEvents.splice(0)) {
+      if (item.type === "join") await handleGuildJoin(item.guild);
+      else await handleGuildLeave(item.guild);
+    }
+    console.log(`ลงทะเบียนคำสั่งแล้ว: ${payload.length} รายการในเซิร์ฟเวอร์หลัก`);
   } catch (e) { console.error("ลงทะเบียนคำสั่งไม่สำเร็จ:", e.message); }
   try {
-    await ensureSchema();
     await sitepages.publish(CMD_JSON).catch(e => console.error("sitepages:", e.message));   // เผยแพร่กฎ/รายการคำสั่งให้เว็บไซต์
     docs.setSources({ commandsJson: CMD_JSON, helpEmbed: buildHelpEmbed });
     docs.syncAll().then(r => { if (r.length) console.log("[docs] " + r.join(" · ")); }).catch(e => console.error("docs:", e.message));   // อัปเดตช่องคู่มือ/คำสั่ง/กฎ ถ้าเนื้อหาเปลี่ยน
@@ -1135,7 +1169,20 @@ bot.once(Events.ClientReady, async () => {
   setTimeout(G(contractMod.autoRollout), 150000);                 // ส่งสัญญาฉบับใหม่ให้ทุกคนย้อนหลังครั้งเดียวหลังอัปเกรด
   setTimeout(G(phases.tick), 20000);
 });
-bot.on(Events.GuildCreate, g => { if (g.id !== E.GUILD_ID) g.leave(); });
+bot.on(Events.GuildCreate, g => {
+  if (guildRegistryReady) handleGuildJoin(g);
+  else pendingGuildEvents.push({ type: "join", guild: g });
+});
+bot.on(Events.GuildDelete, g => {
+  // Discord ส่งสถานะ unavailable ชั่วคราวได้ ไม่ถือว่าออกจากเซิร์ฟเวอร์จริง
+  if (g?.unavailable) return;
+  if (guildRegistryReady) handleGuildLeave(g);
+  else pendingGuildEvents.push({ type: "leave", guild: g });
+});
+bot.on(Events.GuildAvailable, g => {
+  if (guildRegistryReady) handleGuildJoin(g);
+  else pendingGuildEvents.push({ type: "join", guild: g });
+});
 bot.on(Events.ChannelDelete, ch => { q("delete from watch_channels where id=?", [ch.id]).then(loadWatch).catch(() => {}); });
 
 const tracked = new Map();
@@ -1145,8 +1192,10 @@ async function isTracked(id) {
   if (ok) { if (tracked.size > 5000) tracked.clear(); tracked.set(id, true); }
   return ok;
 }
-bot.on(Events.MessageCreate, m => {
+bot.on(Events.MessageCreate, async m => {
   if (m.guildId !== E.GUILD_ID || m.author.id === bot.user.id) return;
+  const policy = await serverAccess.getGuildPolicy(m.guildId);
+  if (policy.blocked || policy.error) return;
   ra.onMessage(m);                                                    // ระหว่างล็อกการพิมพ์: ใส่ยศ NoText ให้ผู้ที่ยังไม่มีทันที (ทุกห้อง)
   if (m.author.bot && E.READ_BOTS !== "true") return;
   const text = m.cleanContent?.trim();
@@ -1161,7 +1210,9 @@ bot.on(Events.MessageCreate, m => {
 for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRemove, -1]]) {
   bot.on(ev, async (r, u) => {
     try {
-      if (u.bot || !(await isTracked(r.message.id))) return;
+      if (u.bot || r.message.guildId !== E.GUILD_ID) return;
+      const policy = await serverAccess.getGuildPolicy(r.message.guildId);
+      if (policy.blocked || policy.error || !(await isTracked(r.message.id))) return;
       rbuf.push([t, r.message.id, u.id, r.emoji.name || r.emoji.id]);
       if (t === 1 && !u.partial) noteMember(u, null);
     } catch (e) { console.error("reaction:", e.message); }
@@ -1170,8 +1221,21 @@ for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRe
 
 bot.on(Events.InteractionCreate, async i => {
   try {
+    // ด่านกลาง: ทุกคำสั่ง ปุ่ม และเมนูในเซิร์ฟเวอร์ที่บล็อก/ไม่รองรับจะถูกปฏิเสธก่อนเข้าระบบย่อย
+    if (i.guildId) {
+      const policy = await serverAccess.getGuildPolicy(i.guildId);
+      const commandName = i.isChatInputCommand?.() ? i.commandName : "";
+      const decision = serverAccess.guildInteractionDecision(i.guildId, i.user?.id, commandName, policy);
+      if (!decision.allowed) {
+        // Autocomplete รับได้เฉพาะ respond() เท่านั้น จึงต้องตอบรายการว่างแทน reply()
+        if (i.isAutocomplete?.()) return await i.respond([]).catch(() => {});
+        const payload = { content: decision.message, ...eph };
+        if (i.deferred || i.replied) return await i.followUp(payload).catch(() => {});
+        return await i.reply(payload).catch(() => {});
+      }
+    }
     // ระหว่างวิเคราะห์ใหม่ทั้งระบบ: ทุกคำสั่ง ปุ่ม เมนู ปิดหมด (เหลือเฉพาะ /reanalyze)
-    if (ra.isBusy() && !(i.isChatInputCommand?.() && i.commandName === "reanalyze")) {
+    if (ra.isBusy() && !(i.isChatInputCommand?.() && ["reanalyze", "serveradmin"].includes(i.commandName))) {
       if (i.isAutocomplete?.()) return await i.respond([]).catch(() => {});
       return await i.reply({ content: ra.maintenanceText(), ...eph }).catch(() => {});
     }
@@ -1190,7 +1254,7 @@ bot.on(Events.InteractionCreate, async i => {
     if (i.isStringSelectMenu?.() && i.customId.startsWith("rg:")) return await region.onSelect(i);
     if (i.isStringSelectMenu?.() && i.customId.startsWith("ec:")) return await economy.onSelect(i);
     if (i.isAutocomplete?.()) { if (i.guildId === E.GUILD_ID) { if (i.commandName === "region") await region.autocomplete(i); else await acHandler(i); } return; }
-    if (!i.isChatInputCommand() || i.guildId !== E.GUILD_ID) return;
+    if (!i.isChatInputCommand() || (i.guildId !== E.GUILD_ID && i.commandName !== "serveradmin")) return;
     const t0 = Date.now(), sub = (() => { try { return i.options.getSubcommand(false) || ""; } catch { return ""; } })();
     const opts = (i.options?.data || []).flatMap(o => o.options ? o.options : [o]).map(o => `${o.name}=${String(o.value ?? "").replace(/\s+/g, " ").slice(0, 60)}`).join(" ");
     console.log(`[cmd] ${i.user?.tag || i.user?.id} (${i.user?.id}) /${i.commandName}${sub ? " " + sub : ""}${opts ? " " + opts : ""}`);

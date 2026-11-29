@@ -193,6 +193,10 @@ export const THAI_COMMAND_NAMES = Object.freeze({
   state: "สถานะ",
   stats: "สถิติ",
   status: "สถานะ",
+  serveradmin: "จัดการเซิร์ฟเวอร์บอท",
+  guild_id: "ไอดีเซิร์ฟเวอร์",
+  block: "บล็อก",
+  unblock: "ปลดบล็อก",
   strategy: "แผนการรบ",
   submit: "ส่งเรื่อง",
   suspend: "ระงับบัญชี",
@@ -298,6 +302,10 @@ export const THAI_CONTEXTUAL_NAMES = Object.freeze({
   "watch/ignore": "ยกเว้นห้อง",
   "watch/remove": "เอาห้องออก",
   "watch/list": "ดูห้องที่ตั้งไว้",
+  "serveradmin/list": "ดูเซิร์ฟเวอร์ที่บอทอยู่",
+  "serveradmin/status": "ตรวจสอบเซิร์ฟเวอร์",
+  "serveradmin/block": "บล็อกเซิร์ฟเวอร์",
+  "serveradmin/unblock": "ปลดบล็อกเซิร์ฟเวอร์",
 });
 
 /** Add Thai labels recursively to Discord command JSON without changing IDs. */

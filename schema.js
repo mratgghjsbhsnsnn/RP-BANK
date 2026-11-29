@@ -375,6 +375,31 @@ export const SCHEMA = [
   `create index if not exists ix_ws_user on web_sessions(user_id);`,
   `create table if not exists web_audit (id integer primary key autoincrement, user_id text, kind text, detail text, created_at text default (datetime('now')));`,
   `create index if not exists ix_wa_user on web_audit(user_id, kind, created_at);`,
+  // ทะเบียนเซิร์ฟเวอร์ Discord ที่บอทเคยเข้าร่วม และสถานะบล็อกถาวรโดยผู้สร้างบอท
+  `create table if not exists bot_guilds (
+     guild_id text primary key,
+     guild_name text not null,
+     owner_id text,
+     member_count integer,
+     present integer not null default 1,
+     blocked integer not null default 0,
+     block_reason text,
+     blocked_by text,
+     blocked_at text,
+     first_joined_at text default (datetime('now')),
+     last_seen_at text default (datetime('now')),
+     left_at text
+   );`,
+  `create index if not exists ix_bot_guilds_present on bot_guilds(present, blocked);`,
+  `create table if not exists bot_guild_audit (
+     id integer primary key autoincrement,
+     guild_id text not null,
+     action text not null,
+     actor_id text not null,
+     reason text,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_bot_guild_audit_guild on bot_guild_audit(guild_id, id);`,
 
 ];
 
