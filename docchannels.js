@@ -17,7 +17,7 @@ export const setSources = s => { SRC = { ...SRC, ...s }; };
 
 const sha = s => crypto.createHash("sha1").update(s).digest("hex");
 const WEB = () => (process.env.WEB_URL || "").replace(/\/$/, "");
-const EMBED_BODY = 3800, MSG_CHARS = 5600;
+const EMBED_BODY = 2800; // เผื่อพื้นที่ให้ title/footer และหลีกเลี่ยงเพดานรวมของ Discord
 
 // ---------- เนื้อหา ----------
 const FAQ = [
@@ -78,33 +78,39 @@ function sectionsOf(topic) {
 }
 
 // ---------- แปลงเป็น embed / ข้อความ ----------
+// แบ่งข้อความแบบรักษาทุกอักขระ: ไม่ตัด ไม่ย่อ และไม่ทิ้ง newline ระหว่างหน้า
 function chunk(text, max) {
-  const paras = String(text).split(/\n{2,}/), out = []; let cur = "";
-  const push = p => { if (!cur) cur = p; else if ((cur + "\n\n" + p).length <= max) cur += "\n\n" + p; else { out.push(cur); cur = p; } };
-  for (let p of paras) {
-    while (p.length > max) {                         // ย่อหน้ายาวเกิน: ตัดที่ท้ายบรรทัด
-      let cut = p.lastIndexOf("\n", max); if (cut < max * 0.4) cut = max;
-      push(p.slice(0, cut)); p = p.slice(cut).replace(/^\n/, "");
+  const source = String(text ?? "");
+  if (!source.length) return [""];
+  const out = [];
+  let start = 0;
+  while (start < source.length) {
+    let end = Math.min(start + max, source.length);
+    if (end < source.length) {
+      // พยายามจบหน้าที่ท้ายบรรทัด หากบรรทัดยาวเกินไปจึงแบ่งตามขนาดที่กำหนด
+      const newline = source.lastIndexOf("\n", end - 1);
+      if (newline >= start + Math.floor(max * 0.4)) end = newline + 1;
     }
-    if (p) push(p);
+    out.push(source.slice(start, end));
+    start = end;
   }
-  if (cur) out.push(cur);
   return out;
 }
 export function buildMessages(topic) {
-  const embeds = [];
-  for (const s of sectionsOf(topic)) {
-    const parts = chunk(s.body, EMBED_BODY);
-    parts.forEach((p, k) => embeds.push({ color: COL.blue, title: String(s.title).slice(0, 230) + (parts.length > 1 ? ` (${k + 1}/${parts.length})` : ""), description: p }));
+  const msgs = [];
+  for (const section of sectionsOf(topic)) {
+    const body = String(section.body ?? "");
+    const parts = chunk(body, EMBED_BODY);
+    const fullTitle = String(section.title ?? "เอกสาร");
+    parts.forEach((description, k) => {
+      const suffix = parts.length > 1 ? ` (${k + 1}/${parts.length})` : "";
+      const titleLimit = 256 - suffix.length;
+      const title = fullTitle.slice(0, titleLimit) + suffix;
+      // หนึ่งข้อความต่อหนึ่ง Embed เพื่อไม่ให้ผลรวมหลาย Embed เกิน 6,000 ตัวอักษร
+      msgs.push({ embeds: [{ color: COL.blue, title, description }] });
+    });
   }
-  if (embeds.length) embeds[embeds.length - 1].footer = foot();
-  const msgs = []; let cur = [], len = 0;
-  for (const e of embeds) {
-    const n = e.title.length + e.description.length + (e.footer?.text?.length || 0);
-    if (cur.length && (cur.length >= 10 || len + n > MSG_CHARS)) { msgs.push({ embeds: cur }); cur = []; len = 0; }
-    cur.push(e); len += n;
-  }
-  if (cur.length) msgs.push({ embeds: cur });
+  if (msgs.length) msgs[msgs.length - 1].embeds[0].footer = foot();
   return msgs;
 }
 
