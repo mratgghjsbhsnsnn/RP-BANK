@@ -25,6 +25,11 @@ export async function purgeCurrency(code) {
     `delete from gold_state where code=${C};`, `delete from gold_log where code=${C};`, `delete from alerts where code=${C};`,
     `update awb_events set status='expired' where code=${C} and status='pending';`,
     `update contracts set status='terminated' where code=${C} and status in ('pending','accepted');`,
+    // v5.0 ตลาดการค้าโลก: ลบรายการและดีลของประเทศที่ถูกยกเลิก (ระเบียนดีลที่ส่งมอบแล้วคงไว้ผ่าน trade_events)
+    `delete from trade_chat where deal_id in (select id from trade_deals where seller_code=${C} or buyer_code=${C});`,
+    `delete from trade_deals where seller_code=${C} or buyer_code=${C};`,
+    `delete from trade_listings where seller_code=${C};`,
+    `delete from trade_events where actor_code=${C};`,
   ].join("\n"));
 }
 

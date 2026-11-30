@@ -272,6 +272,20 @@ export const SCHEMA = [
    );`,
   `create index if not exists ix_bubble_code_date on currency_bubble_events(code, created_at);`,
   `create index if not exists ix_bubble_created on currency_bubble_events(created_at);`,
+  // v5.1 สถานะเฝ้าระวังฟองสบู่แบบลับต่อสกุลเงิน (เก็บเฉพาะฝั่งระบบ/แอดมิน ไม่ประกาศสาธารณะ)
+  `create table if not exists bubble_watch (
+     code text primary key,
+     last_review_at text,
+     review_count integer default 0,
+     last_score real default 50,
+     last_action text,                     -- hold | trim | lift | burst_natural | burst_forced
+     last_pop_at text,
+     pop_count integer default 0,
+     latest_rate real,
+     evidence text,
+     updated_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_bw_score on bubble_watch(last_score, latest_rate);`,
   // เหตุการณ์ระดับโลก: หลายประเทศ (multi) / ทุกประเทศ (all)
   `create table if not exists world_events (
      id integer primary key autoincrement,
@@ -401,6 +415,63 @@ export const SCHEMA = [
    );`,
   `create index if not exists ix_bot_guild_audit_guild on bot_guild_audit(guild_id, id);`,
 
+  // ===== v5.0 ตลาดการค้าโลก (สินค้า รูปภาพ สเปค ราคา จำนวน ดีล และการเจรจา) =====
+  `create table if not exists trade_listings (
+     id integer primary key autoincrement,
+     seller_code text not null, seller_id text not null,
+     title text not null, detail text, spec text,
+     image_url text,                       -- รูปสินค้าเก็บเป็น URL ตรงตามข้อกำหนด
+     category text default 'other', unit text default 'unit',
+     price real not null,                  -- ราคา USD ต่อหน่วย
+     qty real not null, qty_sold real default 0,
+     secret integer default 0,            -- 1 = ขายลับ ไม่ประกาศลงช่อง auto channel
+     promo integer default 0, promo_until text,
+     status text default 'active',         -- active | closed | sold | expired
+     created_at text default (datetime('now')), updated_at text, expires_at text
+   );`,
+  `create index if not exists ix_tl_seller on trade_listings(seller_code, status);`,
+  `create index if not exists ix_tl_public on trade_listings(status, secret, category);`,
+  `create table if not exists trade_deals (
+     id integer primary key autoincrement,
+     listing_id integer not null,
+     buyer_code text not null, buyer_id text not null,
+     seller_code text not null, seller_id text not null,
+     qty real not null, unit_price real not null, total_usd real not null,
+     mode text default 'direct',           -- direct = เจรจาเอง · bot = บอทเป็นตัวกลางเจรจา
+     secret integer default 0,
+     status text default 'proposed',       -- proposed | counter | agreed | signed | executed | declined | cancelled | expired
+     terms text, notes text,
+     buyer_ok integer default 0, seller_ok integer default 0,
+     bot_round integer default 0,
+     created_at text default (datetime('now')), updated_at text, expires_at text, signed_at text, exec_at text
+   );`,
+  `create index if not exists ix_td_buyer on trade_deals(buyer_id, status);`,
+  `create index if not exists ix_td_seller on trade_deals(seller_id, status);`,
+  `create index if not exists ix_td_listing on trade_deals(listing_id, status);`,
+  `create table if not exists trade_chat (
+     id integer primary key autoincrement,
+     deal_id integer not null,
+     party text not null,                  -- buyer | seller | bot
+     via text default 'direct',            -- direct | bot
+     message text not null, price real, qty real,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_tc_deal on trade_chat(deal_id, id);`,
+  `create table if not exists trade_events (
+     id integer primary key autoincrement,
+     deal_id integer, listing_id integer,
+     actor_code text, actor_id text, kind text not null, detail text, amount real,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_te_deal on trade_events(deal_id, id);`,
+  // สัญญาระบบใหม่ฉบับ 5.0 (ตลาดโลก/เศรษฐกิจขยาย): แยกตารางจากสัญญาหลักเพื่อไม่กระทบข้อมูลเดิม
+  `create table if not exists feat_acks (
+     user_id text not null, code text, version text not null,
+     status text default 'accepted',         -- accepted | declined
+     accepted_at text default (datetime('now')),
+     primary key (user_id, version)
+   );`,
+  `create index if not exists ix_fa_version on feat_acks(version, status);`,
 ];
 
 // คอลัมน์ใหม่ของตารางเดิม (เพิ่มได้ครั้งเดียว: ถ้ามีอยู่แล้วให้ข้าม)
@@ -416,6 +487,12 @@ const ALTERS = [
   "alter table strategic_plans add column stake real",
   "alter table strategic_plans add column scouted integer default 0",
   "alter table contracts add column created_at text",          // เวลาที่ออกสัญญา (v4.0.0: contract.tick และ /audit อ้างคอลัมน์นี้)
+  // v5.0 เศรษฐกิจขยาย: คลังสุทธิ ภาษี/ศุลกากร/ส่งออก/นำเข้า สะสมปีงบประมาณ (4 ไตรมาส)
+  "alter table economies add column treasury real default 0",
+  "alter table economies add column tax_year real default 0",
+  "alter table economies add column tariff_year real default 0",
+  "alter table economies add column export_year real default 0",
+  "alter table economies add column import_year real default 0",
 ];
 
 // ตรวจและเพิ่มคอลัมน์ให้ตาราง Ticket ที่มีอยู่ก่อนหน้า โดยไม่ลบหรือสร้างตารางทับข้อมูลเดิม

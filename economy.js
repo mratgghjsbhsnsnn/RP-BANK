@@ -120,10 +120,13 @@ export function stepEconomy(src, debtsIn, env = {}) {
   const shift = clamp(0.05 * (1 + Math.log10(Math.max(m0.pc, 500) / 1000)), 0.01, 0.2);
   const agri = Math.max(2, e.agri - shift), serv = e.serv + (e.agri - agri) * 0.7, ind = 100 - agri - serv;
 
+  // v5.0 คลังสุทธิของรัฐบาล (เงินจากรายได้จริง ไม่รวมเงินกู้และเงินพิมพ์): สะสมดุลรายได้−รายจ่าย−ดอกเบี้ยเป็นรายไตรมาส
+  const treasury = Math.max(0, (e.treasury || 0) + rev - exp - interestQ);
   const out = {
     ...e, pop: e.pop * (1 + pg / 400), gdp: gdp1, agri, ind, serv, growth: g, infl, unemp, stab, cash,
     reserves, money: e.money * (1 + (g + infl) / 400) + printedQ, invest_pool: e.invest_pool * 0.9, shock: e.shock * 0.75,
     printed_q: 0, printed_total: (e.printed_total || 0) + forced, trade_bal: tb, ticks: (e.ticks || 0) + 1,
+    treasury, tax_year: (e.tax_year || 0) + rev, tariff_year: e.tariff_year || 0, export_year: e.export_year || 0, import_year: e.import_year || 0,
   };
   // หนี้หลังเปลี่ยนแปลง → เครดิตเรตติ้งใหม่
   const finalDebts = debts.map(d => ({ ...d })).concat(adds.map(a => ({ ...a, id: -1 })));
@@ -140,8 +143,8 @@ export function stepEconomy(src, debtsIn, env = {}) {
 }
 
 // ================= ข้อมูลในฐานข้อมูล =================
-const loadEco = async code => (await q("select * from economies where code=?", [code]))[0] || null;
-const loadDebts = async code => await q("select * from econ_debts where code=? and status='active' order by rate desc, id", [code]);
+export const loadEco = async code => (await q("select * from economies where code=?", [code]))[0] || null;
+export const loadDebts = async code => await q("select * from econ_debts where code=? and status='active' order by rate desc, id", [code]);
 async function ownEco(uid) {
   const [c] = await q("select code,name,country,rate,owner_id,locked from currencies where owner_id=? and coalesce(kind,'rp')='rp' order by created_at limit 1", [uid]);
   if (!c) return { error: "ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์" };
@@ -150,7 +153,8 @@ async function ownEco(uid) {
   return { c, e, debts: await loadDebts(c.code) };
 }
 const SAVE_COLS = ["pop", "gdp", "agri", "ind", "serv", "growth", "infl", "unemp", "stab", "policy_rate", "tax", "spend", "a_edu", "a_health", "a_infra", "a_def", "a_welfare", "a_admin",
-  "cash", "reserves", "money", "invest_pool", "shock", "printed_q", "score", "rate_prev", "printed_total", "trade_bal", "ticks"];
+  "cash", "reserves", "money", "invest_pool", "shock", "printed_q", "score", "rate_prev", "printed_total", "trade_bal", "ticks",
+  "treasury", "tax_year", "tariff_year", "export_year", "import_year"];   // v5.0: คลังสุทธิ (ไม่รวมกู้) ภาษี/ศุลกากร/การค้าสะสมปีปัจจุบัน
 const saveSQL = e => `update economies set ${SAVE_COLS.map(c => `${c}=${num(e[c] ?? 0)}`).join(",")},rating=${sq(e.rating)},last_tick=${sq(e.last_tick ?? null)},flags=${sq(e.flags ?? null)} where code=${sq(e.code)};`;
 const logSQL = (code, kind, amount, detail) => `insert into econ_log (code,kind,amount,detail) values (${sq(code)},${sq(kind)},${num(amount)},${sq(detail || "")});`;
 
@@ -225,6 +229,7 @@ function overviewEmbed(c, e, debts) {
       { name: "ภาวะเศรษฐกิจ", value: `โต **${sgn(e.growth)}**/ปี\nเงินเฟ้อ ${f1(e.infl)}%\nว่างงาน ${f1(e.unemp)}%\nความมั่นคง ${f1(e.stab)}/100\nดุลการค้า ${sgn(e.trade_bal)} GDP`, inline: true },
       { name: "การคลังและหนี้", value: `รายได้ ${f1(e.tax)}% · รายจ่าย ${f1(e.spend)}% (ดุล ${sgn(-m.deficitPct)} GDP)\nเงินคงคลัง ${usd(e.cash)}\n**หนี้ ${usd(m.debt)} (${f1(m.debtPct)}% GDP)** ดอกเบี้ย ${f1(m.interestPct)}% GDP/ปี\n${debtLine}` },
       { name: "การเงิน", value: `ดอกเบี้ยนโยบาย **${f1(e.policy_rate)}%** · ทุนสำรอง ${usd(e.reserves)} (${f1(m.resPct)}% GDP)\nปริมาณเงิน/GDP ${m.moneyGdp.toFixed(2)} · พิมพ์เงินสะสม ${usd(e.printed_total || 0)}`, inline: true },
+      { name: "คลังสุทธิและการค้า (ปีนี้)", value: `เงินคลังสุทธิ (ไม่รวมเงินกู้) **${usd(e.treasury || 0)}**\nเงินสดรวม (รวมเงินกู้/พิมพ์เงิน) ${usd(e.cash)}\nภาษีสะสมปี ${usd(e.tax_year || 0)} · ศุลกากรสะสมปี ${usd(e.tariff_year || 0)}\nส่งออก ${usd(e.export_year || 0)} · นำเข้า ${usd(e.import_year || 0)} (ดุล ${sgn((e.export_year || 0) - (e.import_year || 0))})`, inline: true },
       { name: "เครดิตเรตติ้ง", value: `**${rt.rating}**\nกู้ในประเทศได้ถึง ${usd(RT[rt.rating].dom * e.gdp)}\nกู้ต่างประเทศได้ถึง ${usd(RT[rt.rating].fgn * e.gdp)}`, inline: true },
       { name: "งบรายจ่ายรัฐ (สัดส่วน)", value: `การศึกษา ${f1(e.a_edu)}% · สาธารณสุข ${f1(e.a_health)}% · โครงสร้างพื้นฐาน ${f1(e.a_infra)}%\nกลาโหม ${f1(e.a_def)}% · สวัสดิการ ${f1(e.a_welfare)}% · บริหาร ${f1(e.a_admin)}%` })
     .setFooter(foot());
@@ -254,6 +259,10 @@ export async function tick({ force = false } = {}) {
       const r = stepEconomy(e, byCode.get(e.code) || [], { fxPct, pressure: press.get(e.code) || 0 });
       r.e.rate_prev = cur.rate; r.e.last_tick = day; r.e.flags = e.flags;
       st.push(saveSQL(r.e));
+      // v5.0: ปีหนึ่ง = 4 ไตรมาส (4 วัน): รีเซ็ตยอดภาษี ศุลกากร ส่งออก นำเข้าสะสมประจำปีที่ต้นปีงบประมาณ
+      if ((r.e.ticks || 0) > 0 && (r.e.ticks || 0) % 4 === 0) {
+        st.push(`update economies set tax_year=0,tariff_year=0,export_year=0,import_year=0 where code=${sq(e.code)};`);
+      }
       st.push(`insert or replace into econ_history (code,day,gdp,pop,growth,infl,unemp,debt,reserves,rating,stab) values (${sq(e.code)},${sq(day)},${num(r.e.gdp)},${num(r.e.pop)},${num(r.e.growth)},${num(r.e.infl)},${num(r.e.unemp)},${num(debtSum([...(byCode.get(e.code) || []).map(d => ({ ...d, principal: r.changed.has(d.id) ? r.changed.get(d.id) : d.principal })), ...r.adds]))},${num(r.e.reserves)},${sq(r.e.rating)},${num(r.e.stab)});`);
       for (const [id, p] of r.changed) st.push(p < 1 ? `update econ_debts set principal=0,status='repaid' where id=${Number(id)};` : `update econ_debts set principal=${num(p)} where id=${Number(id)};`);
       for (const a of r.adds) st.push(`insert into econ_debts (code,kind,lender,principal,rate,purpose) values (${sq(e.code)},${sq(a.kind)},NULL,${num(a.principal)},${num(a.rate)},'auto');`);
@@ -358,12 +367,15 @@ export const commands = [
     .addSubcommand(s => s.setName("top").setDescription("จัดอันดับเศรษฐกิจโลก")
       .addStringOption(o => o.setName("by").setDescription("จัดอันดับตาม").setRequired(true).addChoices(
         { name: "GDP", value: "gdp" }, { name: "รายได้ต่อหัว", value: "pc" }, { name: "การเติบโต", value: "growth" }, { name: "ประชากร", value: "pop" },
-        { name: "เงินเฟ้อ (สูงสุด)", value: "infl" }, { name: "หนี้ต่อ GDP (สูงสุด)", value: "debt" }, { name: "ทุนสำรอง", value: "res" })))
+        { name: "เงินเฟ้อ (สูงสุด)", value: "infl" }, { name: "หนี้ต่อ GDP (สูงสุด)", value: "debt" }, { name: "ทุนสำรอง", value: "res" }, { name: "เงินคลังสุทธิ", value: "treasury" })))
     .addSubcommand(s => s.setName("compare").setDescription("เปรียบเทียบสองประเทศ")
       .addStringOption(o => o.setName("a").setDescription("ประเทศแรก (รหัสสกุลเงิน)").setRequired(true).setMaxLength(8))
       .addStringOption(o => o.setName("b").setDescription("ประเทศที่สอง (เว้นว่าง = ของท่าน)").setMaxLength(8)))
     .addSubcommand(s => s.setName("history").setDescription("กราฟ GDP และเงินเฟ้อย้อนหลัง")
       .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน (เว้นว่าง = ของท่าน)").setMaxLength(8)))
+    .addSubcommand(s => s.setName("treasury").setDescription("คลังเงินสุทธิ (ไม่รวมกู้) เงินรวมทั้งหมด ภาษีและศุลกากรสะสมปีปัจจุบัน")
+      .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินประเทศอื่น (เว้นว่าง = ของท่าน)").setMaxLength(8)))
+    .addSubcommand(s => s.setName("world").setDescription("ภาพเศรษฐกิจโลกเชื่อมโยงกัน: GDP รวม หนี้สิน ภาษี การค้าระหว่างประเทศ"))
     .addSubcommand(s => s.setName("admin").setDescription("เครื่องมือผู้ดูแลระบบ")
       .addStringOption(o => o.setName("action").setDescription("การกระทำ").setRequired(true).addChoices(
         { name: "ส่งแบบตั้งค่าให้ทุกคนที่ยังไม่ตั้งค่า (ย้อนหลัง)", value: "broadcast" }, { name: "รันไตรมาสทันที", value: "tick" }, { name: "ปลดล็อกการตั้งค่า", value: "unlock" },
@@ -380,11 +392,13 @@ export async function handle(i, say) {
   if (i.commandName !== "economy") return false;
   const sub = i.options.getSubcommand();
   if (sub === "admin") return admin(i, say);
-  if (!(await economyOn()) && sub !== "overview" && sub !== "top" && sub !== "compare" && sub !== "history") return say("ระบบเศรษฐกิจปิดใช้งานอยู่ในขณะนี้");
+  if (!(await economyOn()) && sub !== "overview" && sub !== "top" && sub !== "compare" && sub !== "history" && sub !== "treasury" && sub !== "world") return say("ระบบเศรษฐกิจปิดใช้งานอยู่ในขณะนี้");
   if (sub === "overview") return overview(i, say);
   if (sub === "top") return top(i, say);
   if (sub === "compare") return compare(i, say);
   if (sub === "history") return history(i, say);
+  if (sub === "treasury") return treasury(i, say);
+  if (sub === "world") return world(i, say);
   if (!(await isSigned(i.user.id))) return say(gateText);
   if (sub === "setup") return setup(i, say);
   const me = await ownEco(i.user.id);
@@ -530,7 +544,7 @@ async function printMoney(i, say, { c, e }) {
 }
 
 async function loans(i, say, { c, e, debts }) {
-  const given = await q("select borrower,principal,rate from econ_debts where lender=? and status='active' and kind='country'", [c.code]);
+  const given = await q("select code as borrower,principal,rate from econ_debts where lender=? and status='active' and kind='country'", [c.code]);
   const pend = await q("select id,borrower,lender,amount,rate from econ_loans where status='pending' and (borrower=? or lender=?) and expires_at>datetime('now')", [c.code, c.code]);
   const mine = debts.map(d => `${KIND_TH[d.kind]}${d.lender ? ` (${d.lender})` : ""}: ${usd(d.principal)} ดอกเบี้ย ${f1(d.rate)}%`);
   return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`หนี้และเงินให้กู้ · ${c.code}`)
@@ -544,9 +558,9 @@ async function top(i, say) {
   const rows = await q("select e.*,c.country from economies e join currencies c on c.code=e.code");
   if (!rows.length) return say("ยังไม่มีประเทศที่ตั้งค่าเศรษฐกิจ");
   const debts = await q("select code,sum(principal) as d from econ_debts where status='active' group by code"), dm_ = new Map(debts.map(d => [d.code, d.d]));
-  const val = r => by === "gdp" ? r.gdp : by === "pc" ? r.gdp / r.pop : by === "growth" ? r.growth : by === "pop" ? r.pop : by === "infl" ? r.infl : by === "debt" ? (dm_.get(r.code) || 0) / r.gdp * 100 : r.reserves;
-  const fmtV = r => by === "gdp" || by === "res" ? usd(val(r)) : by === "pc" ? `${usd(val(r))}/ปี` : by === "pop" ? people(val(r)) : by === "debt" ? `${f1(val(r))}% GDP` : by === "growth" ? sgn(val(r)) : `${f1(val(r))}%`;
-  const name = { gdp: "GDP", pc: "รายได้ต่อหัว", growth: "การเติบโต", pop: "ประชากร", infl: "เงินเฟ้อสูงสุด", debt: "หนี้ต่อ GDP สูงสุด", res: "ทุนสำรอง" }[by];
+  const val = r => by === "gdp" ? r.gdp : by === "pc" ? r.gdp / r.pop : by === "growth" ? r.growth : by === "pop" ? r.pop : by === "infl" ? r.infl : by === "debt" ? (dm_.get(r.code) || 0) / r.gdp * 100 : by === "treasury" ? (r.treasury || 0) : r.reserves;
+  const fmtV = r => by === "gdp" || by === "res" || by === "treasury" ? usd(val(r)) : by === "pc" ? `${usd(val(r))}/ปี` : by === "pop" ? people(val(r)) : by === "debt" ? `${f1(val(r))}% GDP` : by === "growth" ? sgn(val(r)) : `${f1(val(r))}%`;
+  const name = { gdp: "GDP", pc: "รายได้ต่อหัว", growth: "การเติบโต", pop: "ประชากร", infl: "เงินเฟ้อสูงสุด", debt: "หนี้ต่อ GDP สูงสุด", res: "ทุนสำรอง", treasury: "เงินคลังสุทธิ" }[by];
   const list = rows.sort((a, b) => val(b) - val(a)).slice(0, 10);
   return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`อันดับเศรษฐกิจโลก · ${name}`).setDescription(list.map((r, n) => `${n + 1}. **${r.code}** ${r.country || ""} · ${fmtV(r)} · ${r.rating}`).join("\n")).setFooter(foot())] });
 }
@@ -576,6 +590,81 @@ async function history(i, say) {
   return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`GDP ${code} (พันล้านดอลลาร์) · ${rows.length} ไตรมาสล่าสุด`)
     .setDescription(`ล่าสุด ${usd(rows.at(-1).gdp)} · โต ${sgn(rows.at(-1).growth)}/ปี · เงินเฟ้อ ${f1(rows.at(-1).infl)}%\nเปลี่ยนจากต้นช่วง ${sgn((rows.at(-1).gdp / rows[0].gdp - 1) * 100)}`)
     .setImage(lineURL(gdp, gdp.at(-1) >= gdp[0])).setFooter(foot())] });
+}
+
+// ================= v5.0 คลังเงิน ภาษี ศุลกากร และการค้าระหว่างประเทศ =================
+const COMMERCE_TARIFF = Number(RULES.commerce?.tariffPct ?? 8);
+const COMMERCE_FEE = Number(RULES.commerce?.feePct ?? 1);
+const COMMERCE_RESERVE_SHARE = Number(RULES.commerce?.reserveShare ?? 15);
+
+// บันทึกการชำระราคาสินค้าระหว่างประเทศ: ผู้ซื้อจ่ายเงินสดและเสียศุลกากรเข้าคลังรัฐ · ผู้ขายรับเงินและสะสมทุนสำรอง
+// คืนผลเพื่อให้โมดูลตลาดการค้าโลก (commerce.js) แจ้งสรุปแก่ทั้งสองฝ่าย
+export async function applyTradeFlow(sellerCode, buyerCode, totalUsd, opts = {}) {
+  const tariffPct = Number(opts.tariffPct ?? COMMERCE_TARIFF), feePct = Number(opts.feePct ?? COMMERCE_FEE);
+  const reserveShare = Number(opts.reserveShare ?? COMMERCE_RESERVE_SHARE);
+  totalUsd = Number(totalUsd) || 0;
+  if (totalUsd <= 0) return { error: "มูลค่าการค้าต้องมากกว่า 0" };
+  const [s] = await q("select * from economies where code=?", [sellerCode]);
+  const [b] = await q("select * from economies where code=?", [buyerCode]);
+  if (!s || !b) return { error: "ไม่พบข้อมูลเศรษฐกิจของประเทศคู่ค้า (ทั้งสองฝ่ายต้องตั้งค่าด้วย /economy setup ก่อนทำสัญญา)" };
+  if ((b.cash || 0) < totalUsd) return { error: `เงินคงคลังของ ${buyerCode} ไม่พอชำระมูลค่า ${usd(totalUsd)} (มี ${usd(b.cash || 0)}) ลดจำนวนหรือเพิ่มรายได้ก่อนทำสัญญา` };
+  const tariff = totalUsd * tariffPct / 100, fee = totalUsd * feePct / 100, sellerNet = totalUsd - fee;
+  const st = [
+    `update economies set cash=coalesce(cash,0)+${num(sellerNet)},reserves=coalesce(reserves,0)+${num(totalUsd * reserveShare / 100)},export_year=coalesce(export_year,0)+${num(totalUsd)} where code=${sq(sellerCode)};`,
+    `update economies set cash=coalesce(cash,0)-${num(totalUsd)},treasury=coalesce(treasury,0)+${num(tariff)},tariff_year=coalesce(tariff_year,0)+${num(tariff)},import_year=coalesce(import_year,0)+${num(totalUsd)} where code=${sq(buyerCode)};`,
+    logSQL(sellerCode, "trade_export", totalUsd, `ส่งออกขายสินค้าให้ ${buyerCode} · ค่าธรรมเนียมกลาง AWB ${usd(fee)} (${feePct}%)`),
+    logSQL(buyerCode, "trade_import", totalUsd, `นำเข้าจาก ${sellerCode} · ศุลกากรขาเข้า ${usd(tariff)} (${tariffPct}%) เข้าคลังรัฐ`),
+  ];
+  await q(st.join("\n"));
+  return { ok: true, total: totalUsd, tariff, fee, sellerNet, reserveAdd: totalUsd * reserveShare / 100, tariffPct, feePct };
+}
+
+// สรุปเศรษฐกิจโลกทั้งระบบ (ใช้ทั้ง /economy world และรายงานของตลาดการค้าโลก)
+export async function worldSummary() {
+  const [agg] = await q(`select coalesce(sum(gdp),0) gdp, coalesce(sum(cash),0) cash, coalesce(sum(reserves),0) reserves,
+    coalesce(sum(money),0) money, coalesce(sum(treasury),0) treasury, coalesce(sum(tax_year),0) tax_year,
+    coalesce(sum(tariff_year),0) tariff_year, coalesce(sum(export_year),0) export_year, coalesce(sum(import_year),0) import_year,
+    count(*) n from economies`);
+  const byKind = await q("select kind,coalesce(sum(principal),0) d from econ_debts where status='active' group by kind");
+  return { ...agg, debts: byKind, debtTotal: byKind.reduce((a, x) => a + Number(x.d), 0) };
+}
+
+async function treasury(i, say) {
+  const code = (i.options.getString("code") || "").trim().toUpperCase();
+  let c;
+  if (code) [c] = await q("select code,country,name from currencies where upper(code)=? and coalesce(kind,'rp')='rp'", [code]);
+  else [c] = await q("select code,country,name from currencies where owner_id=? and coalesce(kind,'rp')='rp' order by created_at limit 1", [i.user.id]);
+  if (!c) return say(code ? `ไม่พบสกุลเงิน RP รหัส ${code}` : "ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์");
+  const e = await loadEco(c.code);
+  if (!e) return say(`${c.code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ ใช้ /economy setup ก่อน`);
+  const debts = await loadDebts(c.code), m = metrics(e, debts);
+  const net = (e.treasury || 0) - m.debt;
+  const byKind = Object.keys(KIND_TH).filter(k => debtSum(debts, d => d.kind === k) > 0)
+    .map(k => `${KIND_TH[k]} ${usd(debtSum(debts, d => d.kind === k))}`).join(" · ") || "ไม่มีหนี้";
+  const e2 = new EmbedBuilder().setColor(net >= 0 ? COL.up : COL.down).setTitle(`คลังเงินและภาษี · ${c.code}${c.country ? ` (${c.country})` : ""}`)
+    .addFields(
+      { name: "เงินของรัฐแยกตามที่มา", value: `**เงินคลังสุทธิ (ไม่รวมเงินกู้/เงินพิมพ์)** ${usd(e.treasury || 0)}\nเงินสดในบัญชีทั้งหมด (รวมเงินกู้และพิมพ์แล้ว) ${usd(e.cash || 0)}\nทุนสำรองระหว่างประเทศ ${usd(e.reserves || 0)}\nปริมาณเงินในระบบ ${usd(e.money || 0)}`, inline: true },
+      { name: "หนี้สาธารณะ", value: `**หนี้รวม ${usd(m.debt)}** (${f1(m.debtPct)}% GDP)\nดอกเบี้ย ${usd(m.interest)}/ปี\n${byKind}\nสุทธิคลังหลังหักหนี้: **${usd(net)}**`, inline: true },
+      { name: "การจัดเก็บปีปัจจุบัน (1 ปี = 4 ไตรมาส)", value: `ภาษี/รายได้รัฐสะสมปี **${usd(e.tax_year || 0)}**\nศุลกากรขาเข้าสะสมปี ${usd(e.tariff_year || 0)}\nส่งออกสะสมปี ${usd(e.export_year || 0)} · นำเข้า ${usd(e.import_year || 0)}\nดุลการค้าสะสมปี: ${sgn((e.export_year || 0) - (e.import_year || 0))} USD`, inline: true },
+      { name: "หมายเหตุ", value: "เงินคลังสุทธิ = สะสมดุลรายได้ภาษี−รายจ่าย−ดอกเบี้ยจริง ไม่รวมเงินต้นที่กู้มาและเงินที่ธนาคารกลางพิมพ์ ส่วนเงินสดรวมคือทุกบัญชีรัฐรวมทั้งเงินกู้ใช้แล้ว · ศุลกากรเกิดจากสัญญาการค้าโลกที่ส่งมอบแล้ว (/commerce)", inline: false })
+    .setFooter(foot()).setTimestamp();
+  return say({ embeds: [e2] });
+}
+
+async function world(i, say) {
+  const w = await worldSummary();
+  const exp = await q("select code,coalesce(export_year,0) v from economies order by export_year desc limit 6");
+  const imp = await q("select code,coalesce(import_year,0) v from economies order by import_year desc limit 6");
+  const emb = new EmbedBuilder().setColor(COL.blue).setTitle("เศรษฐกิจโลกเชื่อมโยงถึงกัน · ภาพรวมทุกประเทศ")
+    .setDescription(`${w.n} ประเทศที่ตั้งค่าเศรษฐกิจ · ทุกตัวเลขหน่วย USD (ดอลลาร์กลาง)`)
+    .addFields(
+      { name: "มูลค่าและสภาพคล่องรวมโลก", value: `GDP รวม **${usd(w.gdp)}**\nเงินสดรัฐรวม ${usd(w.cash)} · ปริมาณเงินรวม ${usd(w.money)}\nทุนสำรองระหว่างประเทศรวม ${usd(w.reserves)}\nเงินคลังสุทธิรวม (ไม่รวมกู้) ${usd(w.treasury)}`, inline: true },
+      { name: "หนี้สินและรายได้ประจำปี", value: `หนี้สาธารณะรวม **${usd(w.debtTotal)}**\nภาษีสรรพากรสะสมปีรวม ${usd(w.tax_year)}\nศุลกากรขาเข้าสะสมปีรวม ${usd(w.tariff_year)}\n${w.debts.map(d => `${KIND_TH[d.kind] || d.kind} ${usd(d.d)}`).join(" · ").slice(0, 300)}`, inline: true },
+      { name: "การค้าระหว่างประเทศสะสมปีนี้", value: `ส่งออกรวม **${usd(w.export_year)}** · นำเข้ารวม ${usd(w.import_year)}\nดุลการค้าโลก ${sgn(w.export_year - w.import_year)} USD\nสินค้าค้าขายจริงผ่านตลาดโลก (/commerce) จะบันทึกส่งออก–นำเข้าและศุลกากรของทั้งสองฝ่ายทันทีที่ส่งมอบสัญญา`, inline: false },
+      { name: "ผู้ส่งออกรายใหญ่ปีนี้", value: exp.length ? exp.map((r, k) => `${k + 1}. ${r.code} ${usd(r.v)}`).join("\n") : "ยังไม่มียอดส่งออก", inline: true },
+      { name: "ผู้นำเข้ารายใหญ่ปีนี้", value: imp.length ? imp.map((r, k) => `${k + 1}. ${r.code} ${usd(r.v)}`).join("\n") : "ยังไม่มียอดนำเข้า", inline: true })
+    .setFooter(foot()).setTimestamp();
+  return say({ embeds: [emb] });
 }
 
 async function admin(i, say) {

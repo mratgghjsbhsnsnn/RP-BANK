@@ -34,6 +34,9 @@ import * as economy from "./economy.js";
 import * as ra from "./reanalysis.js";
 import * as aimodels from "./aimodels.js";
 import * as recheck from "./currency-recheck.js";
+import * as featc from "./featcontract.js";          // v5.0 สัญญาระบบตลาดโลก/เศรษฐกิจขยาย (แยกจากสัญญาหลัก ไม่ลบของเดิม)
+import * as commerce from "./commerce.js";            // v5.0 ตลาดการค้าโลก ดีล เจรจา บอทกลาง และศุลกากร
+import * as bw from "./bubblewatch.js";              // v5.1 เฝ้าระวังฟองสบู่ค่าเงินแบบลับ: สอบย้อนหลัง 20+ · เสี่ยงแตก 40–50 · บังคับแตก ≥60
 import { REGION, d1Report, liteMode, loadAiModels } from "./lib.js";
 import { RULES } from "./rules.js";
 import { localizeCommandJSON } from "./command-locales.js";
@@ -718,11 +721,12 @@ const commands = [
   serverAccess.command,
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
   ...attack.commands, ...region.commands, ...economy.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
+  ...featc.commands, ...commerce.commands, ...bw.commands,
 ];
 const COMMANDS_WITH_VISIBILITY = applyCommandVisibility(commands, ADMIN);
 
 const ADMIN_CMDS = new Set(ADMIN_ONLY_COMMANDS);
-const EPH = new Set(["serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี"]);
+const EPH = new Set(["serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี", "bubblecheck"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -752,6 +756,8 @@ async function onCommand(i) {
       const [own] = await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", [i.user.id]);
       if (own) return say(contractMod.gateText);
     }
+    // v5.0: คำสั่งใหม่ภายใต้สัญญาฉบับ 5.0 ใช้ได้เฉพาะผู้ยอมรับ /dealterms แล้ว (คำสั่งเดิมไม่กระทบ)
+    if (featc.GATED.has(n) && !i.memberPermissions?.has(ADMIN) && !(await featc.isFeatSigned(i.user.id))) return say(featc.gateText);
     if (REGION.on && ["attack", "coop", "trade", "union"].includes(n) && sub !== "toggle" && !i.memberPermissions?.has(ADMIN)) {
       const miss = await region.missingRegion(i.user.id);
       if (miss) return say(region.blockText(miss));
@@ -767,7 +773,7 @@ async function onCommand(i) {
         .addFields({ name: "คำสั่งที่กินโควตามากที่สุด", value: ("```\n" + (r.top.map(t => `${String(t.k).slice(0, 38).padEnd(38)} x${t.n} r${t.r} w${t.w}`).join("\n") || "-") + "\n```").slice(0, 1000) })
         .setFooter(foot())] });
     }
-    for (const m of [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, ra, aimodels, recheck]) if ((await m.handle(i, say, deps)) !== false) return;
+    for (const m of [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, ra, aimodels, recheck, featc, commerce, bw]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
       return say({ embeds: [buildHelpEmbed(false)] });
     }
@@ -1096,12 +1102,14 @@ const buildHelpEmbed = (includeAdmin = false) => new EmbedBuilder().setColor(COL
           { name: "สงครามค่าเงิน (เกมวางกลยุทธ์ RP · เดิมพันด้วยมูลค่าค่าเงินจริง)", value: `\`/attack plan\` วางแผนทีละขั้น (กลยุทธ์ → เดิมพัน → แนวทาง → ยืนยัน) · \`/attack preview\` ดูโอกาสโดยไม่เสียอะไร · \`/attack defend\` เสี่ยงเปิดเกราะ · \`/attack status\` \`history\` \`stats\`\nเดิมพัน ${RULES.war.stakes.join("/")}% ของมูลค่าค่าเงินท่านเอง · ศึก ${RULES.war.rounds} ยก ชนะกี่ยกกำหนดผลต่อทั้งสองฝ่าย · พัก ${RULES.war.cooldownHours} ชม. · เดิมพันรวมไม่เกิน ${RULES.war.dailyStakeCap}% ต่อวัน\nเกราะ ${RULES.shield.hours} ชม. สำเร็จ ${RULES.shield.chance}% / ล้มเหลว ${100 - RULES.shield.chance}% เสียมูลค่า ${RULES.shield.costPct}% ทุกครั้งที่ลอง คูลดาวน์ ${RULES.shield.cooldownHours} ชม.` },
           { name: "ภูมิภาคและสัญญา", value: "`/region pick` เลือกภูมิภาค (ต้องเลือก) · `/terms` อ่านสัญญาฉบับปัจจุบันและกดยอมรับ · ผู้ที่ยังไม่ยอมรับฉบับปัจจุบันใช้ปฏิบัติการ ความร่วมมือ เทรด สหภาพ และรับเหตุการณ์ไม่ได้" },
           { name: "เศรษฐกิจประเทศ (ไม่ใช้ AI)", value: "`/economy setup` ตั้งค่าประเทศ (ต้องทำ: เลือกพรีเซ็ตคลิกเดียว) · `overview` ภาพรวม GDP/ประชากร/รายได้ต่อหัว/หนี้ · `budget` ภาษีและงบ · `rate` ดอกเบี้ย · `borrow` กู้ (ต้องระบุแหล่งเงินและวัตถุประสงค์) · `repay` · `print` พิมพ์เงิน (เงินเฟ้อ) · `loans` · `top` · `compare` · `history`\n1 วัน = 1 ไตรมาส เศรษฐกิจเดินเอง ผลต่อค่าเงินทยอยเป็นเฟส" },
+          { name: "คลังเงิน ภาษี ศุลกากร และเศรษฐกิจโลก (v5.0)", value: "`/economy treasury` เงินคลังสุทธิ (ไม่รวมกู้) เทียบเงินสดรวมทั้งหมด · ภาษีและศุลกากรสะสมปีปัจจุบัน\n`/economy world` ภาพรวม GDP หนี้สิน ภาษี ศุลกากร และผู้ส่งออก–ผู้นำเข้ารายใหญ่ทั่วโลก\nดีลส่งออก–นำเข้าจะบันทึกศุลกากรเข้าคลังผู้นำเข้าและเพิ่มทุนสำรองผู้ส่งออกทันที" },
+          { name: "ตลาดการค้าโลกและการเจรจา (v5.0 · ต้องยอมรับ /dealterms)", value: "`/commerce post` ประกาศสินค้า (รูปเป็น URL · สเปค · ราคา USD · จำนวน · เลือกลับ/เปิดเผย)\n`/commerce list|view` ดูตลาด · `/commerce offer` เสนอซื้อเลือกโหมดเจรจาเอง (direct) หรือให้บอทกลางเจรจา (bot)\n`/commerce counter|note` ต่อรองราคา/ส่งเงื่อนไข · `/commerce sign` เซ็นสองฝ่าย · `/commerce execute` ส่งมอบจริงเข้าเศรษฐกิจ\n`/commerce mine|close|open|edit|remove` จัดการรายการของท่าน · `/commerce stats` ภาพรวมตลาด\nสินค้าลับ (secret=true) จะไม่ถูกประกาศลงช่องอัตโนมัติใดๆ คนที่ยังไม่ยอมรับสัญญา 5.0 จะค้าขายกับคนที่ยอมรับแล้วไม่ได้" },
           { name: "ตลาดเทรดจำลอง AWB Exchange", value: "`/trade register` เปิดบัญชี · `/trade buy` `/trade sell` · `/trade portfolio` `/trade history` `/trade leaderboard`\n`/trade rules` กติกาและมาตรการกันโกง · `/trade close` ปิดบัญชี\nเจ้าของสกุลเงินเทรดได้แต่ไม่ใช่สกุลของตนเอง และรับกำไรเพียงส่วนแบ่ง การเทรดไม่กระทบอัตราแลกเปลี่ยน" },
           { name: "สัญญารับรองอัตราแลกเปลี่ยน", value: "ระบบส่งสัญญาทางข้อความส่วนตัว (DM) ผู้ใช้งานต้องกดยอมรับด้วยตนเอง การยอมรับสัญญาไม่ถือเป็นการยอมรับเหตุการณ์" },
           { name: "เหตุการณ์", value: `ข้อเสนอเหตุการณ์ส่งทางข้อความส่วนตัว ต้องกดยอมรับเป็นรายเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายใน ${OFFER_HOURS} ชั่วโมง เหตุการณ์จะไม่มีผลใดๆ` },
           ...(includeAdmin ? [
             { name: "แอดมิน", value: "`/region ...` · `/economy admin ...` · `/dbusage` · `/reanalyze schedule` วิเคราะห์ใหม่ทั้งระบบ (ล็อกพิมพ์ ปิดทุกคำสั่ง ย้อนอ่านตั้งแต่ข้อความแรก) · `/reanalyze status` ใครก็ดูได้" },
-            { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ทั่วไป · `/event bubble` วิเคราะห์และเสนอเหตุการณ์ฟองสบู่แตกจากการแข็งค่าต่อเนื่อง\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`\n`/บัญชี ตรวจสอบ|รายการ` ดูบัญชีและเจ้าของ · `/บัญชี ประวัติ` ดูประวัติการโอน · `/บัญชี โอนย้าย` บังคับโอนเจ้าของพร้อมบันทึกเหตุผล · `/บัญชี แจ้งเตือน` ตั้งค่า DM แทนผู้ใช้" },
+            { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ทั่วไป · `/event bubble` วิเคราะห์และเสนอเหตุการณ์ฟองสบู่แตกจากการแข็งค่าต่อเนื่อง\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`\n`/บัญชี ตรวจสอบ|รายการ` ดูบัญชีและเจ้าของ · `/บัญชี ประวัติ` ดูประวัติการโอน · `/บัญชี โอนย้าย` บังคับโอนเจ้าของพร้อมบันทึกเหตุผล · `/บัญชี แจ้งเตือน` ตั้งค่า DM แทนผู้ใช้\n`/bubblecheck review` เรียกสอบลับค่าเงินที่ระดับสูง · `/bubblecheck pop` บังคับฟองสบู่แตก · `/bubblecheck list` ดูสถานะเฝ้าระวังลับ (เกณฑ์: สอบ ≥20 · เสี่ยงแตก 40–50 · บังคับแตก ≥60)" },
           ] : []),
           { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟ\nราคาโลกเป็นข้อมูลจริง ส่วนต่างราคาท้องถิ่นระบบสุ่มตามสกุลเงินและสถานการณ์โลก" },
           { name: "สกุลเงินรวม (สหภาพ/ทวีป/ใช้ร่วมหลายประเทศ)", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` ลงทะเบียนประเทศสมาชิกด้วย Discord ID\n`/union propose` `/union votes` `/union cohesion`\nปฏิกิริยา ✅ เพิ่มน้ำหนัก ❌ ลดน้ำหนัก สมาชิกที่ผู้สร้างรับรองมีน้ำหนักเท่ากัน บุคคลภายนอกมีน้ำหนักต่ำมาก" },
@@ -1283,6 +1291,8 @@ bot.on(Events.InteractionCreate, async i => {
       if (kind === "atk") return await attack.onButton(i);
       if (kind === "ec") return await economy.onButton(i, act, ...i.customId.split(":").slice(2));
       if (kind === "ct" && (i.guildId === E.GUILD_ID || !i.guildId)) return await onContract(i, act, arg);
+      if (kind === "fc" && (i.guildId === E.GUILD_ID || !i.guildId)) return await featc.onButton(i, act);
+      if (kind === "cm" && (i.guildId === E.GUILD_ID || !i.guildId)) return await commerce.onButton(i, act, arg);
       return;
     }
     if (i.isStringSelectMenu?.() && i.customId.startsWith("rg:")) return await region.onSelect(i);
@@ -1323,6 +1333,14 @@ setTimeout(G(recheck.monthlyTick), 60e3);                                    // 
 phases.onApplied(async () => { feed.refreshBoard(); await admin.checkAlerts().catch(() => {}); });
 setInterval(G(gold.tickGold), 30 * 60e3);
 setTimeout(G(gold.tickGold), 120000);
+// v5.0 ตลาดการค้าโลก: หมดอายุรายการ/ดีล ประกาศรายวัน และแจ้งเตือนโปรโมชั่นลงช่องอัตโนมัติ
+setInterval(G(commerce.tick), 10 * 60e3);
+setTimeout(G(commerce.tick), 240000);
+// v5.0 สัญญาฉบับ 5.0: ส่งให้ทุกคนย้อนหลังครั้งเดียว และเตือนผู้ยังไม่ยอมรับเป็นระยะ
+setInterval(G(featc.tick), 6 * 3600e3);
+setTimeout(G(featc.autoRollout), 240000);
+setInterval(G(bw.tick), 15 * 60e3);                                   // v5.1 เฝ้าระวังฟองสบู่ลับ: สอบย้อนหลัง 20+ / เสี่ยงแตก 40–50 / บังคับแตก ≥60
+setTimeout(G(bw.tick), 300000);
 http.createServer((_, res) => res.end("ok")).listen(E.PORT || 3000);
 process.on("unhandledRejection", e => console.error(e));
 process.on("SIGTERM", async () => { await flush().catch(() => {}); process.exit(0); });

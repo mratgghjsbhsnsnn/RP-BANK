@@ -8,7 +8,7 @@ export const ADMIN_ONLY_COMMANDS = Object.freeze([
   "recheck", "dbusage", "roles", "reconcile", "resetall", "goldadmin",
   "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal",
   "announce", "autochannel", "event", "watch", "rep", "contract",
-  "tradeadmin", "pressure", "logs", "บัญชี", "aimodels", "helpadmin",
+  "tradeadmin", "pressure", "logs", "บัญชี", "aimodels", "helpadmin", "bubblecheck",
 ]);
 
 // Bot-creator-only command. Set to zero so it is hidden by default; the creator
