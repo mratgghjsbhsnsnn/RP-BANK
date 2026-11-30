@@ -414,6 +414,37 @@ ${forced ? 'เป็นการเรียกเหตุการณ์โ�
 ข้อมูลผู้สมัคร: ${JSON.stringify(candidates)}
 ตอบ JSON เดียว: {"target_code":"รหัสจากรายการหรือ null","risk_score":0-100,"confidence":0-1,"correction_pct":3-9,"reason":"เหตุผลสั้น ๆ ที่ชี้ทั้งแรงแข็งค่าและความเปราะบาง/ปัจจัยพื้นฐานที่รองรับ","event_body":"ข้อความเหตุการณ์ภาษาไทยไม่เกิน 350 ตัวอักษร"}`;
 
+// บังคับใช้ฟองสบู่แตกทันที (ไม่ผ่านข้อเสนอ): บันทึกเป็นเหตุการณ์ที่เกิดแล้ว ทยอยปรับเป็นเฟส แล้วแจ้งเจ้าของและฟีดหลังเกิดเหตุเท่านั้น
+async function applyForcedBubble(c, { title, body, cause, impact }) {
+  const [cur] = await q("select * from currencies where code=?", [c.code]);
+  if (!cur || !(Number(cur.rate) > 0) || cur.locked) return "none";
+  await q("insert into awb_events (code,owner_id,type,title,body,impact,expires_at,scope,cause,status,decided_at) values (?,?,?,?,?,?,datetime('now'),'state',?,'accepted',datetime('now'))",
+    [c.code, c.owner_id, "bubble_burst", title, body, impact, cause || null]);
+  const [ev] = await q("select * from awb_events where code=? and type='bubble_burst' order by id desc limit 1", [c.code]);
+  let nPh = 0;
+  try {
+    nPh = await phases.scheduleEvent(ev.id, c.code, impact, title, body);
+    economy.shock(c.code, impact, "bubble_burst");
+    const ctxText = `[AWB EVENT] สกุลเงิน ${c.code}: ${title} - ${body}${cause ? ` ต้นเหตุ: ${cause}` : ""} (กำลังทยอยปรับ ${sgn(impact)} เป็น ${nPh} เฟส ใช้เป็นบริบท ไม่ต้องปรับซ้ำ)`;
+    await q(`insert into events (channel,author,content,analyzed) values ('AWB','AWB EVENT',${sq(ctxText)},0);`);
+    await phases.tick();
+  } catch (err) {
+    console.error("forced bubble:", err.message);
+    await q("update rate_phases set status='cancelled' where src=? and status in ('pending','applying')", ["e:" + ev.id]).catch(() => {});
+    await q("delete from awb_events where id=?", [ev.id]).catch(() => {});
+    return "none";
+  }
+  const target = p8(Number(cur.rate) * (1 + impact / 100));
+  const pts = (await histPts(c.code, 30)).map(h => h.rate);
+  const emb = new EmbedBuilder().setColor(COL.down).setTitle(`💥 ฟองสบู่ค่าเงินแตก · ${c.code}`)
+    .setDescription(`**${c.country || c.name || c.code}** (${c.code})\n${body}\n\nเป้าหมายอัตราแลกเปลี่ยน ${dir(impact)} ${sgn(impact)} เป็น **${fmt(target)} USD** (ทยอยปรับ ${nPh || 1} เฟส)`)
+    .setImage(lineURL(pts, false, 560, 220)).setFooter({ text: "แจ้งหลังเกิดเหตุ · ผู้ดูแลสกุลเงินดำเนินนโยบายแก้ไขได้ตามบทบาทสมมติ" }).setTimestamp();
+  await feed.post("events", { embeds: [emb] }).catch(() => {});
+  if (c.owner_id) await dm(c.owner_id, { embeds: [emb] }, true).catch(() => {});
+  console.log(`[event] ฟองสบู่แตกบังคับ ${c.code} ${sgn(impact)} (event ${ev.id})`);
+  return "forced";
+}
+
 async function assessBubble({ forced = false, natural = false } = {}) {
   const candidates = await bubbleCandidatePool({ natural });
   if (!candidates.length) return { sent: false, why: natural ? "ไม่มีประเทศที่มีการแข็งค่าติดต่อกันถึงเกณฑ์คัดกรอง" : "ไม่มีสกุลเงินที่มีสิทธิ์รับเหตุการณ์" };
@@ -438,11 +469,11 @@ async function assessBubble({ forced = false, natural = false } = {}) {
     values (?,?,?,?,?,?,'dispatching')`, [chosen.code, forced ? 'admin' : 'natural', risk, confidence, impact,
     JSON.stringify({ momentum: chosen.momentum, macro: chosen.macro, reason })]);
   const [log] = await q("select id from currency_bubble_events where code=? order by id desc limit 1", [chosen.code]);
-  const event = { id: 'bubble_burst', title, desc: fallbackBody, cause: reason, imp: [impact, impact] };
-  const how = await createOffer(chosen, { event, impact, body, cause: reason, scope: 'state' });
+  // ฟองสบู่แตกเป็นเหตุการณ์บังคับ: ไม่มีข้อเสนอให้กดยอมรับ/ปฏิเสธ ค่าเงินทยอยปรับทันที แล้วแจ้งหลังเกิดเหตุ (ไม่มีการแจ้งเตือนระหว่างกระบวนการ)
+  const how = await applyForcedBubble(chosen, { title, body, cause: reason, impact });
   const [sentEvent] = await q("select id from awb_events where code=? and type='bubble_burst' order by id desc limit 1", [chosen.code]);
   await q("update currency_bubble_events set event_id=?,status=? where id=?", [sentEvent?.id || null, how === 'none' ? 'undelivered' : 'sent', log.id]);
-  if (how === 'none') return { sent: false, why: "สร้างข้อเสนอแล้วแต่ส่งถึงเจ้าของไม่ได้ และไม่ได้คิดผลต่อค่าเงิน", code: chosen.code, risk };
+  if (how === 'none') return { sent: false, why: "สกุลเงินไม่อยู่ในสถานะที่รับเหตุการณ์ได้ (ล็อกหรือไม่มีมูลค่า) จึงไม่มีผลต่อค่าเงิน", code: chosen.code, risk };
   console.log(`[bubble] ${forced ? 'admin' : 'natural'} target=${chosen.code} risk=${risk} impact=${impact} offer=${sentEvent?.id || '-'}`);
   return { sent: true, code: chosen.code, country: chosen.country, risk, impact, reason, how, eventId: sentEvent?.id || null };
 }
@@ -574,7 +605,7 @@ export const command = new SlashCommandBuilder().setName("event").setDescription
   .addSubcommand(s => s.setName("all").setDescription("สั่งเหตุการณ์ระดับโลกแบบทุกประเทศทันที")
     .addBooleanOption(o => o.setName("confirm").setDescription("ยืนยันการส่งข้อเสนอให้ทุกประเทศ").setRequired(true))
     .addStringOption(o => o.setName("event").setDescription("เลือกเหตุการณ์ (เว้นว่าง = สุ่ม)").addChoices(...worldChoices(ALL_EVENTS))))
-  .addSubcommand(s => s.setName("bubble").setDescription("สั่งวิเคราะห์และส่งเหตุการณ์ฟองสบู่แตกไปยังประเทศที่มีความเสี่ยงสูงสุด (ผู้ดูแลระบบ)"))
+  .addSubcommand(s => s.setName("bubble").setDescription("สั่งวิเคราะห์และบังคับฟองสบู่แตกกับประเทศที่เสี่ยงสูงสุด แจ้งหลังเกิดเหตุ (ผู้ดูแลระบบ)"))
   .addSubcommand(s => s.setName("rate").setDescription("ตั้งความถี่การสุ่มของแต่ละระดับ (จำนวนครั้งต่อช่วงเวลา)")
     .addStringOption(o => o.setName("scope").setDescription("ระดับเหตุการณ์").setRequired(true).addChoices({ name: "state · ระดับรัฐ (ต่อวัน)", value: "state" }, { name: "multi · หลายประเทศ (ต่อสัปดาห์)", value: "multi" }, { name: "all · ทุกประเทศ (ต่อ 2 สัปดาห์)", value: "all" }))
     .addIntegerOption(o => o.setName("min").setDescription("จำนวนครั้งต่ำสุด").setMinValue(0).setMaxValue(10).setRequired(true))
@@ -590,11 +621,11 @@ export async function handle(i, say) {
     await say("กำลังประเมินแนวโน้มค่าเงินและความเปราะบางทางเศรษฐกิจของประเทศที่มีสิทธิ์...");
     const result = await triggerBubbleBurst();
     if (!result.sent) return say(`ยังไม่ส่งเหตุการณ์ฟองสบู่แตก: ${result.why || "ไม่พบประเทศที่เหมาะสม"}`);
-    return say({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("ส่งข้อเสนอ Currency Bubble Burst แล้ว")
+    return say({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("ฟองสบู่แตกบังคับใช้แล้ว")
       .setDescription(`**ประเทศเป้าหมาย:** ${result.country} (${result.code})
 **การปรับฐานที่เสนอ:** ${sgn(result.impact)}
 **ระดับความเสี่ยงจากการประเมิน:** ${result.risk}/100
-**สถานะ:** ส่งข้อเสนอให้เจ้าของสกุลเงินแล้ว ยังไม่มีการเปลี่ยนค่าเงินจนกว่าเจ้าของจะยอมรับ
+**สถานะ:** บังคับใช้แล้ว ค่าเงินกำลังทยอยปรับเป็นเฟส และแจ้งเจ้าของกับฟีดหลังเกิดเหตุแล้ว
 
 ${result.reason}`)
       .setFooter(foot()).setTimestamp()] });

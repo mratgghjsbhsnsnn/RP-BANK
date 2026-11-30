@@ -278,7 +278,7 @@ export const SCHEMA = [
      last_review_at text,
      review_count integer default 0,
      last_score real default 50,
-     last_action text,                     -- hold | trim | lift | burst_natural | burst_forced
+     last_action text,                     -- hold | trim | lift | burst_fragile | burst_signs | burst_forced | burst_admin
      last_pop_at text,
      pop_count integer default 0,
      latest_rate real,
@@ -286,6 +286,33 @@ export const SCHEMA = [
      updated_at text default (datetime('now'))
    );`,
   `create index if not exists ix_bw_score on bubble_watch(last_score, latest_rate);`,
+  // v5.2 แผนลดค่าเงินลับของผู้ดูแล (แบ่งก้าวเล็กๆ กระจายเวลา · เห็นเฉพาะแอดมิน)
+  `create table if not exists bubble_trims (
+     id integer primary key autoincrement,
+     code text not null,
+     total_pct real not null,
+     steps_total integer not null,
+     steps_done integer not null default 0,
+     plan text not null,                   -- JSON ตัวคูณของแต่ละก้าว
+     interval_min real default 60,
+     next_due text,
+     status text not null default 'active', -- active | done | cancelled
+     by_id text,
+     created_at text default (datetime('now')),
+     finished_at text
+   );`,
+  `create index if not exists ix_bt_status_due on bubble_trims(status, next_due);`,
+  // v5.3 บันทึกการจิ้มสกุลเงินด้วยมือของแอดมิน (ใช้บังคับพัก/เพดานรายสัปดาห์ และตรวจสอบย้อนหลัง)
+  `create table if not exists bubble_admin_log (
+     id integer primary key autoincrement,
+     code text not null,
+     kind text not null,                   -- pop | trim
+     pct real not null,
+     reason text,
+     by_id text,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_bal_code on bubble_admin_log(code, created_at);`,
   // เหตุการณ์ระดับโลก: หลายประเทศ (multi) / ทุกประเทศ (all)
   `create table if not exists world_events (
      id integer primary key autoincrement,

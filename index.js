@@ -36,7 +36,7 @@ import * as aimodels from "./aimodels.js";
 import * as recheck from "./currency-recheck.js";
 import * as featc from "./featcontract.js";          // v5.0 สัญญาระบบตลาดโลก/เศรษฐกิจขยาย (แยกจากสัญญาหลัก ไม่ลบของเดิม)
 import * as commerce from "./commerce.js";            // v5.0 ตลาดการค้าโลก ดีล เจรจา บอทกลาง และศุลกากร
-import * as bw from "./bubblewatch.js";              // v5.1 เฝ้าระวังฟองสบู่ค่าเงินแบบลับ: สอบย้อนหลัง 20+ · เสี่ยงแตก 40–50 · บังคับแตก ≥60
+import * as bw from "./bubblewatch.js";              // v5.2 ฟองสบู่ลับสนิท: สอบ 20+ · เปราะบาง 40–50 · ราคาสูงเกิน 50 เริ่มมีแวว/60 แตกทันที · ลดค่าเงินลับ
 import { REGION, d1Report, liteMode, loadAiModels } from "./lib.js";
 import { RULES } from "./rules.js";
 import { localizeCommandJSON } from "./command-locales.js";
@@ -1109,7 +1109,7 @@ const buildHelpEmbed = (includeAdmin = false) => new EmbedBuilder().setColor(COL
           { name: "เหตุการณ์", value: `ข้อเสนอเหตุการณ์ส่งทางข้อความส่วนตัว ต้องกดยอมรับเป็นรายเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายใน ${OFFER_HOURS} ชั่วโมง เหตุการณ์จะไม่มีผลใดๆ` },
           ...(includeAdmin ? [
             { name: "แอดมิน", value: "`/region ...` · `/economy admin ...` · `/dbusage` · `/reanalyze schedule` วิเคราะห์ใหม่ทั้งระบบ (ล็อกพิมพ์ ปิดทุกคำสั่ง ย้อนอ่านตั้งแต่ข้อความแรก) · `/reanalyze status` ใครก็ดูได้" },
-            { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ทั่วไป · `/event bubble` วิเคราะห์และเสนอเหตุการณ์ฟองสบู่แตกจากการแข็งค่าต่อเนื่อง\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`\n`/บัญชี ตรวจสอบ|รายการ` ดูบัญชีและเจ้าของ · `/บัญชี ประวัติ` ดูประวัติการโอน · `/บัญชี โอนย้าย` บังคับโอนเจ้าของพร้อมบันทึกเหตุผล · `/บัญชี แจ้งเตือน` ตั้งค่า DM แทนผู้ใช้\n`/bubblecheck review` เรียกสอบลับค่าเงินที่ระดับสูง · `/bubblecheck pop` บังคับฟองสบู่แตก · `/bubblecheck list` ดูสถานะเฝ้าระวังลับ (เกณฑ์: สอบ ≥20 · เสี่ยงแตก 40–50 · บังคับแตก ≥60)" },
+            { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ทั่วไป · `/event bubble` วิเคราะห์และเสนอเหตุการณ์ฟองสบู่แตกจากการแข็งค่าต่อเนื่อง\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`\n`/บัญชี ตรวจสอบ|รายการ` ดูบัญชีและเจ้าของ · `/บัญชี ประวัติ` ดูประวัติการโอน · `/บัญชี โอนย้าย` บังคับโอนเจ้าของพร้อมบันทึกเหตุผล · `/บัญชี แจ้งเตือน` ตั้งค่า DM แทนผู้ใช้\n`/bubblecheck` ระบบลับ (ตอบเฉพาะผู้สั่ง ไม่แจ้งผู้เล่น): `review` `pop` `trim` ลดค่าเงินแบบเนียน · `trims` `untrim` `log` `list`" },
           ] : []),
           { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟ\nราคาโลกเป็นข้อมูลจริง ส่วนต่างราคาท้องถิ่นระบบสุ่มตามสกุลเงินและสถานการณ์โลก" },
           { name: "สกุลเงินรวม (สหภาพ/ทวีป/ใช้ร่วมหลายประเทศ)", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` ลงทะเบียนประเทศสมาชิกด้วย Discord ID\n`/union propose` `/union votes` `/union cohesion`\nปฏิกิริยา ✅ เพิ่มน้ำหนัก ❌ ลดน้ำหนัก สมาชิกที่ผู้สร้างรับรองมีน้ำหนักเท่ากัน บุคคลภายนอกมีน้ำหนักต่ำมาก" },
@@ -1339,7 +1339,7 @@ setTimeout(G(commerce.tick), 240000);
 // v5.0 สัญญาฉบับ 5.0: ส่งให้ทุกคนย้อนหลังครั้งเดียว และเตือนผู้ยังไม่ยอมรับเป็นระยะ
 setInterval(G(featc.tick), 6 * 3600e3);
 setTimeout(G(featc.autoRollout), 240000);
-setInterval(G(bw.tick), 15 * 60e3);                                   // v5.1 เฝ้าระวังฟองสบู่ลับ: สอบย้อนหลัง 20+ / เสี่ยงแตก 40–50 / บังคับแตก ≥60
+setInterval(G(bw.tick), 15 * 60e3);                                   // v5.2 ฟองสบู่ลับ + แผนลดค่าเงินลับ (ทุก 15 นาที)
 setTimeout(G(bw.tick), 300000);
 http.createServer((_, res) => res.end("ok")).listen(E.PORT || 3000);
 process.on("unhandledRejection", e => console.error(e));

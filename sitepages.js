@@ -23,7 +23,9 @@ export function rulesMarkdown() {
   return `สัญญานี้เป็นกติกากลางของโลกโรลเพลย์ ตัวเลขทั้งหมดดึงจากระบบจริงของบอท จึงตรงกับที่ใช้คำนวณเสมอ\n\n` + out.join("\n\n");
 }
 
+const SECRET_CMDS = new Set(["bubblecheck", "pressure"]);   // คำสั่งลับ: ไม่แสดงในหน้าเว็บ/ห้องเอกสาร
 export function commandsMarkdown(json) {
+  json = json.filter(c => !SECRET_CMDS.has(c.name));
   const th = n => n?.name_localizations?.th;
   const name = n => (th(n) && th(n) !== n.name ? `\`${n.name}\` · ${th(n)}` : `\`${n.name}\``);
   const isAdmin = c => c.default_member_permissions != null && c.default_member_permissions !== "0" && String(c.default_member_permissions) !== "";

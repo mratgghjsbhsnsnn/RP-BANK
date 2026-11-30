@@ -154,9 +154,18 @@ const promptBubble = (c, rows, info) => `คุณคือคณะผู้ว
 5) ขนาด severity_pct (ติดลบ ระหว่าง -3 ถึง -6) เป็นผลปรับฐานจากแรงกดดันส่วนที่ยังเหลือ ไม่ใช่การล้างมูลค่าค่าเงิน และต้องไม่เกินเพดานต่อรอบ
 
 ตอบเป็น JSON object เดียว:
-{"burst":false,"severity_pct":-4,"confidence":0.8,"reason":"250-500 ตัวอักษร ระบุกลไกที่ทำให้แตก ผลของแต่ละด้าน และข้อสังเกตของผู้ตรวจสอบเชิงโต้แย้ง","views":["macro: ...","fiscal: ...","capital: ...","politics: ...","redteam: ..."]}`;
+{"burst":false,"severity_pct":-4,"confidence":0.8,"reason":"250-500 ตัวอักษร เล่าเป็นเหตุการณ์ในโลกสมมติว่าอะไรทำให้แตก ผลของแต่ละด้าน และข้อสังเกตของผู้ตรวจสอบเชิงโต้แย้ง ห้ามเอ่ยคำว่าหน่วยแรงกดดัน จำนวนรอบ หรือเกณฑ์ใดๆ ของระบบ","views":["macro: ...","fiscal: ...","capital: ...","politics: ...","redteam: ..."]}`;
 
 // คืน Map(code -> x) สำหรับใช้แทนผลของ AI ในรอบนี้ (x มี _bypass เพื่อข้ามการปรับตามสถานะ เพราะเป็นผลสะสมของแรงกดดัน ไม่ใช่ประเด็นใหม่)
+// ผลของฟองสบู่แตกเป็นข่าวหลังเกิดเหตุ: ตัดศัพท์/ตัวเลขภายในของระบบแรงกดดันออก ไม่ให้ผู้เล่นเห็นกลไกเบื้องหลัง
+const scrubInternal = t => String(t || "")
+  .replace(/แรงกดดัน(?:ตกค้าง|สะสม|วิกฤต|รวม)*\s*[\d.,]*\s*หน่วย/g, "ปัญหาที่สะสม")
+  .replace(/(?:เกณฑ์ทบทวน|ไม่มีการแก้ไขติดต่อกัน)\s*[\d.,]*\s*(?:หน่วย|รอบ)?/g, "")
+  .replace(/\b\d+(?:\.\d+)?\s*(?:หน่วย|รอบ)/g, "")
+  .replace(/แรงกดดัน(?:ตกค้าง|สะสม)+/g, "ปัญหาที่สะสม")
+  .replace(/\(\s*\)|（\s*）/g, "")
+  .replace(/\s{2,}/g, " ").trim();
+
 export async function reviewBubbles(run) {
   const res = new Map();
   try {
@@ -174,8 +183,8 @@ export async function reviewBubbles(run) {
       const conf = Number(o.confidence) || 0, sev = clamp(Number(o.severity_pct) || 0, -6, -3);
       if (o.burst === true && conf >= 0.7 && String(o.reason || "").length >= 120) {
         res.set(code, { code, change_pct: sev, severity: "major", confidence: 1, _bypass: true,
-          reason: `ปรับฐานจากแรงกดดันสะสม: แรงกดดันตกค้างสะสม ${r2(e.U)} หน่วยโดยไม่มีการแก้ไขติดต่อกัน ${st.idle_rounds} รอบ ${String(o.reason).slice(0, 560)}`,
-          factors: [{ src: "system", label: "การปรับฐานจากแรงกดดันวิกฤตสะสม", kind: "direct", mech: (Array.isArray(o.views) ? o.views.slice(0, 2).join(" | ") : "").slice(0, 190) || "ปัญหาสะสมลุกลามโดยไม่มีการแก้ไข", effect_pct: sev, weight: +clamp(conf, 0, 1).toFixed(2) }] });
+          reason: `ฟองสบู่แตก: ${scrubInternal(o.reason).slice(0, 560)}`,
+          factors: [{ src: "system", label: "ฟองสบู่แตก", kind: "direct", mech: scrubInternal(Array.isArray(o.views) ? o.views.slice(0, 2).join(" | ") : "").slice(0, 190) || "ปัญหาสะสมลุกลามโดยไม่มีการแก้ไข", effect_pct: sev, weight: +clamp(conf, 0, 1).toFixed(2) }] });
         for (const p of e.rows) {                                                         // วิกฤตเกิดแล้ว: ผลพวงที่เหลือลดลง ไม่หายไป
           const nu = r2(p.units * 0.4);
           await q("update pressures set units=?, drag_pct=?, updated_run=? where id=?", [nu, p.drag_pct * 0.5, run.id, p.id]);
