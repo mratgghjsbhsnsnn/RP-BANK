@@ -1,5 +1,4 @@
 // ตัวช่วยที่ใช้ร่วมกันระหว่าง index.js และโมดูลอื่น (ฐานข้อมูล D1 กราฟ AI และการคำนวณอัตรา)
-import { AsyncLocalStorage } from "node:async_hooks";
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, PermissionFlagsBits } from "discord.js";
 import { RULES } from "./rules.js";
 
@@ -109,7 +108,6 @@ async function q(sql, params = [], attempt = 0) {
   d1Note(sql, (j.result || []).map(x => x.meta));
   const elapsed = Date.now() - startedAt;
   if (elapsed >= 1500) console.warn(`[D1 slow] ${elapsed}ms ${String(sql).trim().replace(/\s+/g, " ").slice(0, 90)}`);
-  notifyDatabaseChange(sql);
   return j.result[0]?.results || [];
 }
 // meta อ่านบ่อยมาก (ช่องประกาศ สวิตช์ระบบ ตั้งค่าแจ้งเตือนรายคน) จึงแคชในหน่วยความจำสั้นๆ และอัปเดตทันทีเมื่อเขียน
@@ -844,30 +842,6 @@ function rowSQL(runId, c, d) {
 }
 
 
-// ===== บริบทเซิร์ฟเวอร์ / ช่องประกาศตามเซิร์ฟเวอร์ / ตัวดักการเขียนฐานข้อมูล =====
-const guildStore = new AsyncLocalStorage();
-const currentGuildId = () => guildStore.getStore()?.guildId || String(E.GUILD_ID || "");
-const withGuildContext = (guildId, fn) => guildStore.run({ guildId: String(guildId || E.GUILD_ID || "") }, fn);
-async function routeMessage(routeKey, payload, guildId = currentGuildId()) {
-  try {
-    const [r] = await q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [String(guildId), routeKey]);
-    if (!r?.channel_id) return false;
-    const ch = await ctx.bot.channels.fetch(r.channel_id);
-    await ch.send({ ...payload, allowedMentions: payload.allowedMentions || { parse: [] } });
-    return true;
-  } catch (e) { console.error("routeMessage:", routeKey, e.message); return false; }
-}
-let dbChangeHook = null;
-const setDatabaseChangeHook = fn => { dbChangeHook = typeof fn === "function" ? fn : null; };
-const WRITE_TABLE_RE = /\b(?:insert\s+(?:or\s+\w+\s+)?into|replace\s+into|update(?:\s+or\s+\w+)?|delete\s+from)\s+["`\[]?(\w+)/gi;
-function notifyDatabaseChange(sql) {
-  if (!dbChangeHook) return;
-  const tables = new Set();
-  for (const m of String(sql).matchAll(WRITE_TABLE_RE)) tables.add(m[1]);
-  if (!tables.size) return;
-  queueMicrotask(() => { try { Promise.resolve(dbChangeHook([...tables])).catch(e => console.error("dbChangeHook:", e.message)); } catch (e) { console.error("dbChangeHook:", e.message); } });
-}
-
 async function dm(uid, payload, force = false) {
   try {
     if (!force && (await getMeta("dm:" + uid)) === "0") return false;
@@ -884,4 +858,4 @@ async function announce(payload) {
   } catch (e) { console.error("announce:", e.message); return false; }
 }
 
-export { applyUnverifiedBudget, unverifiedUsage, d1, d1Report, liteMode, dropMeta, REGION, regionFactor, REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce, routeMessage, currentGuildId, withGuildContext, setDatabaseChangeHook };
+export { applyUnverifiedBudget, unverifiedUsage, d1, d1Report, liteMode, dropMeta, REGION, regionFactor, REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce };

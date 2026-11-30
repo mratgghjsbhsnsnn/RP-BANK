@@ -249,7 +249,7 @@ export const THAI_COMMAND_NAMES = Object.freeze({
   interest: "ดอกเบี้ย",
   // v5.0 ตลาดการค้าโลก และสัญญาฉบับใหม่
   commerce: "ตลาดการค้าโลก",
-  dealterms: "สัญญาระบบใหม่ 5.0",
+  dealterms: "สัญญาระบบใหม่",
   post: "ประกาศสินค้า",
   list: "ดูรายการสินค้า",
   view: "ดูรายละเอียด",
@@ -262,7 +262,7 @@ export const THAI_COMMAND_NAMES = Object.freeze({
   deals: "ดีลของฉัน",
   deal: "ดีล",
   counter: "เสนอราคาใหม่",
-  note: "ข้อความ/เงื่อนไข",
+  note: "ข้อความเงื่อนไข",
   sign: "เซ็นสัญญา",
   execute: "ส่งมอบสินค้า",
   cancel: "ยกเลิกดีล",
