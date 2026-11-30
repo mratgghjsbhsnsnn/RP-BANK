@@ -41,20 +41,8 @@ import { REGION, d1Report, liteMode, loadAiModels } from "./lib.js";
 import { RULES } from "./rules.js";
 import { localizeCommandJSON } from "./command-locales.js";
 import { ADMIN_ONLY_COMMANDS, applyCommandVisibility } from "./command-visibility.js";
-import { autocomplete as acHandler, multiOpt } from "./targets.js";
 logger.install();                                                    // ส่งทุกอย่างที่บอทบันทึกไปช่อง log (เปิดใช้งานเมื่อตั้งช่อง)
-
-// Render Web Service ต้อง bind ที่ 0.0.0.0 และใช้พอร์ตจาก PORT
-// เปิด health endpoint ตั้งแต่ต้น เพื่อให้ Render ตรวจพบพอร์ตได้ก่อน Discord client พร้อม
-const HTTP_PORT = Number.parseInt(E.PORT || "10000", 10);
-const healthServer = http.createServer((req, res) => {
-  res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
-  res.end("ok");
-});
-healthServer.on("error", error => console.error("[health-server] เปิด HTTP health endpoint ไม่สำเร็จ:", error));
-healthServer.listen(Number.isInteger(HTTP_PORT) && HTTP_PORT > 0 ? HTTP_PORT : 10000, "0.0.0.0", () => {
-  console.log(`[health-server] พร้อมรับการตรวจสอบบน 0.0.0.0:${Number.isInteger(HTTP_PORT) && HTTP_PORT > 0 ? HTTP_PORT : 10000}`);
-});
+import { autocomplete as acHandler, multiOpt } from "./targets.js";
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (แก้ข้อความได้ที่นี่) =================
 
 
@@ -1353,6 +1341,7 @@ setInterval(G(featc.tick), 6 * 3600e3);
 setTimeout(G(featc.autoRollout), 240000);
 setInterval(G(bw.tick), 15 * 60e3);                                   // v5.1 เฝ้าระวังฟองสบู่ลับ: สอบย้อนหลัง 20+ / เสี่ยงแตก 40–50 / บังคับแตก ≥60
 setTimeout(G(bw.tick), 300000);
+http.createServer((_, res) => res.end("ok")).listen(E.PORT || 3000);
 process.on("unhandledRejection", e => console.error(e));
 process.on("SIGTERM", async () => { await flush().catch(() => {}); process.exit(0); });
 bot.login(E.DISCORD_TOKEN);
