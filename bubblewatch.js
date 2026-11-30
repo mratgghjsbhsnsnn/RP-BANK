@@ -73,6 +73,8 @@ function assess(code, c, e, history, debtTotal = 0) {
   return { score, reasons, ratio, gdp, debt, reserves };
 }
 
+const watchRow = async code => (await q("select * from bubble_watch where code=?", [String(code).toUpperCase()]))[0] || null;
+
 async function upsertWatch(payload) {
   const { code, reviewCount, lastScore, lastAction, latestRate, evidence, pop = false } = payload;
   await q(`insert into bubble_watch (code,last_review_at,review_count,last_score,last_action,last_pop_at,pop_count,latest_rate,evidence,updated_at)
@@ -158,7 +160,7 @@ export async function burst(code, forced = false) {
       JSON.stringify({ forced, ratio, reasons, oldRate, newRate })]);
   await upsertWatch({
     code, reviewCount: (row?.review_count || 0) + 1, lastScore: score,
-    lastAction: forced ? "burst_forced" : "burst_natural", latestRate: newRate, pop: true, lastPop: sq(datetimeNow()),
+    lastAction: forced ? "burst_forced" : "burst_natural", latestRate: newRate, pop: true,
     evidence: JSON.stringify({ oldRate, newRate, shrink, forced, reasons }),
   });
 
