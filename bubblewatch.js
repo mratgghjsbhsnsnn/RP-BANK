@@ -11,6 +11,8 @@ import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
 import * as feed from "./feed.js";
 import * as region from "./region.js";
+import * as crisis from "./bubble-crisis.js";
+import { CRISIS_CHART, CRISIS_PUBLIC } from "./bubble-crisis.js";
 
 const B = RULES.bubblewatch;
 const usd = n => `$${fmt(n)}`;
@@ -23,13 +25,13 @@ const NEUTRAL = [
 ];
 const neutralWhy = () => NEUTRAL[Math.floor(Math.random() * NEUTRAL.length)];
 // คืน true เมื่อปรับสำเร็จ (สกุลเงินที่ล็อกจะไม่ถูกแตะ)
-async function quietSetRate(code, newRate) {
+async function quietSetRate(code, newRate, reason) {
   const r = +Number(newRate).toFixed(8);
   if (!(r > 0)) return false;
   const before = (await q("select rate,locked from currencies where code=?", [code]))[0];
   if (!before || Number(before.locked) !== 0) return false;
   await q("update currencies set rate=? where code=? and locked=0", [r, code]);
-  await q("insert into rate_history (code,rate,forecast,reason) values (?,?,?,?)", [code, r, r, neutralWhy()]);
+  await q("insert into rate_history (code,rate,forecast,reason) values (?,?,?,?)", [code, r, r, reason || neutralWhy()]);
   return true;
 }
 
@@ -108,6 +110,7 @@ async function upsertWatch(payload) {
 
 // ================= การเรียกสอบลับ (ระดับ >20) =================
 export async function secretReview(code, { manual = false } = {}) {
+  if (await crisis.isActive(String(code).toUpperCase())) return { ok: false, why: "อยู่ระหว่างวิกฤตฟองสบู่ (รอนโยบายแก้ไขของรัฐ)" };
   const c = (await q("select * from currencies where code=? and coalesce(kind,'rp')='rp'", [code.toUpperCase()]))[0];
   if (!c) return { ok: false, why: "ไม่พบสกุลเงิน" };
   const row = await watchRow(code);
@@ -175,7 +178,8 @@ async function announceBurst(c, kind, { oldRate, newRate, shrink, reasons, touch
   const facts = kind === "admin" ? [] : reasons.filter(r => /\(-\d+\)/.test(r)).map(r => r.replace(/\s*\([+-]\d+\)/g, "")).slice(0, 4);
   const title = `💥 ฟองสบู่ค่าเงินแตก: ${c.code}`;
   const body = `${c.country || c.name || c.code} (${c.code}) ปรับฐานจาก ${usd(oldRate)} เหลือ ${usd(newRate)} (−${(shrink * 100).toFixed(1)}%)\nสาเหตุ: ${lead}`
-    + (touched.length ? `\nผลกระทบการค้า–การเงินแพร่ถึง: ${touched.join(", ")}` : "");
+    + (touched.length ? `\nผลกระทบแพร่ถึงทุกประเทศทั่วโลก ${touched.length} สกุลเงิน (ประเทศในภูมิภาคเดียวกันโดนหนักกว่า)` : "")
+    + (kind === "admin" ? "" : `\n${CRISIS_PUBLIC}`);
   const e = new EmbedBuilder().setColor(COL.red || COL.gold).setTitle(title).setDescription(body)
     .setFooter({ text: "แจ้งหลังเกิดเหตุ · ผู้ดูแลสกุลเงินดำเนินนโยบายแก้ไขได้ตามบทบาทสมมติ" }).setTimestamp();
   if (facts.length) e.addFields({ name: "ปัจจัยที่เกี่ยวข้อง", value: facts.map(f => `• ${f}`).join("\n").slice(0, 900) });
@@ -190,6 +194,7 @@ export async function burst(code, kind = "fragile", { reason = "", by = "" } = {
   const c = (await q("select * from currencies where code=? and coalesce(kind,'rp')='rp'", [code]))[0];
   if (!c) return { ok: false, why: "ไม่พบสกุลเงิน" };
   if (Number(c.locked) !== 0) return { ok: false, why: "สกุลเงินถูกล็อก ปรับไม่ได้" };
+  if (await crisis.isActive(code)) return { ok: false, why: "อยู่ระหว่างวิกฤตฟองสบู่แล้ว (รอนโยบายแก้ไขของรัฐ)" };
   const e = await economy.loadEco(code);
   const debts = await economy.loadDebts(code);
   const row = await watchRow(code);
@@ -199,7 +204,7 @@ export async function burst(code, kind = "fragile", { reason = "", by = "" } = {
   if (admin) { const g = await adminGuard(c, shrink * 100); if (!g.ok) return g; }
   const oldRate = Number(c.rate) || 0;
   const newRate = Math.max(oldRate * (1 - shrink), oldRate * 0.2);
-  await quietSetRate(code, newRate);
+  await quietSetRate(code, newRate, admin ? "ฟองสบู่แตก: ตลาดปรับฐานฉับพลัน (เฉพาะกิจ)" : CRISIS_CHART);
   if (e) {
     await q("update economies set reserves=max(0,coalesce(reserves,0)*0.82),cash=coalesce(cash,0)*0.90 where code=?", [code]);
     await economy.shock(code, forced ? -5.2 : -3.4, "market");
@@ -214,25 +219,10 @@ export async function burst(code, kind = "fragile", { reason = "", by = "" } = {
     evidence: JSON.stringify({ oldRate, newRate, shrink, kind, reasons }),
   });
   if (admin) await adminLog(code, "pop", shrink * 100, reason, by);
+  else await crisis.startCrisis(code, kind, { startRate: oldRate });   // ฟองสบู่ของระบบ: ดิ่งต่อเนื่องจนกว่ารัฐจะมีนโยบายแก้ไข (แอดมินจิ้มเบาๆ ไม่เปิดวิกฤต)
 
-  // แพร่กระจายเงียบๆ เฉพาะฟองสบู่ของระบบ (แอดมินจิ้มไม่ลามไปประเทศอื่น กันรังแกทางอ้อม)
-  const touched = [];
-  if (!admin) {
-    let peers = region.peersOf(code);
-    if (!peers.length) {
-      peers = (await q("select code from currencies where coalesce(kind,'rp')='rp' and code!=? and locked=0 order by random() limit ?", [code, B.maxPeers])).map(x => x.code);
-    } else peers = peers.slice(0, B.maxPeers);
-    for (const pc of peers) {
-      const pr = (await q("select code,rate,locked from currencies where code=?", [pc]))[0];
-      if (!pr) continue;
-      const shock = between(B.peerShockLo, B.peerShockHi);
-      await economy.shock(pc, shock, "market");
-      if (Number(pr.locked) === 0) await quietSetRate(pc, Number(pr.rate) * (1 - between(0.01, B.peerRateCut)));
-      await q("insert into econ_log (code,kind,amount,detail) values (?,?,?,?)", [pc, "bubble_contagion", shock, `ผลแพร่กระจายจาก ${code}`]);
-      touched.push(pc);
-      await sleep(250);
-    }
-  }
+  // ส่งผลทุกสกุลเงินทุกประเทศ (เฉพาะฟองสบู่ของระบบ · แอดมินจิ้มไม่ลามไปประเทศอื่น กันรังแกทางอ้อม)
+  const touched = admin ? [] : await crisis.spreadBubble(code);
   await announceBurst(c, kind, { oldRate, newRate, shrink, reasons, touched });
   console.log(`[bubblewatch] ${kind} burst ${code} ${oldRate}→${newRate.toFixed(4)} score=${score} peers=${touched.length}`);
   return { ok: true, code, score, kind, forced, oldRate, newRate, peers: touched };
@@ -294,12 +284,14 @@ async function createTrim(code, totalPct, hours, by, reason = "") {
 // ================= รอบอัตโนมัติ (ทุก 15 นาที) =================
 export async function tick() {
   try { await processTrims(); } catch (e) { console.error("bubblewatch.trims:", e.message); }
+  try { await crisis.tickCrises(); } catch (e) { console.error("bubblewatch.crisis:", e.message); }
+  const inCrisis = await crisis.activeCodes().catch(() => new Set());
   try {
     const rows = await q("select code,owner_id,rate,locked,initial_rate from currencies where coalesce(kind,'rp')='rp' and rate>0 and code!='USD' order by rate desc");
     const natural = (await getMeta("events_on")) !== "0";
     for (const c of rows) {
       const rate = Number(c.rate) || 0;
-      if (Number(c.locked) !== 0) continue;                 // สกุลเงินที่ล็อกไม่ถูกแตะ (กันแตกซ้ำทุกรอบ)
+      if (Number(c.locked) !== 0 || inCrisis.has(c.code)) continue;   // ล็อกไม่ถูกแตะ · สกุลที่อยู่ในวิกฤตแล้วไม่แตกซ้ำ
       if (rate >= B.forcedAt) { await burst(c.code, "forced"); await sleep(600); continue; }   // แบบที่ 2: ≥60 แตกทันที
       if (rate >= B.reviewAt) {
         const r = await secretReview(c.code);
@@ -307,7 +299,7 @@ export async function tick() {
       }
       if (!natural || rate < B.cautionLo) continue;
       const row = await watchRow(c.code);
-      const recentPop = row?.last_pop_at && Date.now() - new Date(row.last_pop_at + "Z").getTime() < 24 * 3600e3;
+      const recentPop = row?.last_pop_at && Date.now() - new Date(row.last_pop_at + "Z").getTime() < B.naturalCooldownDays * 24 * 3600e3;
       if (recentPop) continue;
       const score = row?.last_score ?? 50;
       const frag = clamp((100 - score) / 60, 0.2, 1);
@@ -340,6 +332,10 @@ export const commands = [
     .addSubcommand(s => s.setName("trims").setDescription("ดูแผนลดค่าเงินลับที่ค้างอยู่และที่เสร็จล่าสุด"))
     .addSubcommand(s => s.setName("untrim").setDescription("ยกเลิกแผนลดค่าเงินลับที่ค้างอยู่ของสกุลเงิน")
       .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน").setRequired(true)))
+    .addSubcommand(s => s.setName("crisis").setDescription("ดูวิกฤตฟองสบู่ที่กำลังดำเนินอยู่และที่คลี่คลายล่าสุด"))
+    .addSubcommand(s => s.setName("resolve").setDescription("ยุติวิกฤตฟองสบู่ของสกุลเงิน (ตัดสินว่านโยบายโรลเพลย์แก้ไขแล้ว)")
+      .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน").setRequired(true))
+      .addStringOption(o => o.setName("reason").setDescription("เหตุผล (บันทึกตรวจสอบ)").setRequired(true).setMinLength(B.adminMinReasonLen).setMaxLength(300)))
     .addSubcommand(s => s.setName("log").setDescription("ดูประวัติฟองสบู่แตกลับล่าสุด"))
     .addSubcommand(s => s.setName("list").setDescription("ดูสถานะเฝ้าระวังลับทุกสกุลเงิน")),
 ];
@@ -388,6 +384,18 @@ export async function handle(i, say) {
     return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("แผนลดค่าเงินลับ (เห็นเฉพาะผู้ดูแล)")
       .setDescription(rows.map(r => `**${r.code}** −${r.total_pct}% · ${r.status} · ก้าว ${r.steps_done}/${r.steps_total}${r.status === "active" ? ` · ก้าวถัดไป ${r.next_due} UTC` : ""}`).join("\n").slice(0, 3500))
       .setFooter(foot()).setTimestamp()] });
+  }
+  if (sub === "crisis") {
+    const rows = await crisis.crisisList();
+    if (!rows.length) return say("ยังไม่มีวิกฤตฟองสบู่");
+    return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("วิกฤตฟองสบู่ (เห็นเฉพาะผู้ดูแล)")
+      .setDescription(rows.map(r => `**${r.code}** · ${r.status === "active" ? "กำลังดิ่ง" : "คลี่คลายแล้ว"} · วันที่ ${r.steps} · ฐาน ${usd(r.start_rate || 0)} · นโยบายลงมือ ${r.score}/3 (รอบต่อเนื่อง ${r.ok_streak}) · ต้นเหตุ ${r.source}${r.status === "resolved" ? ` · ${r.resolved_by}` : ""}`).join("\n").slice(0, 3500))
+      .setFooter(foot()).setTimestamp()] });
+  }
+  if (sub === "resolve") {
+    const code = i.options.getString("code").toUpperCase();
+    const ok = await crisis.resolveCrisis(code, i.user?.id, i.options.getString("reason"));
+    return say(ok ? `ยุติวิกฤตฟองสบู่ของ ${code} แล้ว ค่าเงินหยุดร่วงและบันทึกลงกราฟ` : `${code} ไม่มีวิกฤตที่กำลังดำเนินอยู่`);
   }
   if (sub === "log") {
     const rows = await q("select code,trigger_type,risk_score,impact_pct,created_at from currency_bubble_events where status='secret' order by id desc limit 15");

@@ -36,6 +36,7 @@ import * as aimodels from "./aimodels.js";
 import * as recheck from "./currency-recheck.js";
 import * as featc from "./featcontract.js";          // v5.0 สัญญาระบบตลาดโลก/เศรษฐกิจขยาย (แยกจากสัญญาหลัก ไม่ลบของเดิม)
 import * as commerce from "./commerce.js";            // v5.0 ตลาดการค้าโลก ดีล เจรจา บอทกลาง และศุลกากร
+import * as treasury from "./treasury.js";
 import * as bw from "./bubblewatch.js";              // v5.2 ฟองสบู่ลับสนิท: สอบ 20+ · เปราะบาง 40–50 · ราคาสูงเกิน 50 เริ่มมีแวว/60 แตกทันที · ลดค่าเงินลับ
 import { REGION, d1Report, liteMode, loadAiModels } from "./lib.js";
 import { RULES } from "./rules.js";
@@ -720,13 +721,13 @@ const commands = [
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
   serverAccess.command,
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
-  ...attack.commands, ...region.commands, ...economy.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
+  ...attack.commands, ...region.commands, ...economy.commands, ...treasury.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
   ...featc.commands, ...commerce.commands, ...bw.commands,
 ];
 const COMMANDS_WITH_VISIBILITY = applyCommandVisibility(commands, ADMIN);
 
 const ADMIN_CMDS = new Set(ADMIN_ONLY_COMMANDS);
-const EPH = new Set(["serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี", "bubblecheck"]);
+const EPH = new Set(["treasury", "serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี", "bubblecheck"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -773,7 +774,7 @@ async function onCommand(i) {
         .addFields({ name: "คำสั่งที่กินโควตามากที่สุด", value: ("```\n" + (r.top.map(t => `${String(t.k).slice(0, 38).padEnd(38)} x${t.n} r${t.r} w${t.w}`).join("\n") || "-") + "\n```").slice(0, 1000) })
         .setFooter(foot())] });
     }
-    for (const m of [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, ra, aimodels, recheck, featc, commerce, bw]) if ((await m.handle(i, say, deps)) !== false) return;
+    for (const m of [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, ra, aimodels, recheck, featc, commerce, bw]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
       return say({ embeds: [buildHelpEmbed(false)] });
     }
@@ -1290,11 +1291,13 @@ bot.on(Events.InteractionCreate, async i => {
       if (kind === "tk") return await tickets.onButton(i, act, arg);
       if (kind === "atk") return await attack.onButton(i);
       if (kind === "ec") return await economy.onButton(i, act, ...i.customId.split(":").slice(2));
+      if (kind === "tr") return await treasury.onButton(i, act, arg);
       if (kind === "ct" && (i.guildId === E.GUILD_ID || !i.guildId)) return await onContract(i, act, arg);
       if (kind === "fc" && (i.guildId === E.GUILD_ID || !i.guildId)) return await featc.onButton(i, act);
       if (kind === "cm" && (i.guildId === E.GUILD_ID || !i.guildId)) return await commerce.onButton(i, act, arg);
       return;
     }
+    if (i.isModalSubmit?.() && i.customId.startsWith("trm:")) return await treasury.onModal(i);
     if (i.isStringSelectMenu?.() && i.customId.startsWith("rg:")) return await region.onSelect(i);
     if (i.isStringSelectMenu?.() && i.customId.startsWith("ec:")) return await economy.onSelect(i);
     if (!i.isChatInputCommand() || (i.guildId !== E.GUILD_ID && i.commandName !== "serveradmin")) return;
@@ -1317,8 +1320,10 @@ cron.schedule("0 * * * *", G(ensureDaily), { timezone: TZN });           // ว�
 setInterval(G(events.tick), 10 * 60e3);                                   // สุ่มเหตุการณ์ตามแผน (รัฐ/หลายประเทศ/ทุกประเทศ) ตรวจทุก 10 นาที
 setInterval(G(phases.tick), 60e3);
 setInterval(G(region.loadRegions), 10 * 60e3);
-cron.schedule("2 0 * * *", G(() => economy.tick()), { timezone: TZN });        // เศรษฐกิจประเทศ: 1 วัน = 1 ไตรมาส (สูตรล้วน ไม่เรียก AI)
-setTimeout(G(() => economy.tick()), 120000);                                  // ตามให้ทันถ้าบอทปิดอยู่ตอนเที่ยงคืน (ไม่ซ้ำภายในวันเดียวกัน)
+cron.schedule("2 0 * * *", G(() => economy.tick()), { timezone: TZN });
+cron.schedule("12 0 * * *", G(() => treasury.tick()), { timezone: TZN });        // v5.4 รายงานเงินในคลังอัตโนมัติ (หลังรอบเศรษฐกิจรายวัน)        // เศรษฐกิจประเทศ: 1 วัน = 1 ไตรมาส (สูตรล้วน ไม่เรียก AI)
+setTimeout(G(() => economy.tick()), 120000);
+setTimeout(G(() => treasury.tick()), 240000);                                   // ตามให้ทันถ้าบอทปิดอยู่ (ไม่ซ้ำภายในวันเดียวกัน)                                  // ตามให้ทันถ้าบอทปิดอยู่ตอนเที่ยงคืน (ไม่ซ้ำภายในวันเดียวกัน)
 setInterval(G(region.tick), 3 * 3600e3);
 setInterval(G(contractMod.tick), 6 * 3600e3);
 setInterval(ra.tick, 60e3);                                                  // วิเคราะห์ใหม่ทั้งระบบ: ประกาศ/เริ่ม/หยุดพัก/ทำต่อ (ทำงานแม้ระบบอื่นหยุดอยู่)

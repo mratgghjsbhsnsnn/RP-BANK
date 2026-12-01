@@ -11,6 +11,8 @@
 //   5) การทบทวนแรงกดดันวิกฤตสะสม: เมื่อแรงกดดันถึงเพดานและไม่มีการแก้ไขหลายรอบ ระบบเรียกคณะวิเคราะห์เพื่อประเมินการปรับฐาน
 //      กลไกนี้แยกจาก Currency Bubble Burst ที่ตรวจการแข็งค่าต่อเนื่อง และผลต่อรอบต้องอยู่ในเพดานมาตรฐาน
 //   6) ข่าวดีของประเทศที่ยังมีแรงกดดันสูงถูกลดน้ำหนัก (ตลาดไม่เชื่อมั่นเต็มที่ระหว่างวิกฤตยังไม่คลี่คลาย)
+import * as crisis from "./bubble-crisis.js";
+import { CRISIS_TAIL } from "./bubble-crisis.js";
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } from "discord.js";
 import { q, sq, E, COL, foot, fmt, sgn, unix, clamp, askGemini, REAL_MULT, sleep } from "./lib.js";
 
@@ -175,6 +177,7 @@ export async function reviewBubbles(run) {
       const [st] = await q("select * from pressure_state where code=?", [code]);
       if (!st || st.idle_rounds < PCFG.BUBBLE_IDLE || run.id < (st.next_review_run || 0)) continue;
       const [c] = await q("select code,name,country,rate from currencies where code=? and locked=0 and rate>0", [code]); if (!c) continue;
+      if (await crisis.isActive(code)) continue;                       // กำลังอยู่ในวิกฤตฟองสบู่ ไม่ทบทวนซ้ำ
       const [old] = await q("select rate from rate_history where code=? and created_at<=datetime('now','-30 day') order by id desc limit 1", [code]);
       const [la] = await q("select last_active from drift_state where code=?", [code]);
       const idleDays = la?.last_active ? Math.floor((Date.now() - new Date(la.last_active.replace(" ", "T") + "Z").getTime()) / 86400000) : 0;
@@ -183,8 +186,10 @@ export async function reviewBubbles(run) {
       const conf = Number(o.confidence) || 0, sev = clamp(Number(o.severity_pct) || 0, -6, -3);
       if (o.burst === true && conf >= 0.7 && String(o.reason || "").length >= 120) {
         res.set(code, { code, change_pct: sev, severity: "major", confidence: 1, _bypass: true,
-          reason: `ฟองสบู่แตก: ${scrubInternal(o.reason).slice(0, 560)}`,
+          reason: `ฟองสบู่แตก: ${scrubInternal(o.reason).slice(0, 420)} ${CRISIS_TAIL}`,
           factors: [{ src: "system", label: "ฟองสบู่แตก", kind: "direct", mech: scrubInternal(Array.isArray(o.views) ? o.views.slice(0, 2).join(" | ") : "").slice(0, 190) || "ปัญหาสะสมลุกลามโดยไม่มีการแก้ไข", effect_pct: sev, weight: +clamp(conf, 0, 1).toFixed(2) }] });
+        await crisis.startCrisis(code, "pressure", { startRate: c.rate });
+        await crisis.spreadBubble(code);                                                   // ผลกระทบแพร่ถึงทุกประเทศ
         for (const p of e.rows) {                                                         // วิกฤตเกิดแล้ว: ผลพวงที่เหลือลดลง ไม่หายไป
           const nu = r2(p.units * 0.4);
           await q("update pressures set units=?, drag_pct=?, updated_run=? where id=?", [nu, p.drag_pct * 0.5, run.id, p.id]);

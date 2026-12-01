@@ -3,6 +3,8 @@
 //   multi  เหตุการณ์ระดับโลกแบบหลายประเทศ  สัปดาห์ละ 1-3 ครั้ง (สุ่ม 2-6 ประเทศต่อครั้ง)
 //   all    เหตุการณ์ระดับโลกแบบทุกประเทศ  ทุก 2 สัปดาห์ ครั้งละ 1-3 เหตุการณ์ (ทุกประเทศที่มีสิทธิ์)
 // หลักการโลกโรลเพลย์เดิมยังอยู่: ทุกเหตุการณ์ต้องให้เจ้าของสกุลเงินกดยอมรับเอง เมื่อยอมรับแล้วค่าเงินจะทยอยปรับเป็นเฟส
+import * as crisis from "./bubble-crisis.js";
+import { CRISIS_PUBLIC } from "./bubble-crisis.js";
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder } from "discord.js";
 import { ctx, q, sq, getMeta, setMeta, dm, COL, foot, fmt, p8, sgn, dir, unix, sqlTime, histPts, lineURL, statURL, OFFER_HOURS, TZN, sleep, ADMIN, clamp, REGION, regionFactor, askGemini } from "./lib.js";
 import { SIGNED_SQL } from "./contract.js";
@@ -347,7 +349,7 @@ export function bubbleMomentum(history = []) {
   return { streak, sharpGains, largeGains, cumulativePct: +cumulativePct.toFixed(2), naturalQualified };
 }
 
-async function bubbleCandidatePool({ natural = false } = {}) {
+async function bubbleCandidatePool({ natural = false, forced = false } = {}) {
   const pool = await eligible({ minAgeDays: BUBBLE.minAgeDays });
   if (!pool.length) return [];
   const since = `-${BUBBLE.lookbackDays} day`;
@@ -370,7 +372,7 @@ async function bubbleCandidatePool({ natural = false } = {}) {
   const cooling = new Set(cooldown.map(x => String(x.code).toUpperCase()));
   const out = [];
   for (const c of pool) {
-    if (cooling.has(c.code)) continue;
+    if (cooling.has(c.code) && !forced) continue;      // แอดมินสั่งบังคับไม่ติดช่วงพัก
     const h = byCode.get(c.code) || [];
     const momentum = bubbleMomentum(h);
     if (natural && !momentum.naturalQualified) continue;
@@ -418,12 +420,18 @@ ${forced ? 'เป็นการเรียกเหตุการณ์โ�
 async function applyForcedBubble(c, { title, body, cause, impact }) {
   const [cur] = await q("select * from currencies where code=?", [c.code]);
   if (!cur || !(Number(cur.rate) > 0) || cur.locked) return "none";
+  if (await crisis.isActive(c.code)) return "none";          // อยู่ในวิกฤตฟองสบู่อยู่แล้ว ไม่ซ้อน
+  // บันทึกกราฟ/ประวัติของระบบต้องเขียนชัดว่าฟองสบู่แตกและจะดิ่งต่อเนื่องจนกว่ารัฐจะแก้ไข
+  title = "ฟองสบู่แตก: ค่าเงินปรับฐานต่อเนื่องจนกว่ารัฐจะมีนโยบายแก้ไข";
+  body = `${body}\n${CRISIS_PUBLIC}`;
   await q("insert into awb_events (code,owner_id,type,title,body,impact,expires_at,scope,cause,status,decided_at) values (?,?,?,?,?,?,datetime('now'),'state',?,'accepted',datetime('now'))",
     [c.code, c.owner_id, "bubble_burst", title, body, impact, cause || null]);
   const [ev] = await q("select * from awb_events where code=? and type='bubble_burst' order by id desc limit 1", [c.code]);
-  let nPh = 0;
+  let nPh = 0, spread = [];
   try {
     nPh = await phases.scheduleEvent(ev.id, c.code, impact, title, body);
+    await crisis.startCrisis(c.code, "event", { startRate: Number(cur.rate) });
+    spread = await crisis.spreadBubble(c.code);
     economy.shock(c.code, impact, "bubble_burst");
     const ctxText = `[AWB EVENT] สกุลเงิน ${c.code}: ${title} - ${body}${cause ? ` ต้นเหตุ: ${cause}` : ""} (กำลังทยอยปรับ ${sgn(impact)} เป็น ${nPh} เฟส ใช้เป็นบริบท ไม่ต้องปรับซ้ำ)`;
     await q(`insert into events (channel,author,content,analyzed) values ('AWB','AWB EVENT',${sq(ctxText)},0);`);
@@ -437,7 +445,7 @@ async function applyForcedBubble(c, { title, body, cause, impact }) {
   const target = p8(Number(cur.rate) * (1 + impact / 100));
   const pts = (await histPts(c.code, 30)).map(h => h.rate);
   const emb = new EmbedBuilder().setColor(COL.down).setTitle(`💥 ฟองสบู่ค่าเงินแตก · ${c.code}`)
-    .setDescription(`**${c.country || c.name || c.code}** (${c.code})\n${body}\n\nเป้าหมายอัตราแลกเปลี่ยน ${dir(impact)} ${sgn(impact)} เป็น **${fmt(target)} USD** (ทยอยปรับ ${nPh || 1} เฟส)`)
+    .setDescription(`**${c.country || c.name || c.code}** (${c.code})\n${body}\n\nเป้าหมายอัตราแลกเปลี่ยน ${dir(impact)} ${sgn(impact)} เป็น **${fmt(target)} USD** (ทยอยปรับ ${nPh || 1} เฟส)\nผลกระทบแพร่ถึงทุกประเทศทั่วโลก ${spread.length} สกุลเงิน (ภูมิภาคเดียวกันโดนหนักกว่า)\n${CRISIS_PUBLIC}`)
     .setImage(lineURL(pts, false, 560, 220)).setFooter({ text: "แจ้งหลังเกิดเหตุ · ผู้ดูแลสกุลเงินดำเนินนโยบายแก้ไขได้ตามบทบาทสมมติ" }).setTimestamp();
   await feed.post("events", { embeds: [emb] }).catch(() => {});
   if (c.owner_id) await dm(c.owner_id, { embeds: [emb] }, true).catch(() => {});
@@ -446,7 +454,7 @@ async function applyForcedBubble(c, { title, body, cause, impact }) {
 }
 
 async function assessBubble({ forced = false, natural = false } = {}) {
-  const candidates = await bubbleCandidatePool({ natural });
+  const candidates = await bubbleCandidatePool({ natural, forced });
   if (!candidates.length) return { sent: false, why: natural ? "ไม่มีประเทศที่มีการแข็งค่าติดต่อกันถึงเกณฑ์คัดกรอง" : "ไม่มีสกุลเงินที่มีสิทธิ์รับเหตุการณ์" };
   const ai = await askGemini(bubblePrompt(candidates, forced), true, { deep: false, spread: true });
   const target = String(ai?.target_code || '').toUpperCase();
