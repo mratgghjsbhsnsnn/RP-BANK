@@ -10,7 +10,7 @@
 //   /export     ส่งออกประวัติอัตราเป็นไฟล์ CSV
 //   /whatif     จำลองมูลค่าถ้าค่าเงินเปลี่ยนตามร้อยละที่กำหนด
 import { SlashCommandBuilder, EmbedBuilder, AttachmentBuilder } from "discord.js";
-import { q, sq, dm, COL, foot, fmt, pct, sgn, dir, unix, barURL, lineURL, chartURL, ADMIN, TZN, SRC_TH, aiState, clamp } from "./lib.js";
+import { q, sq, dm, COL, foot, fmt, pct, sgn, dir, unix, barURL, lineURL, chartURL, ADMIN, TZN, SRC_TH, aiState, clamp, hasAdmin } from "./lib.js";
 import * as phases from "./phases.js";
 import { marketMood } from "./drift.js";
 
@@ -214,7 +214,7 @@ export async function handle(i, say) {
       if (!rs.length) return say("ท่านยังไม่เคยยื่นข้อสงสัย");
       return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("ข้อสงสัยของท่าน").setDescription(rs.map(r => `**#${r.id}** ${r.code} · ${r.status === "open" ? "รอตอบ" : "ตอบแล้ว"}\n> ${r.reason.slice(0, 120)}${r.answer ? `\nคำตอบ: ${r.answer.slice(0, 300)}` : ""}`).join("\n\n").slice(0, 4000))] });
     }
-    if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
+    if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
     if (sub === "list") {
       const rs = await q("select id,user_id,code,run_id,reason,created_at from disputes where status='open' order by id limit 10");
       if (!rs.length) return say("ไม่มีข้อสงสัยที่รอตอบ");

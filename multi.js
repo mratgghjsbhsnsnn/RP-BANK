@@ -1,7 +1,7 @@
 // คำสั่งที่รองรับหลายสกุลเงิน / ทุกสกุลเงิน: /rate /event trigger /setrate /events /mycurrency (หลายสกุล)
 // ประสิทธิภาพ: ทุกคำสั่งดึงข้อมูลทั้งชุดด้วย SQL เดียว เขียนผลเป็นชุดคำสั่งเดียว (แบ่งทีละ 60) แทนการวนทีละสกุล
 import { EmbedBuilder } from "discord.js";
-import { q, sq, getMeta, p8, pct, sgn, dir, fmt, COL, foot, unix, ADMIN, sleep, barURL, CONTRACT_VERSION, REGION } from "./lib.js";
+import { q, sq, getMeta, p8, pct, sgn, dir, fmt, COL, foot, unix, ADMIN, sleep, barURL, CONTRACT_VERSION, REGION, hasAdmin } from "./lib.js";
 import { regionOf } from "./region.js";
 import * as economy from "./economy.js";
 import { resolveTargets, problems, labelOf } from "./targets.js";
@@ -35,7 +35,7 @@ function summaryEmbed(title, ms, { sort = "change", limit = 25, note = "" } = {}
 }
 
 export async function handle(i, say, deps) {
-  const n = i.commandName, sub = i.options.getSubcommand(false), uid = i.user.id, isAdmin = !!i.memberPermissions?.has(ADMIN);
+  const n = i.commandName, sub = i.options.getSubcommand(false), uid = i.user.id, isAdmin = hasAdmin(i);
 
   // ---------- /rate : หลายสกุลหรือทั้งตลาด ----------
   if (n === "rate") {

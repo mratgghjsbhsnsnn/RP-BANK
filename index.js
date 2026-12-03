@@ -3,7 +3,7 @@ import crypto from "crypto";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
-import { applyUnverifiedBudget, unverifiedUsage, REAL_MULT, stricterReal, promptPanel, explainFields, fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce } from "./lib.js";
+import { applyUnverifiedBudget, unverifiedUsage, REAL_MULT, stricterReal, promptPanel, explainFields, fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce, hasAdmin, addBotOwners, permConfig } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild } from "./chatfilter.js";
 import { assessRemedies, applyRemedies } from "./remedy.js";
@@ -36,6 +36,8 @@ import * as aimodels from "./aimodels.js";
 import * as recheck from "./currency-recheck.js";
 import * as featc from "./featcontract.js";          // v5.0 สัญญาระบบตลาดโลก/เศรษฐกิจขยาย (แยกจากสัญญาหลัก ไม่ลบของเดิม)
 import * as commerce from "./commerce.js";            // v5.0 ตลาดการค้าโลก ดีล เจรจา บอทกลาง และศุลกากร
+import * as anitime from "./anijin-time.js";
+import * as perms from "./perms.js";
 import * as treasury from "./treasury.js";
 import * as bw from "./bubblewatch.js";              // v5.2 ฟองสบู่ลับสนิท: สอบ 20+ · เปราะบาง 40–50 · ราคาสูงเกิน 50 เริ่มมีแวว/60 แตกทันที · ลดค่าเงินลับ
 import { REGION, d1Report, liteMode, loadAiModels } from "./lib.js";
@@ -721,13 +723,13 @@ const commands = [
     .addSubcommand(s => s.setName("list").setDescription("แสดงรายการทั้งหมด")),
   serverAccess.command,
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
-  ...attack.commands, ...region.commands, ...economy.commands, ...treasury.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
+  ...attack.commands, ...region.commands, ...economy.commands, ...treasury.commands, ...perms.commands, ...anitime.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
   ...featc.commands, ...commerce.commands, ...bw.commands,
 ];
 const COMMANDS_WITH_VISIBILITY = applyCommandVisibility(commands, ADMIN);
 
 const ADMIN_CMDS = new Set(ADMIN_ONLY_COMMANDS);
-const EPH = new Set(["treasury", "serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี", "bubblecheck"]);
+const EPH = new Set(["treasury", "permcheck", "anijintime", "serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี", "bubblecheck"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -742,7 +744,7 @@ async function sendContract(uid, code, payload) {
 async function onCommand(i) {
   const n = i.commandName;
   const sub = i.options.getSubcommand(false);
-  if ((ADMIN_CMDS.has(n) || (n === "audit" && !["code", "why"].includes(sub))) && !i.memberPermissions?.has(ADMIN)) return i.editReply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ" });
+  if ((ADMIN_CMDS.has(n) || (n === "audit" && !["code", "why"].includes(sub))) && !hasAdmin(i)) return i.editReply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ" });
   // InteractionCreate จะ defer ก่อนตรวจนโยบาย/เรียก D1 เพื่อให้ Discord รับคำสั่งภายใน deadline
   if (!i.deferred && !i.replied) await i.deferReply(EPH.has(n) || (n === "union" && union.isEph(i)) ? eph : {});
   const say = c => i.editReply(typeof c === "string"
@@ -753,17 +755,17 @@ async function onCommand(i) {
     const deps = { sendContract, noteMember, flush, rateEmbed, createOffer: events.createOffer,
       resendPendingEvents: events.resendPendingOwnerOffers, resendPendingCoop: coop.resendPendingOwnerOffers };
     // บล็อกเจ้าของสกุลเงินที่ยังไม่ยอมรับสัญญาฉบับปัจจุบัน (คำสั่งปฏิสัมพันธ์/แก้ไขข้อมูล) และผู้ที่ยังไม่เลือกภูมิภาค (ปฏิบัติการ/ความร่วมมือ/เทรด/สหภาพ)
-    if (contractMod.GATED.has(n) && !i.memberPermissions?.has(ADMIN) && !(await contractMod.isSigned(i.user.id))) {
+    if (contractMod.GATED.has(n) && !hasAdmin(i) && !(await contractMod.isSigned(i.user.id))) {
       const [own] = await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", [i.user.id]);
       if (own) return say(contractMod.gateText);
     }
     // v5.0: คำสั่งใหม่ภายใต้สัญญาฉบับ 5.0 ใช้ได้เฉพาะผู้ยอมรับ /dealterms แล้ว (คำสั่งเดิมไม่กระทบ)
-    if (featc.GATED.has(n) && !i.memberPermissions?.has(ADMIN) && !(await featc.isFeatSigned(i.user.id))) return say(featc.gateText);
-    if (REGION.on && ["attack", "coop", "trade", "union"].includes(n) && sub !== "toggle" && !i.memberPermissions?.has(ADMIN)) {
+    if (featc.GATED.has(n) && !hasAdmin(i) && !(await featc.isFeatSigned(i.user.id))) return say(featc.gateText);
+    if (REGION.on && ["attack", "coop", "trade", "union"].includes(n) && sub !== "toggle" && !hasAdmin(i)) {
       const miss = await region.missingRegion(i.user.id);
       if (miss) return say(region.blockText(miss));
     }
-    if (["attack", "coop", "trade", "union"].includes(n) && sub !== "toggle" && !i.memberPermissions?.has(ADMIN)) {
+    if (["attack", "coop", "trade", "union"].includes(n) && sub !== "toggle" && !hasAdmin(i)) {
       const miss = await economy.missingProfile(i.user.id);                      // ต้องแจกแจงข้อมูลประเทศ (ประชากร GDP ฯลฯ) ก่อนใช้ระบบปฏิสัมพันธ์
       if (miss) return say(economy.profileBlockText(miss));
     }
@@ -774,7 +776,7 @@ async function onCommand(i) {
         .addFields({ name: "คำสั่งที่กินโควตามากที่สุด", value: ("```\n" + (r.top.map(t => `${String(t.k).slice(0, 38).padEnd(38)} x${t.n} r${t.r} w${t.w}`).join("\n") || "-") + "\n```").slice(0, 1000) })
         .setFooter(foot())] });
     }
-    for (const m of [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, ra, aimodels, recheck, featc, commerce, bw]) if ((await m.handle(i, say, deps)) !== false) return;
+    for (const m of [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, perms, anitime, ra, aimodels, recheck, featc, commerce, bw]) if ((await m.handle(i, say, deps)) !== false) return;
     if (n === "help") {
       return say({ embeds: [buildHelpEmbed(false)] });
     }
@@ -1136,6 +1138,11 @@ async function handleGuildLeave(guild) {
 }
 bot.once(Events.ClientReady, async () => {
   logger.start();
+  try {            // ผู้สร้าง/เจ้าของ/ทีมของแอปบอทถือเป็นผู้ดูแลอัตโนมัติ (ไม่ต้องตั้งค่า)
+    const app = await bot.application.fetch(), o = app.owner;
+    addBotOwners(o?.members ? [...o.members.values()].map(m => m.user?.id || m.id).concat([o.ownerId]) : [o?.id]);
+    console.log(`[perms] เจ้าของแอป: ${permConfig().appOwners.join(", ") || "-"}`);
+  } catch (e) { console.error("[perms] ดึงเจ้าของแอปไม่สำเร็จ:", e.message); }
   try {
     await ensureSchema();
   } catch (e) { console.error("สร้างตาราง/ตรวจฐานข้อมูลไม่สำเร็จ:", e.message); }
@@ -1222,6 +1229,7 @@ bot.on(Events.MessageCreate, async m => {
   if (tracked.size > 5000) tracked.clear();
   tracked.set(m.id, true);
   noteMember(m.author, m.member?.displayName);
+  treasury.onRpMessage(m).catch(() => {});                             // โรลที่ใช้เงินของรัฐ: หักเงินคลังอัตโนมัติทันที
   buf.push([(th ? m.channel.parent?.name : m.channel.name) || "?", m.member?.displayName || m.author.username,
     text.slice(0, 1000), m.author.id, m.id, m.reference?.messageId || null]);
 });
@@ -1256,7 +1264,7 @@ bot.on(Events.InteractionCreate, async i => {
     if (i.isChatInputCommand?.() && !i.deferred && !i.replied) {
       const commandSub = (() => { try { return i.options.getSubcommand(false); } catch { return ""; } })();
       const adminOnly = ADMIN_CMDS.has(i.commandName) || (i.commandName === "audit" && !["code", "why"].includes(commandSub));
-      const deniedAdmin = adminOnly && !i.memberPermissions?.has(ADMIN);
+      const deniedAdmin = adminOnly && !hasAdmin(i);
       // รักษาความเป็นส่วนตัวเดิมของคำสั่งแอดมินที่ถูกปฏิเสธ และข้อความช่วง maintenance
       const privateReply = EPH.has(i.commandName) || deniedAdmin || ra.isBusy() || (i.commandName === "union" && union.isEph(i));
       await i.deferReply(privateReply ? eph : {});
@@ -1319,9 +1327,10 @@ bot.on(Events.InteractionCreate, async i => {
 cron.schedule("0 * * * *", G(ensureDaily), { timezone: TZN });           // วิเคราะห์ทุกต้นชั่วโมง
 setInterval(G(events.tick), 10 * 60e3);                                   // สุ่มเหตุการณ์ตามแผน (รัฐ/หลายประเทศ/ทุกประเทศ) ตรวจทุก 10 นาที
 setInterval(G(phases.tick), 60e3);
+setInterval(G(treasury.sweepPending), 60e3);                                    // โรลที่ใช้เงินแล้วไม่กดยืนยันภายในเวลาที่กำหนด = ไม่เกิด ไม่มีผล
 setInterval(G(region.loadRegions), 10 * 60e3);
-cron.schedule("2 0 * * *", G(() => economy.tick()), { timezone: TZN });
-cron.schedule("12 0 * * *", G(() => treasury.tick()), { timezone: TZN });        // v5.4 รายงานเงินในคลังอัตโนมัติ (หลังรอบเศรษฐกิจรายวัน)        // เศรษฐกิจประเทศ: 1 วัน = 1 ไตรมาส (สูตรล้วน ไม่เรียก AI)
+cron.schedule("2 0,12 * * *", G(() => economy.tick()), { timezone: TZN });          // 1 ไตรมาสอนิจิน = 12 ชั่วโมงจริง (1 ปีอนิจิน = 2 วัน)
+cron.schedule("12 0,12 * * *", G(() => treasury.tick()), { timezone: TZN });        // v5.4 รายงานเงินในคลังอัตโนมัติ (หลังรอบเศรษฐกิจรายวัน)        // เศรษฐกิจประเทศ: 1 วัน = 1 ไตรมาส (สูตรล้วน ไม่เรียก AI)
 setTimeout(G(() => economy.tick()), 120000);
 setTimeout(G(() => treasury.tick()), 240000);                                   // ตามให้ทันถ้าบอทปิดอยู่ (ไม่ซ้ำภายในวันเดียวกัน)                                  // ตามให้ทันถ้าบอทปิดอยู่ตอนเที่ยงคืน (ไม่ซ้ำภายในวันเดียวกัน)
 setInterval(G(region.tick), 3 * 3600e3);

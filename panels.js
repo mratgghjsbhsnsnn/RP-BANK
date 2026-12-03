@@ -3,7 +3,7 @@ import {
   SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
   ModalBuilder, TextInputBuilder, TextInputStyle, ChannelType, PermissionFlagsBits, MessageFlags, StringSelectMenuBuilder
 } from "discord.js";
-import { ctx, q, ADMIN, COL, foot } from "./lib.js";
+import { ctx, q, ADMIN, COL, foot, hasAdmin } from "./lib.js";
 
 const eph = { flags: MessageFlags.Ephemeral };
 const staffScopes = [{ name: "ทุกประเภท", value: "all" }, { name: "Ticket ช่วยเหลือ", value: "support" }, { name: "ข้อเสนอแนะ", value: "feedback" }];
@@ -74,7 +74,7 @@ function missingPermissions(channel, required) {
 
 export async function handle(i, say) {
   if (i.commandName !== "market-panel" && i.commandName !== "service-panel") return false;
-  if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบเท่านั้น");
+  if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบเท่านั้น");
   const sub = i.options.getSubcommand();
   if (i.commandName === "market-panel") {
     if (sub === "remove") {
@@ -264,7 +264,7 @@ export async function closeTicketChannel(channelId, { reason = "Ticket closed", 
 }
 
 async function isTicketStaff(i, route) {
-  if (i.memberPermissions?.has(PermissionFlagsBits.Administrator) || i.memberPermissions?.has(PermissionFlagsBits.ManageChannels) || i.memberPermissions?.has(PermissionFlagsBits.ManageThreads)) return true;
+  if (hasAdmin(i) || i.memberPermissions?.has(PermissionFlagsBits.ManageChannels) || i.memberPermissions?.has(PermissionFlagsBits.ManageThreads)) return true;
   const staff = await staffRoleIds(i.guildId, route);
   return staff.some(roleId => i.member?.roles?.cache?.has?.(roleId));
 }

@@ -4,7 +4,7 @@
 //   6) ศึก 3 ยก: แต่ละยกสุ่มแพ้ชนะ ชนะกี่ยกกำหนดผลต่อทั้งสองฝ่าย (ดู rules.js)
 import { randomInt, randomBytes } from "node:crypto";
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
-import { q, getMeta, setMeta, dm, COL, foot, sgn, unix, clamp, ADMIN, askGemini, regionFactor, sleep } from "./lib.js";
+import { q, getMeta, setMeta, dm, COL, foot, sgn, unix, clamp, ADMIN, askGemini, regionFactor, sleep, hasAdmin } from "./lib.js";
 import { RULES } from "./rules.js";
 import * as phases from "./phases.js";
 import * as feed from "./feed.js";
@@ -518,7 +518,7 @@ export async function handle(i, say) {
   if (i.commandName !== "attack") return false;
   const sub = i.options.getSubcommand();
   if (sub === "toggle") {
-    if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
+    if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
     const on = i.options.getBoolean("on");
     await setMeta("attack_on", on ? "1" : "0");
     return say(on ? "เปิดระบบสงครามค่าเงินแล้ว" : "ปิดระบบสงครามค่าเงินแล้ว");

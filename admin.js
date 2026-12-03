@@ -2,7 +2,7 @@
 // และเครื่องมือผู้ดูแลระบบสำหรับการทดสอบ (รีเซ็ตเป็นค่าเริ่มต้น โหมดทดสอบ ลบผลเฉพาะรอบ)
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { resolveTargets, problems, multiOpt } from "./targets.js";
-import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, slotKey } from "./lib.js";
+import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, slotKey, hasAdmin } from "./lib.js";
 import { queueSync, deleteCurrencyRoles } from "./roles.js";
 import * as contractMod from "./contract.js";
 import * as region from "./region.js";
@@ -234,7 +234,7 @@ async function transferOwnership({ code, newOwner, actorId, force = false, reaso
 }
 
 export async function handle(i, say, deps) {
-  const n = i.commandName, sub = i.options.getSubcommand(false), isAdmin = !!i.memberPermissions?.has(ADMIN), uid = i.user.id;
+  const n = i.commandName, sub = i.options.getSubcommand(false), isAdmin = hasAdmin(i), uid = i.user.id;
 
   if (n === "บัญชี") {
     if (!isAdmin) return say("คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลระบบ");

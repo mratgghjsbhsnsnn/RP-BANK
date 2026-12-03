@@ -362,6 +362,36 @@ export const SCHEMA = [
      updated_at text,
      by_id text
    );`,
+  // v5.5 บัญชีเคลื่อนไหวเงินคลัง (เบิก ถอน ฝาก โอน หักจากการโรลอัตโนมัติ ปรับยอด) · ยอดคงเหลืออยู่ที่ economies.treasury
+  `create table if not exists treasury_ledger (
+     id integer primary key autoincrement,
+     code text not null,
+     kind text not null,                   -- draw | withdraw | deposit | transfer_out | transfer_in | rp_spend | calibrate | credit | debit | refund
+     amount real not null,                 -- จำนวนเงินบวกเสมอ (USD)
+     signed real not null,                 -- ผลต่อเงินคลังสุทธิ (+ เข้า / − ออก)
+     balance_after real,
+     category text, purpose text, counter text, by_id text,
+     source text,                          -- cmd | rp | admin | system
+     ref text,                             -- กันบันทึกซ้ำ (เช่น รหัสข้อความโรล)
+     refunded integer not null default 0,
+     created_at text default (datetime('now'))
+   );`,
+  `create unique index if not exists ix_tl_ref on treasury_ledger(ref) where ref is not null;`,
+  `create index if not exists ix_tl_code on treasury_ledger(code, id);`,
+  // v5.6 โรลที่ใช้เงินรอผู้เล่นกดยืนยัน (ไม่กด = โรลนั้นไม่เกิด ไม่มีผล)
+  `create table if not exists treasury_pending (
+     id integer primary key autoincrement,
+     ref text not null,                    -- msg:<รหัสข้อความโรล>
+     code text not null, user_id text not null,
+     channel_id text, message_id text, msg_url text,
+     amount real not null, category text, summary text, is_debt integer not null default 0,
+     status text not null default 'pending',   -- pending | confirmed | cancelled | expired
+     prompt_channel_id text, prompt_message_id text,
+     expires_at text, decided_at text, result text,
+     created_at text default (datetime('now'))
+   );`,
+  `create unique index if not exists ix_tp_ref on treasury_pending(ref);`,
+  `create index if not exists ix_tp_status on treasury_pending(status, expires_at);`,
   // v5.3 วิกฤตฟองสบู่: ดิ่งต่อเนื่องจนกว่ารัฐจะมีนโยบายแก้ไข
   `create table if not exists bubble_crisis (
      code text primary key,
@@ -567,6 +597,11 @@ export const SCHEMA = [
 // คอลัมน์ใหม่ของตารางเดิม (เพิ่มได้ครั้งเดียว: ถ้ามีอยู่แล้วให้ข้าม)
 const ALTERS = [
   "alter table currencies add column initial_rate real", // มูลค่าเริ่มต้น ณ วันที่สร้างสกุลเงิน ใช้เป็นพื้นขั้นต่ำถาวร
+  "alter table econ_ext add column bound_at text",
+  "alter table econ_ext add column bound_tax_at text",
+  "alter table econ_ext add column bound_alloc_at text",
+  "alter table econ_ext add column bound_stock_at text",
+  "alter table econ_ext add column bound_debt_at text",
   "alter table awb_events add column scope text default 'state'",      // state | multi | all
   "alter table awb_events add column group_id integer",                // world_events.id (ถ้าเป็นเหตุการณ์ระดับโลก)
   "alter table awb_events add column actor_code text",                 // ประเทศผู้ก่อเหตุ/ต้นเหตุ (เช่น ประเทศที่ขึ้นภาษี) ถ้ามี

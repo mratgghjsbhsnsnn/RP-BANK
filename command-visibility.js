@@ -21,7 +21,9 @@ const OWNER_SET = new Set(OWNER_ONLY_COMMANDS);
 export function applyCommandVisibility(commands, adminPermission = 8n) {
   return commands.map(command => {
     const name = command.toJSON().name;
-    if (OWNER_SET.has(name)) command.setDefaultMemberPermissions(0n);
+    // SHOW_ADMIN_COMMANDS=1: แสดงคำสั่งผู้ดูแลให้ทุกคนเห็นในเมนู (บอทยังตรวจสิทธิ์ก่อนทำงานทุกครั้ง) เหมาะเมื่อผู้ดูแลไม่ได้มีสิทธิ์ Administrator ใน Discord
+    if (process.env.SHOW_ADMIN_COMMANDS === "1") { /* ไม่ซ่อน */ }
+    else if (OWNER_SET.has(name)) command.setDefaultMemberPermissions(0n);
     else if (ADMIN_SET.has(name)) command.setDefaultMemberPermissions(adminPermission);
     command.setDMPermission(false);
     return command;

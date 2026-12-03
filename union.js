@@ -10,7 +10,7 @@ import { roleBlock } from "./trade.js";
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { queueSync } from "./roles.js";
 import { E, q, sq, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, MAX_REACT_MSGS, SUP, OPP, norm, unix, clamp, sleep,
-  askGemini, rowSQL, announce, histPts, lineURL, donutURL } from "./lib.js";
+  askGemini, rowSQL, announce, histPts, lineURL, donutURL, hasAdmin } from "./lib.js";
 import { RULES as BANK_RULES } from "./rules.js";
 
 const UNION_MAX = Number(E.UNION_MAX) || 3, MEMBER_MAX = Number(E.UNION_MEMBER_MAX) || 30;
@@ -26,7 +26,7 @@ const MANAGE_TH = "เฉพาะผู้สร้างสกุลเงิ�
 const getUnion = async code => (await q(`select c.code,c.name,c.country,c.rate,c.owner_id,c.locked,u.utype,u.description,coalesce(u.quorum,0.3) as quorum,coalesce(u.vote_hours,24) as vote_hours
   from currencies c left join unions u on u.code=c.code where c.code=? and c.kind='union'`, [code]))[0];
 const getMembers = (code, all = false) => q(`select * from union_members where union_code=? ${all ? "" : "and status='active'"} order by weight desc, id`, [code]);
-const canManage = (i, u) => !!i.memberPermissions?.has(ADMIN) || (u.owner_id && u.owner_id === i.user.id);
+const canManage = (i, u) => hasAdmin(i) || (u.owner_id && u.owner_id === i.user.id);
 const totalW = ms => { const c = new Map(); for (const m of ms) c.set(m.country, Math.max(c.get(m.country) || 0, Number(m.weight) || 1)); return [...c.values()].reduce((a, b) => a + b, 0); };
 
 export async function unionCatalog() {

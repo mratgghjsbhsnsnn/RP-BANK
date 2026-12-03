@@ -6,9 +6,11 @@
 //  3) ไม่เรียก AI เลย — สูตรคำนวณล้วนในโค้ด (ไฟล์นี้ไม่ import ตัวเรียก AI และไม่มีการเรียกเครือข่าย) จึงไม่กินเครดิตเอไอ
 //  4) เชื่อมกับระบบอื่น — ผลเศรษฐกิจพื้นฐานค่อยๆ ขยับค่าเงินเป็นเฟส · เหตุการณ์ที่ยอมรับแล้วเป็นช็อกการเติบโต · แรงกดดันตกค้างฉุดเศรษฐกิจและความมั่นคง · ค่าเงินที่อ่อนทำให้เงินเฟ้อนำเข้า
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder } from "discord.js";
-import { q, sq, getMeta, setMeta, dm, COL, foot, sgn, clamp, ADMIN, lineURL, sleep, today, ctx } from "./lib.js";
+import { q, sq, getMeta, setMeta, dm, COL, foot, sgn, clamp, ADMIN, lineURL, sleep, today, ctx, hasAdmin } from "./lib.js";
 import { RULES } from "./rules.js";
 import * as phases from "./phases.js";
+import { slotNow } from "./anijin-time.js";
+import { bindEnv } from "./treasury-bind.js";
 import * as feed from "./feed.js";
 import { pairBlock, isSigned, gateText } from "./contract.js";
 
@@ -58,7 +60,7 @@ export const baseRate = (kind, e, rating, custom) =>
   kind === "domestic" ? e.policy_rate + 0.5 * RT[rating].prem : kind === "foreign" ? 3.5 + RT[rating].prem : kind === "awb" ? 1.5 + 0.3 * RT[rating].prem : (custom ?? 3.5 + 0.7 * RT[rating].prem);
 export const capOf = (kind, e, rating) => FOREIGN.has(kind) ? RT[rating].fgn * e.gdp : RT[rating].dom * e.gdp;
 
-// หนึ่งไตรมาส (วันละครั้ง) — คืนสถานะใหม่ + คำสั่งแก้หนี้ + ผลต่อค่าเงิน (pct)
+// หนึ่งไตรมาส (12 ชั่วโมงจริง) — คืนสถานะใหม่ + คำสั่งแก้หนี้ + ผลต่อค่าเงิน (pct)
 export function stepEconomy(src, debtsIn, env = {}) {
   const rnd = env.rnd || Math.random;
   const gauss = () => { let u = 0; for (let k = 0; k < 6; k++) u += rnd(); return (u - 3) / Math.sqrt(0.5); };
@@ -98,7 +100,7 @@ export function stepEconomy(src, debtsIn, env = {}) {
   const investBoost = clamp(20 * (e.invest_pool / e.gdp), 0, 3);
   let g = potential + 0.35 * (infraPct - 2.5) + 0.25 * (eduPct - 4) + 0.2 * (healthPct - 3) + investBoost
     - 0.5 * m0.interestPct - 0.25 * (e.policy_rate - (e.infl + 1.5)) - 0.05 * Math.max(0, e.tax - 30)
-    - 0.12 * Math.max(0, e.infl - 8) - 0.02 * Math.max(0, m0.debtPct - 90) + e.shock + clamp(0.03 * (e.stab - 55), -1.5, 1.5) - 0.35 * pressure + 0.4 * gauss();
+    - 0.12 * Math.max(0, e.infl - 8) - 0.02 * Math.max(0, m0.debtPct - 90) + e.shock + clamp(0.03 * (e.stab - 55), -1.5, 1.5) - 0.35 * pressure + 0.4 * gauss() + (env.growthAdj || 0);
   g = clamp(g, -9, 12);
   const gdp1 = e.gdp * (1 + g / 400) * (1 + clamp(0.004 * fx, -0.03, 0.03));   // GDP เป็นดอลลาร์: ค่าเงินแข็ง/อ่อนมีผลเล็กน้อย
 
@@ -110,7 +112,7 @@ export function stepEconomy(src, debtsIn, env = {}) {
   const stab = clamp(e.stab + 0.25 * (stabTarget - e.stab), 0, 100);
 
   // --- การค้าและทุนสำรอง
-  const tb = clamp(1.2 * ((e.ind + 0.6 * e.agri) - 38) / 10 - 0.10 * (g - 3) - 0.2 * fx, -12, 12);
+  const tb = clamp(1.2 * ((e.ind + 0.6 * e.agri) - 38) / 10 - 0.10 * (g - 3) - 0.2 * fx + (env.tbBias || 0), -12, 12);
   let reserves = e.reserves + quarter * tb / 100;
   const reserveCrisis = reserves <= 0 && debts.some(d => FOREIGN.has(d.kind) && d.status !== "repaid");
   reserves = Math.max(0, reserves);
@@ -206,7 +208,7 @@ function presetMenu(code, note = "") {
   const menu = new StringSelectMenuBuilder().setCustomId(`ec:preset:${code}`).setPlaceholder("เลือกลักษณะประเทศของท่าน")
     .addOptions(Object.entries(PRESETS).map(([k, p]) => ({ label: p.th, value: k, description: `ประชากร ${people(p.pop)} · รายได้/หัว ${usd(p.pc)}/ปี · GDP ${usd(p.pop * p.pc)}`.slice(0, 100) })));
   return { embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`ตั้งค่าเศรษฐกิจประเทศ ${code}`)
-    .setDescription(`โลก RP ใช้ระบบเศรษฐกิจจริง: ประชากร GDP รายได้ต่อหัว งบประมาณ หนี้ ดอกเบี้ย และเงินเฟ้อ ทุกอย่างเดินเองทุกวัน (${EC.tickLabel}) ท่านตัดสินใจเฉพาะเรื่องใหญ่\n\n**เลือกพรีเซ็ตคลิกเดียว** แล้วปรับรายละเอียดเองได้ภายใน ${EC.setupLockHours} ชั่วโมงด้วย \`/economy setup\` (ใส่ประชากร รายได้ต่อหัว ภาษี หนี้ ฯลฯ ได้เอง) หลังจากนั้นข้อมูลเริ่มต้นถูกล็อก การเปลี่ยนแปลงต้องเกิดจากนโยบายในเกม\n\nต้องตั้งค่าก่อนจึงจะใช้ปฏิบัติการ ความร่วมมือ เทรด สหภาพ และรับเหตุการณ์ได้${note ? "\n\n" + note : ""}`).setFooter(foot())],
+    .setDescription(`โลก RP ใช้ระบบเศรษฐกิจจริง: ประชากร GDP รายได้ต่อหัว งบประมาณ หนี้ ดอกเบี้ย และเงินเฟ้อ ทุกอย่างเดินเองทุกไตรมาส (${EC.tickLabel}) ท่านตัดสินใจเฉพาะเรื่องใหญ่\n\n**เลือกพรีเซ็ตคลิกเดียว** แล้วปรับรายละเอียดเองได้ภายใน ${EC.setupLockHours} ชั่วโมงด้วย \`/economy setup\` (ใส่ประชากร รายได้ต่อหัว ภาษี หนี้ ฯลฯ ได้เอง) หลังจากนั้นข้อมูลเริ่มต้นถูกล็อก การเปลี่ยนแปลงต้องเกิดจากนโยบายในเกม\n\nต้องตั้งค่าก่อนจึงจะใช้ปฏิบัติการ ความร่วมมือ เทรด สหภาพ และรับเหตุการณ์ได้${note ? "\n\n" + note : ""}`).setFooter(foot())],
   components: [row(menu)] };
 }
 export async function promptOwner(code, uid, note = "") { const ok = await dm(uid, presetMenu(code, note), true); return ok; }
@@ -243,7 +245,7 @@ export async function tick({ force = false } = {}) {
   ticking = true;
   try {
     if (!(await economyOn())) return { skipped: "off" };
-    const day = today();
+    const day = slotNow();                      // 1 รอบ = 1 ไตรมาสอนิจิน = 12 ชั่วโมงจริง (ป้าย "YYYY-MM-DD 00|12")
     if (!force && (await getMeta("eco_day")) === day) return { skipped: "done" };
     await setMeta("eco_day", day);
     const es = await q("select * from economies");
@@ -252,14 +254,15 @@ export async function tick({ force = false } = {}) {
     const byCode = new Map(); for (const d of debtsAll) (byCode.get(d.code) || byCode.set(d.code, []).get(d.code)).push(d);
     const rates = new Map((await q("select code,rate,locked from currencies")).map(r => [r.code, r]));
     const press = new Map((await q("select code,coalesce(sum(units),0) as u from pressures where status='active' group by code").catch(() => [])).map(r => [r.code, Number(r.u)]));
+    const extMap = new Map((await q("select * from econ_ext").catch(() => [])).map(r => [r.code, r]));   // ตัวเลขการคลังที่ผู้เล่นกรอก ผูกเข้าสูตรทุกไตรมาส
     const results = []; const income = new Map(); const st = [];
     for (const e of es) {
       const cur = rates.get(e.code); if (!cur) continue;
       const fxPct = e.rate_prev > 0 ? (cur.rate / e.rate_prev - 1) * 100 : 0;
-      const r = stepEconomy(e, byCode.get(e.code) || [], { fxPct, pressure: press.get(e.code) || 0 });
+      const r = stepEconomy(e, byCode.get(e.code) || [], { fxPct, pressure: press.get(e.code) || 0, ...bindEnv(extMap.get(e.code), e) });
       r.e.rate_prev = cur.rate; r.e.last_tick = day; r.e.flags = e.flags;
       st.push(saveSQL(r.e));
-      // v5.0: ปีหนึ่ง = 4 ไตรมาส (4 วัน): รีเซ็ตยอดภาษี ศุลกากร ส่งออก นำเข้าสะสมประจำปีที่ต้นปีงบประมาณ
+      // v5.0: ปีหนึ่ง = 4 ไตรมาส (4 รอบ = 2 วันจริง): รีเซ็ตยอดภาษี ศุลกากร ส่งออก นำเข้าสะสมประจำปีที่ต้นปีงบประมาณ
       if ((r.e.ticks || 0) > 0 && (r.e.ticks || 0) % 4 === 0) {
         st.push(`update economies set tax_year=0,tariff_year=0,export_year=0,import_year=0 where code=${sq(e.code)};`);
       }
@@ -343,13 +346,13 @@ export const commands = [
       .addNumberOption(o => N(o, "industry", "สัดส่วนภาคอุตสาหกรรม %", 5, 80))
       .addStringOption(o => o.setName("government").setDescription("ระบอบการปกครอง").addChoices(...GOV_TH.map(g => ({ name: g, value: g }))))
       .addStringOption(o => o.setName("capital").setDescription("เมืองหลวง").setMaxLength(40)))
-    .addSubcommand(s => s.setName("budget").setDescription("ตั้งภาษี รายจ่าย และสัดส่วนงบ (เปลี่ยนได้วันละครั้ง)")
+    .addSubcommand(s => s.setName("budget").setDescription("ตั้งภาษี รายจ่าย และสัดส่วนงบ (เปลี่ยนได้ไตรมาสละครั้ง = 12 ชั่วโมงจริง)")
       .addNumberOption(o => N(o, "tax", "รายได้รัฐ % GDP (ขยับได้ครั้งละไม่เกิน 5 จุด)", EC.taxMin, EC.taxMax))
       .addNumberOption(o => N(o, "spend", "รายจ่ายรัฐ % GDP", EC.spendMin, EC.spendMax))
       .addNumberOption(o => N(o, "education", "สัดส่วนงบการศึกษา", 0, 100)).addNumberOption(o => N(o, "health", "สัดส่วนงบสาธารณสุข", 0, 100))
       .addNumberOption(o => N(o, "infrastructure", "สัดส่วนงบโครงสร้างพื้นฐาน", 0, 100)).addNumberOption(o => N(o, "defense", "สัดส่วนงบกลาโหม", 0, 100))
       .addNumberOption(o => N(o, "welfare", "สัดส่วนงบสวัสดิการ", 0, 100)).addNumberOption(o => N(o, "admin", "สัดส่วนงบบริหารราชการ", 0, 100)))
-    .addSubcommand(s => s.setName("rate").setDescription("ตั้งดอกเบี้ยนโยบายของธนาคารกลาง (ขยับได้ครั้งละไม่เกิน 2.5 จุด วันละครั้ง)")
+    .addSubcommand(s => s.setName("rate").setDescription("ตั้งดอกเบี้ยนโยบายของธนาคารกลาง (ขยับได้ครั้งละไม่เกิน 2.5 จุด ไตรมาสละครั้ง (12 ชั่วโมงจริง))")
       .addNumberOption(o => N(o, "value", "ดอกเบี้ยนโยบาย % ต่อปี", EC.minRate, EC.maxRate, true)))
     .addSubcommand(s => s.setName("borrow").setDescription("กู้เงิน (ต้องระบุแหล่งที่มาของเงินและวัตถุประสงค์)")
       .addNumberOption(o => N(o, "percent", `จำนวนเงินกู้ % ของ GDP (ไม่เกิน ${EC.borrowCapPct})`, 0.1, EC.borrowCapPct, true))
@@ -443,8 +446,8 @@ async function budget(i, say, { c, e }) {
   const tax = g("tax"), spend = g("spend");
   const allocIn = { a_edu: g("education"), a_health: g("health"), a_infra: g("infrastructure"), a_def: g("defense"), a_welfare: g("welfare"), a_admin: g("admin") };
   const any = tax != null || spend != null || Object.values(allocIn).some(v => v != null);
-  if (!any) return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`งบประมาณ ${c.code}`).setDescription(`รายได้ ${f1(e.tax)}% GDP · รายจ่าย ${f1(e.spend)}% GDP\nการศึกษา ${f1(e.a_edu)}% · สาธารณสุข ${f1(e.a_health)}% · โครงสร้างพื้นฐาน ${f1(e.a_infra)}% · กลาโหม ${f1(e.a_def)}% · สวัสดิการ ${f1(e.a_welfare)}% · บริหาร ${f1(e.a_admin)}%\n\nใส่ตัวเลือกเพื่อเปลี่ยน (วันละครั้ง) · โครงสร้างพื้นฐาน/การศึกษา/สาธารณสุข หนุนการเติบโต · สวัสดิการ/สาธารณสุข หนุนความมั่นคง`).setFooter(foot())] });
-  if ((await recent(c.code, "budget", 24)).n > 0) return say("เปลี่ยนงบประมาณได้วันละครั้ง (ภายใน 24 ชั่วโมง) กรุณารอสักครู่");
+  if (!any) return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`งบประมาณ ${c.code}`).setDescription(`รายได้ ${f1(e.tax)}% GDP · รายจ่าย ${f1(e.spend)}% GDP\nการศึกษา ${f1(e.a_edu)}% · สาธารณสุข ${f1(e.a_health)}% · โครงสร้างพื้นฐาน ${f1(e.a_infra)}% · กลาโหม ${f1(e.a_def)}% · สวัสดิการ ${f1(e.a_welfare)}% · บริหาร ${f1(e.a_admin)}%\n\nใส่ตัวเลือกเพื่อเปลี่ยน (ไตรมาสละครั้ง (12 ชั่วโมงจริง)) · โครงสร้างพื้นฐาน/การศึกษา/สาธารณสุข หนุนการเติบโต · สวัสดิการ/สาธารณสุข หนุนความมั่นคง`).setFooter(foot())] });
+  if ((await recent(c.code, "budget", EC.policyCooldownH)).n > 0) return say(`เปลี่ยนงบประมาณได้ไตรมาสละครั้ง (ภายใน ${EC.policyCooldownH} ชั่วโมงจริง) กรุณารอสักครู่`);
   const ne = { ...e };
   if (tax != null) { if (Math.abs(tax - e.tax) > 5.0001) return say(`ขยับภาษีได้ครั้งละไม่เกิน 5 จุดร้อยละ (ตอนนี้ ${f1(e.tax)}%)`); ne.tax = tax; }
   if (spend != null) ne.spend = spend;
@@ -463,7 +466,7 @@ async function budget(i, say, { c, e }) {
 async function policyRate(i, say, { c, e }) {
   const v = i.options.getNumber("value");
   if (Math.abs(v - e.policy_rate) > 2.5001) return say(`ขยับดอกเบี้ยได้ครั้งละไม่เกิน 2.5 จุดร้อยละ (ตอนนี้ ${f1(e.policy_rate)}%)`);
-  if ((await recent(c.code, "rate", 24)).n > 0) return say("ปรับดอกเบี้ยนโยบายได้วันละครั้ง");
+  if ((await recent(c.code, "rate", EC.policyCooldownH)).n > 0) return say(`ปรับดอกเบี้ยนโยบายได้ไตรมาสละครั้ง (ภายใน ${EC.policyCooldownH} ชั่วโมงจริง)`);
   await q([`update economies set policy_rate=${num(v)} where code=${sq(c.code)};`, logSQL(c.code, "rate", v, `${e.policy_rate}->${v}`)].join("\n"));
   const real = v - e.infl;
   return embedSay(say, `ดอกเบี้ยนโยบาย ${c.code} เป็น ${f1(v)}%`, `ดอกเบี้ยจริง (หักเงินเฟ้อ ${f1(e.infl)}%) ${sgn(real)}\n${real > 3 ? "สูง: ชะลอเงินเฟ้อและดึงเงินทุนเข้า แต่ชะลอการเติบโตและเพิ่มต้นทุนกู้" : real < -1 ? "ต่ำมาก: กระตุ้นเศรษฐกิจ แต่เงินเฟ้อเร่งขึ้นและค่าเงินเสี่ยงอ่อน" : "อยู่ในระดับสมดุล"}`);
@@ -537,8 +540,8 @@ async function repay(i, say, { c, e, debts }) {
 }
 
 async function printMoney(i, say, { c, e }) {
-  const pctGdp = i.options.getNumber("percent"), used = (await recent(c.code, "print", 24)).s, amount = e.gdp * pctGdp / 100;
-  if (used + amount > e.gdp * EC.printCapPct / 100 + 1) return say(`พิมพ์เงินได้รวมไม่เกิน ${EC.printCapPct}% ของ GDP ต่อ 24 ชั่วโมง (ใช้ไปแล้ว ${usd(used)})`);
+  const pctGdp = i.options.getNumber("percent"), used = (await recent(c.code, "print", EC.printWindowH)).s, amount = e.gdp * pctGdp / 100;
+  if (used + amount > e.gdp * EC.printCapPct / 100 + 1) return say(`พิมพ์เงินได้รวมไม่เกิน ${EC.printCapPct}% ของ GDP ต่อไตรมาส (${EC.printWindowH} ชั่วโมงจริง) (ใช้ไปแล้ว ${usd(used)})`);
   await q([`update economies set cash=cash+${num(amount)},printed_q=printed_q+${num(amount)},printed_total=printed_total+${num(amount)} where code=${sq(c.code)};`, logSQL(c.code, "print", amount, "manual")].join("\n"));
   return embedSay(say, `พิมพ์เงิน ${usd(amount)} (${f1(pctGdp)}% GDP)`, `เข้าเงินคงคลังทันที ไม่มีดอกเบี้ย\n**ผลข้างเคียง:** เงินเฟ้อคาดว่าเพิ่มราว **+${f1(pctGdp)} จุดร้อยละ** ในไตรมาสถัดไป · ค่าเงินถูกกดดัน · เครดิตเรตติ้งเสี่ยงลดลง\nการพิมพ์เงินซ้ำๆ นำไปสู่เงินเฟ้อรุนแรงและความไม่สงบ`, COL.gold);
 }
@@ -668,7 +671,7 @@ async function world(i, say) {
 }
 
 async function admin(i, say) {
-  if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
+  if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
   const action = i.options.getString("action"), code = (i.options.getString("code") || "").trim().toUpperCase();
   if (action === "on" || action === "off") { await setMeta("economy_on", action === "on" ? "1" : "0"); return say(action === "on" ? "เปิดระบบเศรษฐกิจแล้ว" : "ปิดระบบเศรษฐกิจแล้ว (ไม่บังคับตั้งค่าประเทศ และไม่รันไตรมาส)"); }
   if (action === "tick") { await say("กำลังรันไตรมาส"); const r = await tick({ force: true }); return i.followUp({ content: `รันไตรมาสแล้ว: ${JSON.stringify(r)}`, ...eph }); }

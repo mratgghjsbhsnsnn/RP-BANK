@@ -1,7 +1,7 @@
 // /aimodels — ดู/รีเฟรชโมเดล AI ที่ใช้อยู่ (ผู้ดูแลระบบ)
 // ระบบค้นหาโมเดลล่าสุดที่ผู้ให้บริการยังเปิดให้ใช้เองเมื่อโมเดลถูกยกเลิก คำสั่งนี้ไว้ดูผลและสั่งค้นหาใหม่ทันที
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
-import { COL, foot, ADMIN, aiReport, aiModels, discoverModels, clearBadModels } from "./lib.js";
+import { COL, foot, ADMIN, aiReport, aiModels, discoverModels, clearBadModels, hasAdmin } from "./lib.js";
 
 export const commands = [
   new SlashCommandBuilder().setName("aimodels").setDescription("ดู/รีเฟรชโมเดล AI ที่ใช้อยู่ (ผู้ดูแลระบบ)")
@@ -18,7 +18,7 @@ const view = () => {
 };
 export async function handle(i, say) {
   if (i.commandName !== "aimodels") return false;
-  if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
+  if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
   if (i.options.getSubcommand() === "refresh") {
     clearBadModels();
     const out = await discoverModels("all", { force: true });

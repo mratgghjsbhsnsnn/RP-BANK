@@ -4,11 +4,14 @@
 //  - ส่งแบบกรอกให้เจ้าของสกุลเงินที่ยังไม่กรอกซ้ำเป็นระยะ และผู้ดูแลสั่งส่งใหม่ทันทีได้ (/treasury remind)
 //  ตัวเลขที่ผู้เล่นรายงานไม่เปลี่ยนเครื่องคำนวณเศรษฐกิจ: แสดงเทียบกับที่ระบบคำนวณเสมอ
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle } from "discord.js";
-import { q, sq, getMeta, setMeta, dm, COL, foot, sleep, today, ADMIN, eph } from "./lib.js";
+import { q, sq, getMeta, setMeta, dm, COL, foot, sleep, today, ADMIN, eph, hasAdmin } from "./lib.js";
 import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
 import * as feed from "./feed.js";
 import { isSigned, gateText } from "./contract.js";
+import { deriveBindings } from "./treasury-bind.js";
+import * as ledger from "./treasury-ledger.js";
+import { slotNow, fiscalOf, ANI, flowRates, fmtReal, msToNextQuarter } from "./anijin-time.js";
 
 const T = RULES.treasury;
 const usd = economy.usd, people = economy.people;
@@ -45,7 +48,7 @@ export const PAGES = [
     F("infra_year", "งบโครงสร้างพื้นฐาน/ลงทุนรัฐ ต่อปี", "usd", "เช่น 22B"),
     F("aid_out_year", "เงินช่วยเหลือประเทศอื่น ต่อปี", "usd", "เช่น 0.5B")] },
   { id: 5, title: "เงินในคลังและทรัพย์สิน", fields: [
-    F("cash_now", "เงินสดในคลังรัฐตอนนี้", "usd", "เช่น 30B"),
+    F("cash_now", "เงินในคลังรัฐตอนนี้ (ระบบปรับตาม GDP)", "usd", "เช่น 30B"),
     F("fx_reserves", "ทุนสำรองเงินตราต่างประเทศ", "usd", "เช่น 90B"),
     F("gold_tonnes", "ทองคำสำรอง (ตัน)", "num", "เช่น 250"),
     F("wealth_fund", "กองทุนความมั่งคั่งแห่งชาติ", "usd", "เช่น 40B"),
@@ -74,6 +77,7 @@ export const PAGES = [
     F("notes", "หมายเหตุอื่นๆ เกี่ยวกับการคลัง", "text", "อธิบายสั้นๆ")] },
 ];
 export const FIELDS = PAGES.flatMap(p => p.fields);
+const num = n => (Number.isFinite(Number(n)) ? String(+Number(n).toPrecision(12)) : "0");
 export const FIELD_KEYS = FIELDS.map(f => f.key);
 const FIELD_BY = Object.fromEntries(FIELDS.map(f => [f.key, f]));
 
@@ -108,6 +112,25 @@ async function saveExt(code, by, patch) {
   const keys = Object.keys(patch);
   if (keys.length) await q(`update econ_ext set ${keys.map(k => `${k}=?`).join(",")}, updated_at=datetime('now'), by_id=? where code=?`, [...keys.map(k => patch[k]), String(by), code]);
 }
+// ผูกตัวเลขที่ผู้เล่นรายงานเข้ากับเครื่องคำนวณเศรษฐกิจ (ภาษี โครงสร้างงบ เงินคลัง ทุนสำรอง หนี้) ภายในกรอบกันโกง
+export async function applyBinding(code) {
+  const e = await economy.loadEco(code), ext = await loadExt(code);
+  if (!e || !ext) return null;
+  const d = deriveBindings(e, ext, await economy.loadDebts(code));
+  const P = d.patch, cols = Object.keys(P), st = [];
+  if (cols.length) st.push(`update economies set ${cols.map(k => `${k}=${num(P[k])}`).join(",")} where code=${sq(code)};`);
+  for (const a of d.addDebts) st.push(`insert into econ_debts (code,kind,lender,principal,rate,purpose) values (${sq(code)},${sq(a.kind)},NULL,${num(a.principal)},${num(a.rate)},'declared');`);
+  if ("treasury" in P) {
+    const delta = P.treasury - Number(e.treasury || 0);
+    st.push(`insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,by_id,source) values (${sq(code)},'calibrate',${num(Math.abs(delta))},${num(delta)},${num(P.treasury)},'calibrate',${sq("ปรับยอดตามข้อมูล GDP/รายได้ภาษี จากที่รายงาน " + usd(ext.cash_now))},'system','system');`);
+  }
+  const stamps = [d.taxFlow && "bound_tax_at=datetime('now')", d.allocFlow && "bound_alloc_at=datetime('now')", d.stock && "bound_stock_at=datetime('now')", d.debts && "bound_debt_at=datetime('now')"].filter(Boolean);
+  if (stamps.length) st.push(`update econ_ext set ${stamps.join(",")} where code=${sq(code)};`);
+  if (d.changed) st.push(`insert into econ_log (code,kind,amount,detail) values (${sq(code)},'bind',0,${sq(d.notes.join(" | ").slice(0, 900))});`);
+  if (st.length) await q(st.join("\n"));
+  return d;
+}
+
 async function ownCurrency(uid) {
   return (await q("select code,country,name,owner_id from currencies where owner_id=? and coalesce(kind,'rp')='rp' order by created_at limit 1", [uid]))[0] || null;
 }
@@ -156,11 +179,13 @@ export function computeReport(c, e, debts, ext, world) {
     modelBalance, runwayQ, imports, resMonths, assets, variance, warns, filled, total: FIELD_KEYS.length, world };
 }
 
+export const KIND_TH = { draw: "เบิกงบ", withdraw: "ถอนเข้าคลัง", deposit: "ฝากออกจากคลัง", transfer_out: "โอนออก", transfer_in: "โอนเข้า", rp_spend: "หักจากโรล", calibrate: "ปรับยอดตามข้อมูล", credit: "ผู้ดูแลเพิ่มยอด", debit: "ผู้ดูแลหักยอด", refund: "คืนรายการ" };
 const line = (label, v) => `${label} ${v}`;
 const decl = (v, model) => v == null ? "" : ` · ผู้เล่นรายงาน **${usd(v)}**${model > 0 ? ` (${sg((v / model - 1) * 100)}% จากที่คำนวณ)` : ""}`;
 
-export function reportEmbeds(c, e, debts, ext, world) {
+export function reportEmbeds(c, e, debts, ext, world, led = { rows: [], totals: [] }) {
   const R = computeReport(c, e, debts, ext, world), x = ext || {}, m = R.m;
+  const fy = fiscalOf(e.ticks), fr = flowRates(R.revTotal), sr = flowRates(R.spendModel);
   const head = `${c.country || c.code} (${c.code})`;
   const byKind = Object.keys(economy.KIND_TH).map(k => [k, economy.debtSum(debts, d => d.kind === k)]).filter(([, v]) => v > 0);
   const wAvg = m.debt > 0 ? debts.filter(d => d.status !== "repaid").reduce((a, d) => a + d.principal * d.rate, 0) / m.debt : 0;
@@ -189,6 +214,10 @@ export function reportEmbeds(c, e, debts, ext, world) {
           x.pension_year != null && `บำเหน็จบำนาญ ${usd(x.pension_year)}`, x.subsidy_year != null && `เงินอุดหนุน ${usd(x.subsidy_year)}`, x.aid_out_year != null && `ช่วยเหลือต่างประเทศ ${usd(x.aid_out_year)}`,
           x.salary_year != null && R.revTotal > 0 && `ค่าจ้างภาครัฐเทียบรายรับ ${f1(x.salary_year / R.revTotal * 100)}%`].filter(Boolean).join("\n")
         : "ยังไม่ได้รายงาน (ใช้ /treasury fill)" },
+      { name: "จังหวะเงินตามเวลาอนิจิน", value: [
+        `1 ไตรมาสอนิจิน = ${fmtReal(ANI.quarterMs)} จริง · 1 ปีอนิจิน = ${fmtReal(ANI.yearMs)} · **ปีอนิจินที่ ${fy.year} ไตรมาส ${fy.quarter}/4** (อีก ${fy.quartersLeft} รอบจะครบปีงบประมาณ)`,
+        `รายรับเข้าคลังไตรมาสละ **${usd(fr.perQuarter)}** (≈ ${usd(fr.perRealHour)}/ชม.จริง · ${usd(fr.perAniDay)}/วันอนิจิน) · รายจ่ายออกไตรมาสละ ${usd(sr.perQuarter)} (≈ ${usd(sr.perRealHour)}/ชม.จริง)`,
+        `รอบเศรษฐกิจถัดไปในอีก ${fmtReal(msToNextQuarter())} (ภาษี รายจ่าย ดอกเบี้ย ลงคลังพร้อมกัน)`].join("\n") },
       { name: "ดุลงบประมาณ", value: `ดุลปฐมภูมิ **${usd(R.primary)}** (${sg(R.primary / R.gdp * 100)}% GDP) · ดุลรวมหลังดอกเบี้ย **${usd(R.balance)}** (${sg(R.balance / R.gdp * 100)}% GDP)\nดุลตามเครื่องคำนวณหลัก ${usd(R.modelBalance)}/ปี · ${R.balance >= 0 ? "เกินดุล" : "ขาดดุล"}` })
     .setFooter(foot()).setTimestamp();
   const e2 = new EmbedBuilder().setColor(economy.ratingOf ? COL.blue : COL.blue).setTitle(`รายงานคลัง (2/2): ฐานะคลัง หนี้ ตัวชี้วัด · ${head}`)
@@ -218,6 +247,7 @@ export function reportEmbeds(c, e, debts, ext, world) {
       { name: "การค้าและเงินทุนต่างประเทศ", value: [`ส่งออกสะสมปีนี้ ${usd(e.export_year || 0)} · นำเข้า ${usd(e.import_year || 0)} · ดุลสะสม ${usd((e.export_year || 0) - (e.import_year || 0))}`,
         (x.exports_year != null || x.imports_year != null) ? `รายงาน: ส่งออก ${usd(x.exports_year || 0)}/ปี · นำเข้า ${usd(x.imports_year || 0)}/ปี` : null,
         (x.fdi_year != null || x.remit_year != null || x.tourism_year != null) ? `FDI ${usd(x.fdi_year || 0)} · เงินโอนแรงงาน ${usd(x.remit_year || 0)} · ท่องเที่ยว ${usd(x.tourism_year || 0)}` : null].filter(Boolean).join("\n").slice(0, 1020) },
+      { name: "บัญชีเคลื่อนไหวเงินคลัง (48 ชม.จริง = 1 ปีอนิจิน)", value: (led.totals.length ? led.totals.map(r => `${KIND_TH[r.kind] || r.kind} ${usd(r.s)} (${r.n} รายการ)`).join(" · ") + "\n" : "") + (led.rows.length ? led.rows.slice(0, 5).map(r => `#${r.id} ${KIND_TH[r.kind] || r.kind} ${r.signed >= 0 ? "+" : "−"}${usd(Math.abs(r.signed))}${r.counter ? ` (${r.counter})` : ""}${r.purpose ? ` · ${String(r.purpose).slice(0, 40)}` : ""}${r.source === "rp" ? " · หักจากโรล" : ""}`).join("\n") : "ยังไม่มีรายการเคลื่อนไหว (/treasury draw · withdraw · transfer)") },
       { name: "เครดิตเรตติ้งและข้อสังเกตอัตโนมัติ", value: `เรตติ้ง **${R.rt.rating}**\n${R.warns.length ? R.warns.map(w => "⚠ " + w).join("\n") : "ไม่พบความเสี่ยงเด่นชัดของการคลัง"}`.slice(0, 1020) })
     .setFooter({ text: `ข้อมูลที่ผู้เล่นรายงานแล้ว ${R.filled}/${R.total} ช่อง${R.filled < R.total ? " · เพิ่มได้ด้วย /treasury fill (เช่น ภาษีที่เก็บได้ต่อปี) เพื่อให้รายงานละเอียดขึ้น" : ""}` });
   if (x.tax_policy_note || x.budget_plan || x.notes) e2.addFields({ name: "นโยบายและแผนที่รายงาน", value: [x.tax_policy_note && `ภาษี: ${x.tax_policy_note}`, x.budget_plan && `แผนปีหน้า: ${x.budget_plan}`, x.notes && `หมายเหตุ: ${x.notes}`].filter(Boolean).join("\n").slice(0, 1020) });
@@ -228,7 +258,7 @@ async function embedsFor(code) {
   const [c] = await q("select code,country,name,owner_id from currencies where code=? and coalesce(kind,'rp')='rp'", [code]);
   if (!c) return null;
   const e = await economy.loadEco(code); if (!e) return { c, none: true };
-  return { c, embeds: reportEmbeds(c, e, await economy.loadDebts(code), await loadExt(code), await worldStats()) };
+  return { c, embeds: reportEmbeds(c, e, await economy.loadDebts(code), await loadExt(code), await worldStats(), { rows: await ledger.recent(code, 5), totals: await ledger.yearTotals(code) }) };
 }
 
 // ================= สรุปทุกประเทศ =================
@@ -274,12 +304,15 @@ const menuButtons = (code, ext) => {
   const btns = PAGES.map(p => new ButtonBuilder().setCustomId(`tr:pg:${p.id}`).setLabel(`${p.id}. ${p.title}`.slice(0, 80)).setStyle(done(p) ? ButtonStyle.Success : ButtonStyle.Primary));
   return [row(...btns.slice(0, 5)), row(...btns.slice(5, 9))];
 };
+const clip4k = s => String(s).slice(0, 4000);
 const progressEmbed = (c, ext, note = "") => new EmbedBuilder().setColor(COL.gold).setTitle(`ข้อมูลการคลังเพิ่มเติม · ${c.code}`)
-  .setDescription(`${note ? note + "\n\n" : ""}กรอกแล้ว **${filledCount(ext)}/${FIELD_KEYS.length}** ช่อง · กรอกเฉพาะที่ทราบ ช่องไหนเว้นว่างได้ (เว้นว่าง = ไม่แก้ค่าเดิม · พิมพ์ - = ลบค่าเดิม)\nพิมพ์ตัวเลขได้หลายแบบ เช่น 250B, 1.2T, 35000000, 5พันล้าน ทุกยอดเป็นดอลลาร์ต่อปี\n\n` + PAGES.map(p => `${p.id}. ${p.title}: ${p.fields.filter(f => ext?.[f.key] != null && ext[f.key] !== "").length}/${p.fields.length}`).join("\n"))
+  .setDescription(clip4k(`${note ? note + "\n\n" : ""}กรอกแล้ว **${filledCount(ext)}/${FIELD_KEYS.length}** ช่อง · กรอกเฉพาะที่ทราบ ช่องไหนเว้นว่างได้ (เว้นว่าง = ไม่แก้ค่าเดิม · พิมพ์ - = ลบค่าเดิม)\nพิมพ์ตัวเลขได้หลายแบบ เช่น 250B, 1.2T, 35000000, 5พันล้าน ทุกยอดเป็นดอลลาร์ต่อปี\n\n` + PAGES.map(p => `${p.id}. ${p.title}: ${p.fields.filter(f => ext?.[f.key] != null && ext[f.key] !== "").length}/${p.fields.length}`).join("\n")))
   .setFooter(foot());
 export async function fillPrompt(c, uid, why) {
   const ext = await loadExt(c.code);
-  return dm(uid, { embeds: [progressEmbed(c, ext, why)], components: menuButtons(c.code, ext) }, true);
+  const comps = menuButtons(c.code, ext);
+  comps.push(row(new ButtonBuilder().setCustomId("tr:pg:5").setLabel("💰 กรอกเงินในคลังตอนนี้ (หน้า 5)").setStyle(ext?.cash_now != null ? ButtonStyle.Secondary : ButtonStyle.Success), new ButtonBuilder().setCustomId("tr:pg:1").setLabel("🧾 กรอกภาษีที่เก็บได้ต่อปี (หน้า 1)").setStyle(ext?.tax_total_year != null ? ButtonStyle.Secondary : ButtonStyle.Success)));
+  return dm(uid, { embeds: [progressEmbed(c, ext, why)], components: comps }, true);
 }
 export async function sweepPrompts({ force = false } = {}) {
   const rs = await q("select code,owner_id,country from currencies where owner_id is not null and coalesce(kind,'rp')='rp' order by code");
@@ -292,8 +325,8 @@ export async function sweepPrompts({ force = false } = {}) {
     if (!economy.hasProfile(c.code)) { ok = await economy.promptOwner(c.code, c.owner_id, "ระบบรายงานเงินในคลังอัตโนมัติต้องใช้ข้อมูลประเทศของท่าน (ประชากร GDP ภาษี ฯลฯ) กรุณาเลือกพรีเซ็ตด้านล่างเพื่อเริ่ม"); if (ok !== null) res.noProfile++; }
     else {
       const ext = await loadExt(c.code);
-      if (filledCount(ext) >= FIELD_KEYS.length * T.doneShare) { res.skipped++; continue; }
-      ok = await fillPrompt(c, c.owner_id, "ระบบรายงานเงินในคลังอัตโนมัติของ AWB เปิดให้กรอกข้อมูลการคลังละเอียดเพิ่ม เช่น **ภาษีที่เก็บได้ต่อปี** เงินเดือนข้าราชการ หนี้ ทุนสำรอง เพื่อให้รายงานคลังของประเทศท่านถูกต้องและละเอียดที่สุด"); res.noExt++;
+      if (filledCount(ext) >= FIELD_KEYS.length * T.doneShare && ext?.cash_now != null && ext?.tax_total_year != null) { res.skipped++; continue; }   // ทวงต่อจนกว่าจะกรอก "เงินในคลัง" และ "ภาษีที่เก็บได้ต่อปี"
+      ok = await fillPrompt(c, c.owner_id, "กรุณากรอก **เงินในคลังตอนนี้** และ **ภาษีที่เก็บได้ต่อปี** (กับข้อมูลอื่น เช่น เงินเดือนข้าราชการ หนี้ ทุนสำรอง) ระบบจะคำนวณแล้ว**ปรับเพิ่ม/ลด**ให้สอดคล้องกับ GDP รายได้ภาษี และผูกเข้าสูตรเศรษฐกิจของประเทศท่านโดยตรง · เวลาในโลกอนิจินเดิน 1 ปี = 2 วันจริง (1 ไตรมาส = 12 ชม.)"); res.noExt++;
     }
     if (ok) await setMeta(key, String(Date.now())); else res.failed.push(`${c.code} <@${c.owner_id}>`);
     await sleep(900);
@@ -305,12 +338,12 @@ export async function sweepPrompts({ force = false } = {}) {
 export async function tick({ force = false } = {}) {
   try {
     if ((await getMeta("treasury_on")) === "0") return { skipped: "off" };
-    const day = today();
+    const day = slotNow();                                   // รายงานทุกไตรมาสอนิจิน (12 ชั่วโมงจริง) ตามหลังรอบเศรษฐกิจ
     if (!force && (await getMeta("treasury_day")) === day) return { skipped: "done" };
     await setMeta("treasury_day", day);
     const n = Number(await getMeta("treasury_count") || 0); await setMeta("treasury_count", String(n + 1));
     const summary = await postSummary();
-    const details = n % T.detailEveryDays === 0 ? await postDetails() : 0;
+    const details = n % T.detailEveryTicks === 0 ? await postDetails() : 0;
     const prompts = await sweepPrompts();
     console.log(`[treasury] ${day}: สรุป ${summary} ข้อความ · รายงานละเอียด ${details} · ส่งแบบกรอก ${prompts.noProfile + prompts.noExt} (ส่งไม่ได้ ${prompts.failed.length})`);
     return { summary, details, prompts };
@@ -318,17 +351,73 @@ export async function tick({ force = false } = {}) {
 }
 
 // ================= คำสั่ง / ปุ่ม / ฟอร์ม =================
+const amountOpt = o => o.setName("amount").setDescription("จำนวนเงินเป็น USD เช่น 500M 2.5B 1200000 5พันล้าน").setRequired(true).setMaxLength(24);
+const codeOpt = o => o.setName("code").setDescription("รหัสสกุลเงิน (เว้นว่าง = ของท่าน · ระบุได้เฉพาะผู้ดูแล)").setMaxLength(8);
 export const commands = [
-  new SlashCommandBuilder().setName("treasury").setDescription("รายงานเงินในคลังและการคลังรัฐ คำนวณอัตโนมัติจากข้อมูลประเทศ")
+  new SlashCommandBuilder().setName("treasury").setDescription("รายงานและบัญชีเงินในคลัง: เบิก ถอน ฝาก โอน และรายงานอัตโนมัติ")
     .addSubcommand(s => s.setName("report").setDescription("ดูรายงานคลังโดยละเอียดของประเทศ")
       .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน (เว้นว่าง = ของท่าน)").setMaxLength(8)))
     .addSubcommand(s => s.setName("world").setDescription("สรุปการคลังของทุกประเทศ"))
-    .addSubcommand(s => s.setName("fill").setDescription("กรอกหรือแก้ข้อมูลการคลังเพิ่มเติม เช่น ภาษีที่เก็บได้ต่อปี"))
+    .addSubcommand(s => s.setName("fill").setDescription("กรอกหรือแก้ข้อมูลการคลัง เช่น เงินในคลัง ภาษีที่เก็บได้ต่อปี"))
     .addSubcommand(s => s.setName("mine").setDescription("ดูข้อมูลการคลังที่ท่านกรอกไว้"))
-    .addSubcommand(s => s.setName("remind").setDescription("ส่งแบบกรอกข้อมูลให้เจ้าของสกุลเงินที่ยังไม่กรอกอีกครั้งทันที (ผู้ดูแลระบบ)"))
+    .addSubcommand(s => s.setName("draw").setDescription("เบิกงบใช้จ่ายจากเงินคลัง หักทันที (เงินไม่พอจะปฏิเสธ)")
+      .addStringOption(amountOpt)
+      .addStringOption(o => o.setName("purpose").setDescription("เบิกไปทำอะไร").setRequired(true).setMaxLength(120))
+      .addStringOption(o => o.setName("category").setDescription("หมวดรายจ่าย (กระทบเศรษฐกิจต่างกัน)").addChoices(...Object.entries(ledger.CATS).map(([value, name]) => ({ name, value }))))
+      .addStringOption(codeOpt))
+    .addSubcommand(s => s.setName("withdraw").setDescription("ถอนเงินเข้าคลังจากทุนสำรองหรือกองทุนลงทุน (ทุนสำรองลดกระทบค่าเงิน)")
+      .addStringOption(amountOpt)
+      .addStringOption(o => o.setName("source").setDescription("ถอนจาก").setRequired(true).addChoices({ name: "ทุนสำรองระหว่างประเทศ", value: "reserves" }, { name: "กองทุนลงทุนโครงสร้างพื้นฐาน", value: "invest" }))
+      .addStringOption(codeOpt))
+    .addSubcommand(s => s.setName("deposit").setDescription("ฝากเงินจากคลังเข้าทุนสำรองหรือกองทุนลงทุน")
+      .addStringOption(amountOpt)
+      .addStringOption(o => o.setName("target").setDescription("ฝากเข้า").setRequired(true).addChoices({ name: "ทุนสำรองระหว่างประเทศ", value: "reserves" }, { name: "กองทุนลงทุนโครงสร้างพื้นฐาน", value: "invest" }))
+      .addStringOption(codeOpt))
+    .addSubcommand(s => s.setName("transfer").setDescription("โอนเงินคลังให้ประเทศอื่นทันที")
+      .addStringOption(o => o.setName("to").setDescription("รหัสสกุลเงินของประเทศผู้รับ").setRequired(true).setMaxLength(8))
+      .addStringOption(amountOpt)
+      .addStringOption(o => o.setName("purpose").setDescription("วัตถุประสงค์การโอน").setMaxLength(120))
+      .addStringOption(codeOpt))
+    .addSubcommand(s => s.setName("ledger").setDescription("ดูบัญชีเคลื่อนไหวเงินคลังล่าสุด")
+      .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน (เว้นว่าง = ของท่าน)").setMaxLength(8))
+      .addIntegerOption(o => o.setName("count").setDescription("จำนวนรายการ (ค่าเริ่มต้น 10)").setMinValue(1).setMaxValue(25)))
+    .addSubcommand(s => s.setName("credit").setDescription("ผู้ดูแลเพิ่มเงินเข้าคลังประเทศ (ระบุเหตุผล)")
+      .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน").setRequired(true).setMaxLength(8))
+      .addStringOption(amountOpt)
+      .addStringOption(o => o.setName("reason").setDescription("เหตุผล").setRequired(true).setMaxLength(200)))
+    .addSubcommand(s => s.setName("debit").setDescription("ผู้ดูแลหักเงินจากคลังประเทศ (ระบุเหตุผล)")
+      .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน").setRequired(true).setMaxLength(8))
+      .addStringOption(amountOpt)
+      .addStringOption(o => o.setName("reason").setDescription("เหตุผล").setRequired(true).setMaxLength(200)))
+    .addSubcommand(s => s.setName("refund").setDescription("ผู้ดูแลคืนรายการเบิก/หักจากโรล/ปรับยอด ตามเลขรายการ")
+      .addIntegerOption(o => o.setName("id").setDescription("เลขรายการในบัญชี").setRequired(true).setMinValue(1)))
+    .addSubcommand(s => s.setName("rp").setDescription("เปิด/ปิดการหักเงินคลังอัตโนมัติเมื่อโรลใช้เงิน (ผู้ดูแลระบบ)")
+      .addStringOption(o => o.setName("mode").setDescription("โหมด").setRequired(true).addChoices({ name: "เปิด", value: "on" }, { name: "ปิด", value: "off" })))
+    .addSubcommand(s => s.setName("remind").setDescription("ส่งแบบกรอกข้อมูลคลังให้เจ้าของสกุลเงินที่ยังไม่กรอกอีกครั้งทันที (ผู้ดูแลระบบ)"))
     .addSubcommand(s => s.setName("post").setDescription("โพสต์รายงานคลังลงช่องอัตโนมัติทันที (ผู้ดูแลระบบ)")
-      .addStringOption(o => o.setName("scope").setDescription("ขอบเขต (ค่าเริ่มต้น สรุปรายวัน)").addChoices({ name: "สรุปรายวัน", value: "summary" }, { name: "รายงานละเอียดทุกประเทศ", value: "details" }))),
+      .addStringOption(o => o.setName("scope").setDescription("ขอบเขต (ค่าเริ่มต้น สรุปรายไตรมาส)").addChoices({ name: "สรุปรายไตรมาส", value: "summary" }, { name: "รายงานละเอียดทุกประเทศ", value: "details" }))),
 ];
+
+// ผู้กระทำ: เจ้าของสกุลเงินใช้ได้เฉพาะของตน · ผู้ดูแลระบุ code ของประเทศใดก็ได้
+async function actor(i, say, { sign = true } = {}) {
+  const uid = i.user.id, admin = hasAdmin(i), want = (i.options.getString("code") || "").trim().toUpperCase();
+  const own = await ownCurrency(uid);
+  let c = own;
+  if (want) {
+    if (own && own.code === want) c = own;
+    else if (admin) c = (await q("select code,country,name,owner_id from currencies where upper(code)=? and coalesce(kind,'rp')='rp'", [want]))[0];
+    else { await say("ท่านใช้ได้เฉพาะเงินคลังของสกุลเงินที่ท่านเป็นเจ้าของ (การระบุประเทศอื่นสงวนไว้ให้ผู้ดูแลระบบ)"); return null; }
+  }
+  if (!c) { await say(want ? `ไม่พบสกุลเงิน RP รหัส ${want}` : "ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์"); return null; }
+  if (sign && !admin && !(await isSigned(uid))) { await say(gateText); return null; }
+  return c;
+}
+const needAmount = async (i, say, name = "amount") => {
+  const v = parseAmount(i.options.getString(name));
+  if (!Number.isFinite(v) || v <= 0) { await say("จำนวนเงินไม่ถูกต้อง ตัวอย่างที่ใช้ได้: 500M · 2.5B · 1200000 · 5พันล้าน"); return null; }
+  return v;
+};
+const opEmbed = (title, desc, color = COL.blue) => ({ embeds: [new EmbedBuilder().setColor(color).setTitle(title).setDescription(desc.slice(0, 3900)).setFooter(foot()).setTimestamp()] });
 
 export async function handle(i, say) {
   if (i.commandName !== "treasury") return false;
@@ -355,7 +444,49 @@ export async function handle(i, say) {
     if (!(await isSigned(i.user.id))) return say(gateText);
     return say({ embeds: [progressEmbed(c, ext)], components: menuButtons(c.code, ext) });
   }
-  if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
+  // ---- บัญชีเงินคลัง: ใช้ได้ทุกเจ้าของสกุลเงิน (ผู้ดูแลระบุ code ได้) ----
+  if (sub === "draw") {
+    const c = await actor(i, say); if (!c) return; const amt = await needAmount(i, say); if (amt == null) return;
+    const cat = i.options.getString("category") || "other";
+    const r = await ledger.draw(c.code, amt, i.options.getString("purpose"), cat, i.user.id);
+    if (!r.ok) return say(r.why);
+    return say(opEmbed(`เบิกงบแล้ว · ${c.code}`, `**−${usd(amt)}** · หมวด${ledger.CATS[cat]}\nวัตถุประสงค์: ${i.options.getString("purpose")}\nเงินคลังสุทธิ ${usd(r.before)} → **${usd(r.balance)}** · รายการ #${r.id}\nรายจ่ายนี้ไหลเข้าเศรษฐกิจทันที (กระตุ้นอุปสงค์${["infra", "edu", "health"].includes(cat) ? " และเพิ่มกองทุนลงทุนช่วยการเติบโต" : ""})`, COL.gold));
+  }
+  if (sub === "withdraw" || sub === "deposit") {
+    const c = await actor(i, say); if (!c) return; const amt = await needAmount(i, say); if (amt == null) return;
+    const src = i.options.getString(sub === "withdraw" ? "source" : "target");
+    const r = sub === "withdraw" ? await ledger.withdrawFrom(c.code, src, amt, i.user.id) : await ledger.depositTo(c.code, src, amt, i.user.id);
+    if (!r.ok) return say(r.why);
+    const nm = src === "invest" ? "กองทุนลงทุน" : "ทุนสำรองระหว่างประเทศ";
+    return say(opEmbed(`${sub === "withdraw" ? "ถอนเข้าคลัง" : "ฝากออกจากคลัง"} · ${c.code}`, `${sub === "withdraw" ? "จาก" : "เข้า"}${nm} **${usd(amt)}**\nเงินคลังสุทธิ ${usd(r.before)} → **${usd(r.balance)}** · รายการ #${r.id}${src === "reserves" ? "\nทุนสำรองเปลี่ยนมีผลต่อค่าเงินและเครดิตเรตติ้งในรอบเศรษฐกิจถัดไป" : ""}`));
+  }
+  if (sub === "transfer") {
+    const c = await actor(i, say); if (!c) return; const amt = await needAmount(i, say); if (amt == null) return;
+    const to = i.options.getString("to").trim().toUpperCase();
+    const r = await ledger.transfer(c.code, to, amt, i.options.getString("purpose") || "", i.user.id);
+    if (!r.ok) return say(r.why);
+    return say(opEmbed(`โอนเงินแล้ว · ${c.code} → ${to}`, `**${usd(amt)}**${i.options.getString("purpose") ? `\nวัตถุประสงค์: ${i.options.getString("purpose")}` : ""}\nเงินคลัง ${c.code} ${usd(r.from.before)} → **${usd(r.from.balance)}** · ${to} ${usd(r.to.before)} → **${usd(r.to.balance)}**\nรายการ #${r.from.id}/#${r.to.id} · แจ้งเจ้าของ ${to} แล้ว`, COL.up));
+  }
+  if (sub === "ledger") {
+    const c = await actor(i, say, { sign: false }); if (!c) return;
+    const rows = await ledger.recent(c.code, i.options.getInteger("count") || 10);
+    if (!rows.length) return say(`ยังไม่มีรายการเคลื่อนไหวของ ${c.code}`);
+    return say(opEmbed(`บัญชีเงินคลัง · ${c.code}`, rows.map(r => `**#${r.id}** ${KIND_TH[r.kind] || r.kind} ${r.signed >= 0 ? "+" : "−"}${usd(Math.abs(r.signed))} → คงเหลือ ${usd(r.balance_after || 0)}${r.counter ? ` · ${r.counter}` : ""}${r.purpose ? `\n   ${String(r.purpose).slice(0, 70)}` : ""}${r.source === "rp" ? " · หักจากโรล" : ""}${r.refunded ? " · คืนแล้ว" : ""} · ${r.created_at} UTC`).join("\n")));
+  }
+  if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
+  if (sub === "credit" || sub === "debit") {
+    const code = i.options.getString("code").trim().toUpperCase(), amt = await needAmount(i, say); if (amt == null) return;
+    const r = await ledger.adminAdjust(code, sub === "credit" ? amt : -amt, i.options.getString("reason"), i.user.id);
+    return say(r.ok ? opEmbed(`ผู้ดูแล${sub === "credit" ? "เพิ่ม" : "หัก"}เงินคลัง ${code}`, `${sub === "credit" ? "+" : "−"}${usd(amt)}\nเหตุผล: ${i.options.getString("reason")}\nเงินคลังสุทธิ ${usd(r.before)} → **${usd(r.balance)}** · รายการ #${r.id}${r.shortfall > 0 ? `\n⚠ คลังไม่พอ ขาด ${usd(r.shortfall)} ออกพันธบัตรในประเทศชดเชย` : ""}`) : r.why);
+  }
+  if (sub === "refund") {
+    const r = await ledger.refund(i.options.getInteger("id"), i.user.id);
+    return say(r.ok ? opEmbed(`คืนรายการ #${i.options.getInteger("id")} แล้ว`, `เงินคลังสุทธิ ${usd(r.before)} → **${usd(r.balance)}** (รายการคืน #${r.id})\nหมายเหตุ: ผลกระตุ้นเศรษฐกิจของรายการเดิมไม่ถูกย้อน`) : r.why);
+  }
+  if (sub === "rp") {
+    await setMeta("treasury_rp", i.options.getString("mode") === "on" ? "1" : "0");
+    return say(`การหักเงินคลังอัตโนมัติจากโรลที่ใช้เงิน: **${i.options.getString("mode") === "on" ? "เปิด" : "ปิด"}**`);
+  }
   if (sub === "remind") {
     await say("กำลังส่งแบบกรอกให้เจ้าของสกุลเงินที่ยังไม่กรอกอีกครั้ง");
     const r = await sweepPrompts({ force: true });
@@ -382,7 +513,21 @@ async function pageModal(code, page, ext) {
   return modal;
 }
 
+export const onRpMessage = ledger.onRpMessage;
+
+async function rpDecide(i, id, ok) {
+  const row = await ledger.getPending(id);
+  if (!row) return i.reply({ content: "ไม่พบรายการนี้", ...eph });
+  if (i.user.id !== row.user_id && !hasAdmin(i)) return i.reply({ content: "ปุ่มนี้สำหรับเจ้าของรายการเท่านั้น", ...eph });
+  if (!ok) { const r = await ledger.cancelPending(row, i.user.id); return r.ok === false ? i.reply({ content: r.why, ...eph }) : i.update({ embeds: [ledger.pendingEmbeds.cancelled(row)], components: [] }); }
+  const r = await ledger.confirmPending(row, i.user.id);
+  if (!r.ok) return i.reply({ content: r.why, ...eph });
+  return i.update({ embeds: [ledger.pendingEmbeds.done(row, r)], components: [] });
+}
+export const sweepPending = ledger.sweepPending;
+
 export async function onButton(i, act, arg) {
+  if (act === "rpok" || act === "rpno") return rpDecide(i, Number(arg), act === "rpok");        // ยืนยัน/ยกเลิกโรลที่ใช้เงิน (ไม่ต้องตรวจสัญญา)
   const c = await ownCurrency(i.user.id);
   if (!c) return i.reply({ content: "ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์", ...eph });
   if (!(await isSigned(i.user.id))) return i.reply({ content: gateText, ...eph });
@@ -407,9 +552,11 @@ export async function onModal(i) {                                   // trm:<pag
     else if (!r.skip) patch[f.key] = r.value;
   }
   await saveExt(c.code, i.user.id, patch);
+  const bind = Object.keys(patch).length ? await applyBinding(c.code).catch(err => { console.error("treasury.bind:", err.message); return null; }) : null;
   const ext = await loadExt(c.code);
   const next = PAGES.find(x => x.id === page + 1);
-  const note = `บันทึกหน้า ${p.id} แล้ว (${Object.keys(patch).length} ช่อง)${errs.length ? `\n⚠ ช่องที่ไม่ผ่านและไม่ได้บันทึก:\n${errs.join("\n")}` : ""}${next ? `\nต่อไป: หน้า ${next.id} ${next.title}` : "\nครบทุกหน้าแล้ว ดูรายงานได้ที่ /treasury report"}`;
+  const bindNote = bind ? `${bind.notes.length ? `\n\n**ระบบคำนวณและปรับให้ตามสูตรเศรษฐกิจ:**\n${bind.notes.join("\n")}` : ""}${bind.skipped.length ? `\n⏳ ${bind.skipped.join(" · ")}` : ""}` : "";
+  const note = `บันทึกหน้า ${p.id} แล้ว (${Object.keys(patch).length} ช่อง)${errs.length ? `\n⚠ ช่องที่ไม่ผ่านและไม่ได้บันทึก:\n${errs.join("\n")}` : ""}${bindNote}${next ? `\nต่อไป: หน้า ${next.id} ${next.title}` : "\nครบทุกหน้าแล้ว ดูรายงานได้ที่ /treasury report"}`;
   console.log(`[treasury] ${i.user.tag || i.user.id} กรอกข้อมูลคลัง ${c.code} หน้า ${p.id} (${Object.keys(patch).length} ช่อง)`);
   return i.reply({ embeds: [progressEmbed(c, ext, note)], components: menuButtons(c.code, ext), ...eph });
 }

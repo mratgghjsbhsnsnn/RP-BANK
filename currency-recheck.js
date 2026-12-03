@@ -10,7 +10,7 @@
 //   - ประเมินจากปัจจัยพื้นฐานโดยไม่ยึดอัตราตั้งต้นเป็นราคาขั้นต่ำ และจำกัดแรงกระแทกต่อรอบ
 //   - ค่าเริ่มต้นคือไม่ยอมรับ: รอบที่ไม่มีหลักฐานการลงมือทำถูกย้อน 85% ประกาศที่ยังไม่ทำจริงย้อน 50%
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
-import { q, getMeta, setMeta, dm, askGemini, rowSQL, sleep, COL, foot, ADMIN, eph, fmt, sgn, TZN } from "./lib.js";
+import { q, getMeta, setMeta, dm, askGemini, rowSQL, sleep, COL, foot, ADMIN, eph, fmt, sgn, TZN, hasAdmin } from "./lib.js";
 import { RULES } from "./rules.js";
 
 const RC = RULES.recheck;
@@ -414,7 +414,7 @@ export const commands = [
 
 export async function handle(i, say) {
   if (i.commandName !== "recheck") return false;
-  if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
+  if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
   const sub = i.options.getSubcommand();
   const code = String(i.options.getString("code") || "").trim().toUpperCase();
   if (!/^[A-Z0-9]{2,8}$/.test(code)) return say("รหัสสกุลเงินไม่ถูกต้อง");
@@ -433,7 +433,7 @@ export async function handle(i, say) {
 
 // ปุ่มยืนยัน/ไม่ยืนยัน (customId = rc:ok:<id> หรือ rc:no:<id>) เฉพาะผู้ดูแลที่สั่งการตรวจเท่านั้น
 export async function onButton(i, act, arg) {
-  if (!i.memberPermissions?.has(ADMIN)) return i.reply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ", ...eph }).catch(() => {});
+  if (!hasAdmin(i)) return i.reply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ", ...eph }).catch(() => {});
   const id = Number(arg);
   await i.deferUpdate().catch(() => {});
   try {

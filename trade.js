@@ -15,7 +15,7 @@
 // ข้อจำกัดที่ยอมรับ: ไม่มีระบบใดกันการที่เจ้าของใช้ "บัญชี Discord อื่น" ได้ 100% จึงมีข้อ 7 และเครื่องมือผู้ดูแล /tradeadmin
 import { isCodeSigned } from "./contract.js";
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } from "discord.js";
-import { q, sq, dm, getMeta, COL, foot, fmt, pct, sgn, unix, ADMIN, E } from "./lib.js";
+import { q, sq, dm, getMeta, COL, foot, fmt, pct, sgn, unix, ADMIN, E, hasAdmin } from "./lib.js";
 
 const num = (k, d) => (Number(E[k]) > 0 ? Number(E[k]) : d);
 export const CFG = {
@@ -351,7 +351,7 @@ export async function auditAfterRun(run, changes) {
 
 // ---------- เครื่องมือผู้ดูแล ----------
 async function adminHandle(i, sub, say) {
-  if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
+  if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
   if (sub === "flags") {
     const rs = await q("select * from trade_flags where status='open' order by id desc limit 12");
     if (!rs.length) return say("ไม่มีความผิดปกติที่รอตรวจสอบ");

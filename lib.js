@@ -1,11 +1,34 @@
 // ตัวช่วยที่ใช้ร่วมกันระหว่าง index.js และโมดูลอื่น (ฐานข้อมูล D1 กราฟ AI และการคำนวณอัตรา)
-import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, PermissionFlagsBits } from "discord.js";
+import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, PermissionFlagsBits, ChannelType } from "discord.js";
 import { RULES } from "./rules.js";
 
 export const ctx = { bot: null };   // index.js กำหนดค่า ctx.bot เมื่อสร้างบอทแล้ว
 
 const E = process.env;
 const ADMIN = PermissionFlagsBits.Administrator;
+
+// ---------- สิทธิ์ผู้ดูแลระบบ (กลาง) ----------
+// ผ่านถ้าเข้าข้อใดข้อหนึ่ง: 1) มีสิทธิ์ Administrator ใน Discord  2) เป็นผู้สร้าง/เจ้าของ/ทีมของแอปบอท (ดึงจาก Discord อัตโนมัติ + BOT_OWNER_ID)
+// 3) อยู่ในรายชื่อ ADMIN_USER_IDS  4) มียศใน ADMIN_ROLE_IDS  5) เป็นเจ้าของเซิร์ฟเวอร์ที่ใช้คำสั่ง
+const idSet = v => new Set(String(v || "").split(/[\s,;]+/).filter(x => /^\d{17,20}$/.test(x)));
+const ADMIN_USER_IDS = idSet(process.env.ADMIN_USER_IDS), ADMIN_ROLE_IDS = idSet(process.env.ADMIN_ROLE_IDS);
+const botOwners = new Set([String(process.env.BOT_OWNER_ID || "1366502576006365206")]);
+const appOwners = new Set();                                    // ผู้สร้าง/ทีมของแอปที่ Discord แจ้ง (เติมตอนบอทพร้อมใช้งาน)
+const addBotOwners = ids => { for (const id of ids || []) if (id) appOwners.add(String(id)); };
+const isBotOwner = uid => botOwners.has(String(uid || "")) || appOwners.has(String(uid || ""));
+function adminWhy(i) {
+  const uid = String(i?.user?.id || i?.member?.user?.id || "");
+  if (i?.memberPermissions?.has?.(ADMIN)) return "discord_admin";
+  if (isBotOwner(uid)) return "bot_owner";
+  if (ADMIN_USER_IDS.has(uid)) return "admin_user_env";
+  if (i?.guild?.ownerId && String(i.guild.ownerId) === uid) return "guild_owner";
+  const rs = i?.member?.roles;
+  const ids = Array.isArray(rs) ? rs : rs?.cache ? [...rs.cache.keys()] : [];
+  if (ids.some(r => ADMIN_ROLE_IDS.has(String(r)))) return "admin_role_env";
+  return null;
+}
+const hasAdmin = i => !!adminWhy(i);
+const permConfig = () => ({ botOwnerEnv: !!process.env.BOT_OWNER_ID, appOwners: [...appOwners], adminUsers: ADMIN_USER_IDS.size, adminRoles: ADMIN_ROLE_IDS.size });
 const eph = { flags: MessageFlags.Ephemeral };
 const FX = "https://api.frankfurter.dev/v2";
 const TZN = E.TZ_NAME || "Asia/Bangkok";
@@ -842,13 +865,46 @@ function rowSQL(runId, c, d) {
 }
 
 
-async function dm(uid, payload, force = false) {
-  try {
-    if (!force && (await getMeta("dm:" + uid)) === "0") return false;
-    await (await ctx.bot.users.fetch(uid)).send(payload);
-    return true;
-  } catch { return false; }
+// ---------- ส่งข้อความส่วนตัว: DM ก่อน ถ้าส่งไม่ได้ (ผู้ใช้ปิด DM) ใช้ "ช่องส่วนตัว" ในเซิร์ฟเวอร์หลักแทน ----------
+// ช่องส่วนตัว: เห็นได้เฉพาะผู้ใช้คนนั้น (และผู้ดูแล) · ผู้ใช้พิมพ์ไม่ได้ ใช้คำสั่งไม่ได้ มีแต่บอทโพสต์ · ผู้ใช้โต้ตอบด้วยการกดปุ่มแทน
+const inboxName = s => String(s || "").toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+async function inboxChannel(uid) {
+  const gid = E.GUILD_ID; if (!gid || !ctx.bot) return null;
+  const g = await ctx.bot.guilds.fetch(gid).catch(() => null); if (!g) return null;
+  const member = await g.members.fetch(uid).catch(() => null); if (!member) return null;     // ต้องเป็นสมาชิกของเซิร์ฟเวอร์หลัก
+  const key = "inbox:" + uid, cid = await getMeta(key);
+  if (cid) { const ch = await g.channels.fetch(cid).catch(() => null); if (ch) return ch; }
+  const V = PermissionFlagsBits, me = ctx.bot.user.id;
+  let cat = null; const catId = await getMeta("inbox_cat");
+  if (catId) cat = await g.channels.fetch(catId).catch(() => null);
+  if (!cat) {
+    cat = await g.channels.create({ name: "📨 กล่องแจ้งเตือนส่วนตัว", type: ChannelType.GuildCategory, permissionOverwrites: [
+      { id: g.id, deny: [V.ViewChannel] },
+      { id: me, allow: [V.ViewChannel, V.SendMessages, V.ManageChannels, V.ReadMessageHistory, V.EmbedLinks, V.ManageMessages] }] });
+    await setMeta("inbox_cat", cat.id);
+  }
+  const ch = await g.channels.create({ name: `กล่อง-${inboxName(member.displayName) || uid}`.slice(0, 90), type: ChannelType.GuildText, parent: cat.id,
+    topic: "กล่องแจ้งเตือนส่วนตัวของท่าน (ใช้แทน DM) · เห็นได้เฉพาะท่านและผู้ดูแล · พิมพ์ไม่ได้ ให้กดปุ่มที่บอทส่งมา",
+    permissionOverwrites: [
+      { id: g.id, deny: [V.ViewChannel] },
+      { id: String(uid), allow: [V.ViewChannel, V.ReadMessageHistory], deny: [V.SendMessages, V.SendMessagesInThreads, V.CreatePublicThreads, V.CreatePrivateThreads, V.AddReactions, V.UseApplicationCommands] },
+      { id: me, allow: [V.ViewChannel, V.SendMessages, V.EmbedLinks, V.ReadMessageHistory, V.ManageMessages, V.AddReactions] }] });
+  await setMeta(key, ch.id);
+  return ch;
 }
+async function sendPrivate(uid, payload, force = false) {
+  try {
+    if (!force && (await getMeta("dm:" + uid)) === "0") return { ok: false, optedOut: true };
+    const message = await (await ctx.bot.users.fetch(uid)).send(payload);
+    return { ok: true, via: "dm", message };
+  } catch { /* ส่ง DM ไม่ได้ → ช่องส่วนตัว */ }
+  try {
+    const ch = await inboxChannel(uid); if (!ch) return { ok: false };
+    const message = await ch.send({ ...payload, content: payload.content ? `<@${uid}> ${payload.content}` : `<@${uid}>`, allowedMentions: { users: [String(uid)] } });
+    return { ok: true, via: "inbox", message, channelId: ch.id };
+  } catch (e) { console.error("inbox:", e.message); return { ok: false }; }
+}
+async function dm(uid, payload, force = false) { return (await sendPrivate(uid, payload, force)).ok; }
 async function announce(payload) {
   try {
     const id = await getMeta("announce");
@@ -858,4 +914,4 @@ async function announce(payload) {
   } catch (e) { console.error("announce:", e.message); return false; }
 }
 
-export { applyUnverifiedBudget, unverifiedUsage, d1, d1Report, liteMode, dropMeta, REGION, regionFactor, REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce };
+export { sendPrivate, inboxChannel, hasAdmin, adminWhy, addBotOwners, isBotOwner, permConfig, applyUnverifiedBudget, unverifiedUsage, d1, d1Report, liteMode, dropMeta, REGION, regionFactor, REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce };

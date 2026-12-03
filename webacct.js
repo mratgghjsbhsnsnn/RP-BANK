@@ -4,7 +4,7 @@
 //  - /web register (แอดมิน) ออกรหัสลงทะเบียนให้สมาชิกคนอื่น · /web remove (แอดมิน) ลบบัญชีเว็บ
 import { SlashCommandBuilder } from "discord.js";
 import crypto from "node:crypto";
-import { q, sq, ADMIN } from "./lib.js";
+import { q, sq, ADMIN, hasAdmin } from "./lib.js";
 
 const ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const sha = s => crypto.createHash("sha256").update(s).digest("hex");
@@ -33,7 +33,7 @@ const guide = (code, uid) => `**รหัสเชื่อมบัญชีเ
 
 export async function handle(i, say) {
   if (i.commandName !== "web") return false;
-  const sub = i.options.getSubcommand(), me = i.user.id, isAdm = !!i.memberPermissions?.has(ADMIN);
+  const sub = i.options.getSubcommand(), me = i.user.id, isAdm = hasAdmin(i);
   if (sub === "link") return say(guide(await issue(me, isAdm, me), me));
   if (sub === "status") {
     const [a] = await q("select is_admin,disabled,created_at,last_login from web_accounts where user_id=?", [me]);

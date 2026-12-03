@@ -6,7 +6,7 @@
 //  - ส่งเป็นข้อเสนอให้เจ้าของสกุลเงินกดยอมรับเอง (หลักการเดียวกับเหตุการณ์ทั้งหมด) แล้วค่าเงินทยอยปรับเป็นเฟส
 //  - ทุก 6-8 วัน ครั้งละ 1-2 ประเทศ · ผู้ดูแลสั่งทบทวนทันทีได้ด้วย /worldbank review
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } from "discord.js";
-import { q, getMeta, setMeta, COL, foot, fmt, sgn, clamp, ADMIN } from "./lib.js";
+import { q, getMeta, setMeta, COL, foot, fmt, sgn, clamp, ADMIN, hasAdmin } from "./lib.js";
 import * as events from "./events.js";
 import { isCodeSigned } from "./contract.js";
 import { regionOf } from "./region.js";
@@ -111,7 +111,7 @@ export async function handle(i, say) {
     const st = { accepted: "มีผลแล้ว", declined: "เจ้าของปฏิเสธ", expired: "หมดเวลา", pending: "รอเจ้าของตอบรับ" };
     return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("คำแนะนำการลงทุนล่าสุดของธนาคารโลก").setDescription(rs.map(r => `<t:${Math.floor(new Date(r.created_at.replace(" ", "T") + "Z").getTime() / 1000)}:d> **${r.code}** · คะแนน ${r.score}/100 · ${st[r.status] || "-"}`).join("\n")).setFooter(foot())] });
   }
-  if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
+  if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
   if (sub === "toggle") { const on = i.options.getBoolean("on"); await setMeta("wb_on", on ? "1" : "0"); return say(on ? "เปิดการทบทวนอัตโนมัติของธนาคารโลกแล้ว" : "ปิดการทบทวนอัตโนมัติของธนาคารโลกแล้ว"); }
   await say("กำลังทบทวนพื้นฐานเศรษฐกิจของทุกประเทศ");
   const r = await runReview();

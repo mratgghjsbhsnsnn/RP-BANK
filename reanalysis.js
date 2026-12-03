@@ -11,7 +11,7 @@
 //   *) แจ้งสถานะด้วยข้อความเดียวต่อห้องที่แก้ไขซ้ำ ไม่ส่งข้อความใหม่
 //   6) เสร็จ: ปลดล็อก ลบยศ NoText เปิดระบบทั้งหมด (สำเนาข้อมูลเดิมยังเก็บไว้ ใช้ /reanalyze abort ย้อนกลับได้ระหว่างทำ หรือ /reanalyze cleanup ลบสำเนาหลังเสร็จ)
 import { SlashCommandBuilder, EmbedBuilder, ChannelType } from "discord.js";
-import { q, sq, getMeta, setMeta, dm, announce, COL, foot, ADMIN, E, ctx, sleep, askGemini, d1Report, setAiMode, aiReport } from "./lib.js";
+import { q, sq, getMeta, setMeta, dm, announce, COL, foot, ADMIN, E, ctx, sleep, askGemini, d1Report, setAiMode, aiReport, hasAdmin } from "./lib.js";
 import { RULES } from "./rules.js";
 import * as feed from "./feed.js";
 import { substantive } from "./chatfilter.js";
@@ -632,7 +632,7 @@ export async function handle(i, say) {
   await load();
   const group = i.options.getSubcommandGroup(false), sub = i.options.getSubcommand();
   if (sub === "status") return say({ embeds: [await statusEmbed()] });
-  if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ (ดูสถานะได้ด้วย /reanalyze status)");
+  if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ (ดูสถานะได้ด้วย /reanalyze status)");
 
   if (group === "exempt") {
     const ex = await getExempt();

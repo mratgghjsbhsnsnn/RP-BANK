@@ -2,7 +2,7 @@
 // Admin-only configuration; each route is maintained as one editable bot message.
 import { SlashCommandBuilder, EmbedBuilder, ChannelType } from "discord.js";
 import crypto from "node:crypto";
-import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, routeMessage, currentGuildId, withGuildContext, setDatabaseChangeHook } from "./lib.js";
+import { ctx, q, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, routeMessage, currentGuildId, withGuildContext, setDatabaseChangeHook, hasAdmin } from "./lib.js";
 import { ROUTES } from "./community.js";
 import { autoSyncAll as syncAutoRoles } from "./roles.js";
 import { checkAlerts as checkAutoAlerts } from "./admin.js";
@@ -564,7 +564,7 @@ export async function handle(i, say) {
     return say({ embeds: [baseEmbed(`ประวัติตลาด${code ? ` · ${code}` : " · ล่าสุด"}`, rs.map(x => `**${x.code}** · ${fmt(x.rate)} USD · ${dateText(x.created_at)}\n${clean(x.reason, 110)}`).join("\n\n") || "ยังไม่มีประวัติ", COL.gray)] });
   }
   if (i.commandName === "broadcast") {
-    if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบเท่านั้น");
+    if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบเท่านั้น");
     const route = i.options.getString("route"), title = clean(i.options.getString("title"), 180), message = clean(i.options.getString("message"), 1800);
     const [target] = await q("select channel_id from guild_channel_routes where guild_id=? and route_key=?", [i.guildId, route]);
     if (!target?.channel_id) return say("ยังไม่ได้ผูกช่องปลายทาง ใช้ `/channels set` ก่อน");
@@ -575,7 +575,7 @@ export async function handle(i, say) {
     return say(`เผยแพร่ประกาศไปยัง **${routeMap.get(route)?.name || route}** แล้ว <#${target.channel_id}>`);
   }
   if (i.commandName !== "auto") return false;
-  if (!i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบเท่านั้น");
+  if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบเท่านั้น");
   const sub = i.options.getSubcommand();
   if (sub === "global") {
     const on = i.options.getBoolean("enabled");

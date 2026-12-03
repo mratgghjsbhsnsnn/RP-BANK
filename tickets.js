@@ -8,7 +8,7 @@ import {
   EmbedBuilder,
   PermissionFlagsBits,
 } from "discord.js";
-import { ctx, E, q, getMeta, setMeta, COL, foot, eph } from "./lib.js";
+import { ctx, E, q, getMeta, setMeta, COL, foot, eph, hasAdmin } from "./lib.js";
 
 const TICKET_COOLDOWN_SECONDS = Math.max(15, Number(E.TICKET_COOLDOWN_SECONDS) || 60);
 const ACCESS_ALLOW = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles, PermissionFlagsBits.EmbedLinks]
@@ -203,7 +203,7 @@ async function closeTicket(i, id) {
 
   const canManage = i.memberPermissions?.has(PermissionFlagsBits.ManageChannels)
     || i.memberPermissions?.has(PermissionFlagsBits.ManageMessages)
-    || i.memberPermissions?.has(PermissionFlagsBits.Administrator);
+    || hasAdmin(i);
   if (ticket.user_id !== i.user.id && !canManage) {
     return i.editReply({ content: "เฉพาะผู้เปิด Ticket หรือผู้ดูแลที่มีสิทธิ์จัดการช่องเท่านั้นที่ปิด Ticket นี้ได้" });
   }

@@ -4,7 +4,7 @@
 //  - ภูมิภาคเดียวกันรับผลเต็ม · ข้ามภูมิภาคผลทางอ้อมลดลง (ตัวคูณ REGION.cross ปรับได้ด้วย /region cross) · ยังไม่เลือกใช้ตัวคูณ REGION.unset
 //  - เหตุการณ์ระดับหลายประเทศเลือกประเทศจากภูมิภาคเดียวกัน เหตุการณ์ระดับโลกรับผลเต็มในภูมิภาคต้นเหตุ และลดลงในภูมิภาคอื่น
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, StringSelectMenuBuilder } from "discord.js";
-import { q, getMeta, setMeta, dm, COL, foot, ADMIN, REGION, sleep, clamp } from "./lib.js";
+import { q, getMeta, setMeta, dm, COL, foot, ADMIN, REGION, sleep, clamp, hasAdmin } from "./lib.js";
 
 const eph = { flags: 64 };
 const CHANGE_DAYS = 14;                                 // เจ้าของเปลี่ยนภูมิภาคเองได้ไม่เกินหนึ่งครั้งต่อกี่วัน (ผู้ดูแลระบบเปลี่ยนให้ได้เสมอ)
@@ -152,7 +152,7 @@ export async function handle(i, say) {
   if (i.commandName !== "region") return false;
   const sub = i.options.getSubcommand();
   const adminOnly = ["create", "rename", "delete", "assign", "unassign", "broadcast", "pending", "cross"];
-  if (adminOnly.includes(sub) && !i.memberPermissions?.has(ADMIN)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
+  if (adminOnly.includes(sub) && !hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
 
   if (sub === "pick") {
     if (!regionNames.size) return say("ผู้ดูแลระบบยังไม่ได้สร้างภูมิภาค");

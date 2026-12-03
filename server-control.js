@@ -1,6 +1,6 @@
 // การจัดการเซิร์ฟเวอร์ที่ติดตั้งบอท: เจ้าของบอทเท่านั้นที่ดู/บล็อก/ปลดบล็อกได้
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
-import { q, E, ctx, COL, foot } from "./lib.js";
+import { q, E, ctx, COL, foot, isBotOwner } from "./lib.js";
 import { localizeCommandJSON } from "./command-locales.js";
 
 export const BOT_OWNER_ID = String(E.BOT_OWNER_ID || "1366502576006365206");
@@ -46,7 +46,7 @@ export function commandJSON() {
   return localizeCommandJSON(command.toJSON());
 }
 
-export const isBotOwnerId = userId => String(userId || "") === BOT_OWNER_ID;
+export const isBotOwnerId = userId => String(userId || "") === BOT_OWNER_ID || isBotOwner(userId);   // + ผู้สร้าง/ทีมของแอปที่ Discord แจ้ง
 
 export function guildInteractionDecision(guildId, userId, commandName, policy) {
   const isControlCommand = commandName === "serveradmin";
