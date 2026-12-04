@@ -12,6 +12,7 @@ import { queueSync } from "./roles.js";
 import { E, q, sq, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, MAX_REACT_MSGS, SUP, OPP, norm, unix, clamp, sleep,
   askGemini, rowSQL, announce, histPts, lineURL, donutURL, hasAdmin } from "./lib.js";
 import { RULES as BANK_RULES } from "./rules.js";
+import { normalizeCurrencyCode, isValidCurrencyCode, currencyCodeConflictText } from "./currency-codes.js";
 
 const UNION_MAX = Number(E.UNION_MAX) || 3, MEMBER_MAX = Number(E.UNION_MEMBER_MAX) || 30;
 const PASS = 0.35;                     // สัดส่วนที่การเคลื่อนไหวของสกุลเงินสมาชิกส่งผ่านถึงสกุลเงินรวม
@@ -327,14 +328,18 @@ export async function handle(i, say, deps) {
   const grp = i.options.getSubcommandGroup(false), sub = i.options.getSubcommand(), uid = i.user.id;
 
   if (sub === "create") {
-    const code = i.options.getString("code").toUpperCase();
-    if (!/^[A-Z]{3}$/.test(code) || ["USD", "XAU"].includes(code)) return say("รหัสสกุลเงินต้องเป็นอักษรภาษาอังกฤษ 3 ตัว และไม่สามารถใช้รหัส USD หรือ XAU ได้");
+    const code = normalizeCurrencyCode(i.options.getString("code"));
+    if (!isValidCurrencyCode(code) || ["USD", "XAU"].includes(code)) return say("รหัสสกุลเงินต้องเป็นอักษรภาษาอังกฤษ 3 ตัว และไม่สามารถใช้รหัส USD หรือ XAU ได้");
     const [cnt] = await q("select count(*) as n from currencies where owner_id=? and kind='union'", [uid]);
     if (cnt.n >= UNION_MAX) return say(`ท่านสร้างสกุลเงินรวมครบ ${UNION_MAX} สกุลแล้ว`);
-    const [pend] = await q("select code from contracts where user_id=? and status='pending' and payload is not null", [uid]);
-    if (pend) return say(`ท่านมีสัญญารอการยอมรับสำหรับสกุลเงิน ${pend.code} อยู่แล้ว กรุณาตรวจสอบข้อความส่วนตัว`);
-    const [d1] = await q("select code from currencies where code=?", [code]), [d2] = await q("select code from contracts where code=? and status='pending' and payload is not null", [code]);
-    if (d1 || d2) return say("รหัสสกุลเงินนี้ถูกใช้งานแล้วหรือมีผู้ยื่นคำขออยู่");
+    const [pend] = await q(`select code from contracts where user_id=? and status='pending' and payload is not null
+      and (expires_at is null or expires_at>datetime('now')) order by id desc limit 1`, [uid]);
+    if (pend) return say(`ท่านมีคำขอเปิดสกุลเงิน ${pend.code} ที่ยังรอการยอมรับอยู่ กรุณาตรวจสอบข้อความส่วนตัว หรือใช้ /terms`);
+    const [d1] = await q("select code,name,country,owner_id,kind from currencies where upper(code)=? limit 1", [code]);
+    if (d1) return say(currencyCodeConflictText(code, d1));
+    const [d2] = await q(`select id from contracts where upper(code)=? and status='pending' and payload is not null
+      and (expires_at is null or expires_at>datetime('now')) order by id limit 1`, [code]);
+    if (d2) return say(`รหัส ${code} มีผู้ยื่นคำขอไว้แล้ว (คำขอที่ ${d2.id}) กรุณาใช้รหัสอื่น`);
     const p = { name: i.options.getString("name"), country: i.options.getString("region"), usd: i.options.getNumber("usd"), kind: "union", utype: i.options.getString("type") || "union" };
     deps.noteMember(i.user, i.member?.displayName);
     const r = await deps.sendContract(uid, code, p);

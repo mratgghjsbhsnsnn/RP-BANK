@@ -8,6 +8,7 @@ import * as contractMod from "./contract.js";
 import * as region from "./region.js";
 import * as phases from "./phases.js";
 import { roleBlock } from "./trade.js";
+import { normalizeCurrencyCode, isValidCurrencyCode } from "./currency-codes.js";
 
 const RESERVED = new Set(["USD", "XAU"]);
 const EDITABLE = new Set(["rp", "union"]);
@@ -324,13 +325,14 @@ export async function handle(i, say, deps) {
     if (!c) return say("ไม่พบสกุลเงินที่ต้องการแก้ไข (ท่านต้องเป็นผู้สร้างสกุลเงิน หรือระบุรหัสสกุลเงินที่ท่านเป็นเจ้าของ)");
     if (!EDITABLE.has(c.k)) return say("แก้ไขได้เฉพาะสกุลเงินในโลกโรลเพลย์และสกุลเงินรวม");
     if (c.owner_id !== uid && !isAdmin) return say("เฉพาะผู้สร้างสกุลเงินหรือผู้ดูแลระบบเท่านั้นที่สามารถแก้ไขข้อมูลนี้ได้");
-    const nc = i.options.getString("new_code")?.toUpperCase(), name = i.options.getString("name")?.trim(), country = i.options.getString("country")?.trim();
+    const rawCode = i.options.getString("new_code"), nc = rawCode == null ? null : normalizeCurrencyCode(rawCode), name = i.options.getString("name")?.trim(), country = i.options.getString("country")?.trim();
     const ch = [];
-    if (nc && nc !== c.code) {
-      if (!/^[A-Z]{3}$/.test(nc) || RESERVED.has(nc)) return say("รหัสสกุลเงินต้องเป็นอักษรภาษาอังกฤษ 3 ตัว และไม่สามารถใช้รหัส USD หรือ XAU ได้");
-      const [d1] = await q("select code from currencies where code=?", [nc]);
-      const [d2] = await q("select code from contracts where code=? and status='pending' and payload is not null", [nc]);
-      if (d1 || d2) return say("รหัสสกุลเงินนี้ถูกใช้งานแล้วหรือมีผู้ยื่นคำขออยู่");
+    if (nc && nc !== normalizeCurrencyCode(c.code)) {
+      if (!isValidCurrencyCode(nc) || RESERVED.has(nc)) return say("รหัสสกุลเงินต้องเป็นอักษรภาษาอังกฤษ 3 ตัว และไม่สามารถใช้รหัส USD หรือ XAU ได้");
+      const [d1] = await q("select code from currencies where upper(code)=? limit 1", [nc]);
+      const [d2] = await q(`select code from contracts where upper(code)=? and status='pending' and payload is not null
+        and (expires_at is null or expires_at>datetime('now')) limit 1`, [nc]);
+      if (d1 || d2) return say(`รหัส ${nc} ถูกใช้งานหรือมีคำขอที่ยังไม่หมดอายุอยู่แล้ว กรุณาใช้รหัสอื่น`);
       ch.push(["code", c.code, nc]);
     }
     if (name && name !== c.name) ch.push(["name", c.name, name]);

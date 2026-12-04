@@ -729,6 +729,78 @@ export async function ensureIndexes() {
   return made;
 }
 
+async function ensureCurrencyCodeGuards() {
+  // คำขอเปิดสกุลเงินที่หมดอายุแล้วต้องไม่จองรหัสต่อไป
+  // หากมีการสร้างแถว currencies ไปแล้วแต่ขั้นตอนอื่นหยุดกลางคัน ให้คงสัญญาไว้เพื่อให้กดยอมรับซ้ำแล้วซ่อมต่อได้
+  await q(`update contracts set status='expired'
+    where status='pending' and payload is not null
+      and expires_at is not null and expires_at<=datetime('now')
+      and not exists (
+        select 1 from currencies c
+        where upper(c.code)=upper(contracts.code) and c.owner_id=contracts.user_id
+      )`).catch(e => console.warn('[schema] ไม่สามารถปิดคำขอสกุลเงินที่หมดอายุ:', e.message));
+
+  // ป้องกันรหัสซ้ำโดยไม่สนตัวพิมพ์เล็ก/ใหญ่ ทั้งสกุลเงินที่เปิดใช้งานและคำขอที่กำลังรออนุมัติ
+  // หากฐานข้อมูลเก่ามีรหัสชนกันอยู่แล้ว จะไม่ลบหรือแก้ข้อมูลอัตโนมัติ แต่จะบันทึกเตือนและใช้ Trigger ป้องกันรายการใหม่
+  try {
+    const [duplicate] = await q(`select upper(code) as code, count(*) as n from currencies
+      group by upper(code) having count(*)>1 limit 1`);
+    if (!duplicate) await q('create unique index if not exists ux_currencies_code_ci on currencies(upper(code))');
+    else console.warn(`[schema] พบ currency code ซ้ำเมื่อไม่สนตัวพิมพ์: ${duplicate.code} (${duplicate.n} แถว) — ข้าม unique index เพื่อรักษาข้อมูลเดิม`);
+  } catch (e) { console.warn('[schema] สร้างดัชนีรหัสสกุลเงินไม่สำเร็จ:', e.message); }
+
+  try {
+    const [duplicate] = await q(`select upper(code) as code, count(*) as n from contracts
+      where status='pending' and payload is not null
+      group by upper(code) having count(*)>1 limit 1`);
+    if (!duplicate) await q(`create unique index if not exists ux_contract_pending_currency_code
+      on contracts(upper(code)) where status='pending' and payload is not null`);
+    else console.warn(`[schema] พบคำขอรหัสสกุลเงินซ้ำที่ยังรออยู่: ${duplicate.code} (${duplicate.n} คำขอ) — ข้าม unique index เพื่อรักษาคำขอเดิม`);
+  } catch (e) { console.warn('[schema] สร้างดัชนีคำขอสกุลเงินไม่สำเร็จ:', e.message); }
+
+  const guards = [
+    `create trigger if not exists trg_contract_currency_code_guard
+      before insert on contracts
+      when new.status='pending' and new.payload is not null
+       and (
+         exists (select 1 from currencies c where upper(c.code)=upper(new.code))
+         or exists (select 1 from contracts k where k.status='pending' and k.payload is not null and upper(k.code)=upper(new.code))
+       )
+      begin select raise(abort, 'CURRENCY_CODE_ALREADY_RESERVED'); end`,
+    // Trigger สำรองทำงานแม้ฐานข้อมูลเก่ามีรหัสซ้ำจนสร้าง unique index ไม่ได้
+    `create trigger if not exists trg_currency_code_unique_guard
+      before insert on currencies
+      when exists (select 1 from currencies c where upper(c.code)=upper(new.code))
+      begin select raise(abort, 'CURRENCY_CODE_ALREADY_REGISTERED'); end`,
+    `create trigger if not exists trg_currency_update_unique_guard
+      before update of code on currencies
+      when upper(new.code)<>upper(old.code)
+       and exists (select 1 from currencies c where c.code<>old.code and upper(c.code)=upper(new.code))
+      begin select raise(abort, 'CURRENCY_CODE_ALREADY_REGISTERED'); end`,
+    `create trigger if not exists trg_currency_pending_code_guard
+      before insert on currencies
+      when exists (
+        select 1 from contracts k
+        where k.status='pending' and k.payload is not null
+          and upper(k.code)=upper(new.code)
+          and coalesce(k.user_id,'')<>coalesce(new.owner_id,'')
+      )
+      begin select raise(abort, 'CURRENCY_CODE_RESERVED_BY_PENDING_REQUEST'); end`,
+    `create trigger if not exists trg_currency_update_pending_code_guard
+      before update of code on currencies
+      when upper(new.code)<>upper(old.code)
+       and exists (
+         select 1 from contracts k
+         where k.status='pending' and k.payload is not null and upper(k.code)=upper(new.code)
+       )
+      begin select raise(abort, 'CURRENCY_CODE_RESERVED_BY_PENDING_REQUEST'); end`,
+  ];
+  for (const sql of guards) {
+    try { await q(sql); }
+    catch (e) { console.warn('[schema] สร้างตัวป้องกันรหัสสกุลเงินไม่สำเร็จ:', e.message); }
+  }
+}
+
 export async function ensureSchema() {
   // สร้างตารางก่อน จากนั้น migrate คอลัมน์เก่า แล้วจึงสร้าง index ที่อ้างถึงคอลัมน์นั้น
   for (const s of SCHEMA) await q(s);
@@ -749,6 +821,7 @@ export async function ensureSchema() {
     rate
   ) where initial_rate is null or initial_rate <= 0`).catch(() => {});
   await q("update contracts set created_at = coalesce(signed_at, datetime('now')) where created_at is null").catch(() => {});   // เติมค่าให้สัญญาเดิม
+  await ensureCurrencyCodeGuards();
   await q("create index if not exists ix_awb_group on awb_events(group_id)").catch(() => {});
   if ((await q("select v from meta where k='schema_idx'").catch(() => []))[0]?.v !== "2.5.0") {
     await ensureIndexes();
