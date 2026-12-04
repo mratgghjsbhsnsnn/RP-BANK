@@ -49,19 +49,21 @@ export function deriveBindings(e, ext, debts, now = Date.now()) {
   } else if (has(ext.tax_total_year)) skipped.push("ภาษี: ปรับได้ไตรมาสละครั้ง (12 ชั่วโมง)");
 
   // 2) โครงสร้างรายจ่ายที่รายงาน → สัดส่วนงบ (a_*) และระดับรายจ่ายรวม
-  const anyAllocDecl = ["edu_year", "health_year", "infra_year", "defense_year", "pension_year", "subsidy_year", "salary_year"].some(k => has(ext[k]));
+  const anyAllocDecl = ["edu_year", "health_year", "infra_year", "defense_year", "pension_year", "subsidy_year", "salary_year", "budget_total_year", "budget_capex_year"].some(k => has(ext[k]));
   if (anyAllocDecl && !allocReady) skipped.push("โครงสร้างงบ: ปรับได้ไตรมาสละครั้ง (12 ชั่วโมง)");
   if (allocReady) {
     const spendUsd = e.spend / 100 * gdp;
     const decl = { a_edu: ext.edu_year, a_health: ext.health_year, a_infra: ext.infra_year, a_def: ext.defense_year };
     const welfareFloor = (Number(ext.pension_year) || 0) + (Number(ext.subsidy_year) || 0), adminFloor = Number(ext.salary_year) || 0;
-    const anyDecl = Object.values(decl).some(has) || welfareFloor > 0 || adminFloor > 0;
+    const capexFloor = Number(ext.budget_capex_year) || 0;
+    const anyDecl = Object.values(decl).some(has) || welfareFloor > 0 || adminFloor > 0 || capexFloor > 0 || has(ext.budget_total_year);
     if (anyDecl && spendUsd > 0) {
       const cur = { a_edu: e.a_edu, a_health: e.a_health, a_infra: e.a_infra, a_def: e.a_def, a_welfare: e.a_welfare, a_admin: e.a_admin };
       const want = { ...cur };
       for (const [k, v] of Object.entries(decl)) if (has(v)) want[k] = clamp(v / spendUsd * 100, 1, 60);
       if (welfareFloor > 0) want.a_welfare = Math.max(cur.a_welfare, clamp(welfareFloor / spendUsd * 100, 1, 60));
       if (adminFloor > 0) want.a_admin = Math.max(cur.a_admin, clamp(adminFloor / spendUsd * 100, 1, 60));
+      if (capexFloor > 0) want.a_infra = Math.max(want.a_infra, clamp(capexFloor / spendUsd * 100, 1, 60));        // งบลงทุนประจำปี = ขั้นต่ำของสัดส่วนโครงสร้างพื้นฐาน
       const sum = Object.values(want).reduce((a, b) => a + b, 0), norm = Object.fromEntries(Object.entries(want).map(([k, v]) => [k, v / sum * 100]));
       const step = Object.fromEntries(Object.keys(cur).map(k => [k, cur[k] + clamp(norm[k] - cur[k], -BD.allocStepMax, BD.allocStepMax)]));
       const s2 = Object.values(step).reduce((a, b) => a + b, 0);
@@ -73,7 +75,12 @@ export function deriveBindings(e, ext, debts, now = Date.now()) {
       }
       // รายจ่ายที่รายงานรวมกันสูงกว่าระดับรายจ่ายของระบบ → ขยับรายจ่ายรวม (% GDP) ขึ้นตาม ไม่เกิน spendStepMax จุดต่อครั้ง
       const declaredTotal = ["edu_year", "health_year", "infra_year", "defense_year", "salary_year", "pension_year", "subsidy_year", "aid_out_year"].reduce((a, k) => a + (Number(ext[k]) || 0), 0);
-      if (declaredTotal > spendUsd * 1.05) {
+      if (has(ext.budget_total_year)) {
+        // งบรายจ่ายรวมประจำปีที่รายงาน = ระดับรายจ่ายรัฐ (% GDP) ของเครื่องคำนวณ (ขยับได้ทั้งขึ้นและลง ไม่เกิน spendStepMax จุดต่อครั้ง)
+        const target = clamp(ext.budget_total_year / gdp * 100, EC.spendMin, EC.spendMax), d = clamp(target - e.spend, -BD.spendStepMax, BD.spendStepMax);
+        if (Math.abs(d) >= 0.05) { patch.spend = +(e.spend + d).toFixed(3); notes.push(`งบรายจ่ายรวมประจำปี ${usdS(ext.budget_total_year)} ⇒ ระดับรายจ่ายรัฐเป้าหมาย ${target.toFixed(1)}% GDP · ปรับ ${e.spend.toFixed(1)}% → **${patch.spend.toFixed(1)}%**${Math.abs(target - patch.spend) > 0.1 ? ` (ขยับได้ไม่เกิน ${BD.spendStepMax} จุดต่อครั้ง)` : ""}`); }
+        else notes.push(`งบรายจ่ายรวมประจำปี ${usdS(ext.budget_total_year)} สอดคล้องกับรายจ่ายของระบบ (${e.spend.toFixed(1)}% GDP) อยู่แล้ว`);
+      } else if (declaredTotal > spendUsd * 1.05) {
         const target = clamp(declaredTotal / gdp * 100, EC.spendMin, EC.spendMax), d = clamp(target - e.spend, 0, BD.spendStepMax);
         if (d >= 0.05) { patch.spend = +(e.spend + d).toFixed(3); notes.push(`รายจ่ายที่รายงานรวม ${usdS(declaredTotal)}/ปี สูงกว่าระดับรายจ่ายของระบบ ⇒ ปรับรายจ่ายรวม ${e.spend.toFixed(1)}% → **${patch.spend.toFixed(1)}%** GDP`); }
       }

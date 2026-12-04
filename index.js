@@ -1327,7 +1327,9 @@ bot.on(Events.InteractionCreate, async i => {
 cron.schedule("0 * * * *", G(ensureDaily), { timezone: TZN });           // วิเคราะห์ทุกต้นชั่วโมง
 setInterval(G(events.tick), 10 * 60e3);                                   // สุ่มเหตุการณ์ตามแผน (รัฐ/หลายประเทศ/ทุกประเทศ) ตรวจทุก 10 นาที
 setInterval(G(phases.tick), 60e3);
-setInterval(G(treasury.sweepPending), 60e3);                                    // โรลที่ใช้เงินแล้วไม่กดยืนยันภายในเวลาที่กำหนด = ไม่เกิด ไม่มีผล
+setInterval(G(treasury.sweepPending), 60e3);
+setTimeout(G(() => treasury.promptTick()), 45e3);                              // ส่งแบบกรอกเงินในคลัง/ภาษี/งบประมาณประจำปี ให้ผู้ที่ยังไม่กรอก ทันทีหลังบอทเริ่มทำงาน
+setInterval(G(() => treasury.promptTick()), 3600e3);                            // แล้วทวงซ้ำเป็นระยะ (แต่ละคนไม่เกิน 1 ครั้งต่อ 3 วัน)                                    // โรลที่ใช้เงินแล้วไม่กดยืนยันภายในเวลาที่กำหนด = ไม่เกิด ไม่มีผล
 setInterval(G(region.loadRegions), 10 * 60e3);
 cron.schedule("2 0,12 * * *", G(() => economy.tick()), { timezone: TZN });          // 1 ไตรมาสอนิจิน = 12 ชั่วโมงจริง (1 ปีอนิจิน = 2 วัน)
 cron.schedule("12 0,12 * * *", G(() => treasury.tick()), { timezone: TZN });        // v5.4 รายงานเงินในคลังอัตโนมัติ (หลังรอบเศรษฐกิจรายวัน)        // เศรษฐกิจประเทศ: 1 วัน = 1 ไตรมาส (สูตรล้วน ไม่เรียก AI)
