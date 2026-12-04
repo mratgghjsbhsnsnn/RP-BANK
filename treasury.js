@@ -126,7 +126,10 @@ export function parseField(f, raw) {
 
 // ================= ฐานข้อมูล =================
 const loadExt = async code => (await q("select * from econ_ext where code=?", [code]))[0] || null;
-const filledCount = ext => ext ? FIELD_KEYS.filter(k => ext[k] != null && ext[k] !== "").length : 0;
+const has_ = (ext, k) => ext && ext[k] != null && String(ext[k]).trim() !== "";
+const NUM_KEYS = FIELDS.filter(f => f.type !== "text").map(f => f.key), NOTE_KEYS = FIELDS.filter(f => f.type === "text").map(f => f.key);
+const filledCount = ext => ext ? NUM_KEYS.filter(k => has_(ext, k)).length : 0;          // เฉพาะช่องตัวเลข (หมายเหตุนับแยก)
+const notesCount = ext => ext ? NOTE_KEYS.filter(k => has_(ext, k)).length : 0;
 async function saveExt(code, by, patch) {
   await q("insert or ignore into econ_ext (code) values (?)", [code]);
   const keys = Object.keys(patch);
@@ -196,7 +199,7 @@ export function computeReport(c, e, debts, ext, world) {
   if (x.rate_vat != null && x.rate_corp != null && x.tax_total_year == null) warns.push("ระบุอัตราภาษีแล้วแต่ยังไม่ระบุยอดภาษีที่เก็บได้ต่อปี");
   const filled = filledCount(ext);
   return { m, rt, gdp, pop, quarter, taxModel, spendModel, taxYtd, tariffYtd, tariffAnn, taxAnn, customsAnn, otherRev, revTotal, interestAnn, alloc, primary, balance,
-    modelBalance, runwayQ, imports, resMonths, assets, variance, warns, filled, total: FIELD_KEYS.length, world };
+    modelBalance, runwayQ, imports, resMonths, assets, variance, warns, filled, total: NUM_KEYS.length, notesFilled: notesCount(ext), notesTotal: NOTE_KEYS.length, world };
 }
 
 export const KIND_TH = { draw: "เบิกงบ", withdraw: "ถอนเข้าคลัง", deposit: "ฝากออกจากคลัง", transfer_out: "โอนออก", transfer_in: "โอนเข้า", rp_spend: "หักจากโรล", calibrate: "ปรับยอดตามข้อมูล", credit: "ผู้ดูแลเพิ่มยอด", debit: "ผู้ดูแลหักยอด", refund: "คืนรายการ" };
@@ -290,7 +293,7 @@ export function reportEmbeds(c, e, debts, ext, world, led = { rows: [], totals: 
         (x.fdi_year != null || x.remit_year != null || x.tourism_year != null) ? `FDI ${usd(x.fdi_year || 0)} · เงินโอนแรงงาน ${usd(x.remit_year || 0)} · ท่องเที่ยว ${usd(x.tourism_year || 0)}` : null].filter(Boolean).join("\n").slice(0, 1020) },
       { name: "บัญชีเคลื่อนไหวเงินคลัง (48 ชม.จริง = 1 ปีอนิจิน)", value: (led.totals.length ? led.totals.map(r => `${KIND_TH[r.kind] || r.kind} ${usd(r.s)} (${r.n} รายการ)`).join(" · ") + "\n" : "") + (led.rows.length ? led.rows.slice(0, 5).map(r => `#${r.id} ${KIND_TH[r.kind] || r.kind} ${r.signed >= 0 ? "+" : "−"}${usd(Math.abs(r.signed))}${r.counter ? ` (${r.counter})` : ""}${r.purpose ? ` · ${String(r.purpose).slice(0, 40)}` : ""}${r.source === "rp" ? " · หักจากโรล" : ""}`).join("\n") : "ยังไม่มีรายการเคลื่อนไหว (/treasury draw · withdraw · transfer)") },
       { name: "เครดิตเรตติ้งและข้อสังเกตอัตโนมัติ", value: `เรตติ้ง **${R.rt.rating}**\n${R.warns.length ? R.warns.map(w => "⚠ " + w).join("\n") : "ไม่พบความเสี่ยงเด่นชัดของการคลัง"}`.slice(0, 1020) })
-    .setFooter({ text: `ข้อมูลที่ผู้เล่นรายงานแล้ว ${R.filled}/${R.total} ช่อง${R.filled < R.total ? " · เพิ่มได้ด้วย /treasury fill (เช่น ภาษีที่เก็บได้ต่อปี) เพื่อให้รายงานละเอียดขึ้น" : ""}` });
+    .setFooter({ text: `ผู้เล่นรายงานแล้ว: ตัวเลข ${R.filled}/${R.total} ช่อง · หมายเหตุ ${R.notesFilled}/${R.notesTotal} ช่อง${R.filled < R.total ? " · เพิ่มได้ด้วย /treasury fill (เช่น ภาษีที่เก็บได้ต่อปี)" : ""}` });
   const nts = noteLines(x);
   if (nts.length) e2.addFields({ name: `หมายเหตุประกอบ (${nts.length} รายการ · ดูครบที่ /treasury notes)`, value: nts.slice(0, 6).map(n => `• ${n.title}: ${n.text.slice(0, 110)}`).join("\n").slice(0, 1020) });
   return [e1, e2];
@@ -351,46 +354,74 @@ const menuButtons = (code, ext) => {
 };
 const clip4k = s => String(s).slice(0, 4000);
 const progressEmbed = (c, ext, note = "") => new EmbedBuilder().setColor(COL.gold).setTitle(`ข้อมูลการคลังเพิ่มเติม · ${c.code}`)
-  .setDescription(clip4k(`${note ? note + "\n\n" : ""}กรอกแล้ว **${filledCount(ext)}/${FIELD_KEYS.length}** ช่อง · กรอกเฉพาะที่ทราบ ช่องไหนเว้นว่างได้ (เว้นว่าง = ไม่แก้ค่าเดิม · พิมพ์ - = ลบค่าเดิม)\nพิมพ์ตัวเลขได้หลายแบบ เช่น 250B, 1.2T, 35000000, 5พันล้าน ทุกยอดเป็นดอลลาร์ต่อปี\n\n` + PAGES.map(p => `${p.id}. ${p.title}: ${p.fields.filter(f => ext?.[f.key] != null && ext[f.key] !== "").length}/${p.fields.length}`).join("\n")))
+  .setDescription(clip4k(`${note ? note + "\n\n" : ""}**ตัวเลข ${filledCount(ext)}/${NUM_KEYS.length} ช่อง** · **หมายเหตุ ${notesCount(ext)}/${NOTE_KEYS.length} ช่อง** (นับแยกกัน)\nกรอกเฉพาะที่ทราบ ช่องไหนเว้นว่างได้ (เว้นว่าง = ไม่แก้ค่าเดิม · พิมพ์ - = ลบค่าเดิม) · พิมพ์ตัวเลขได้หลายแบบ เช่น 250B, 1.2T, 35000000, 5พันล้าน ทุกยอดเป็นดอลลาร์ต่อปี\n\n` + PAGES.map(p => { const nf = p.fields.filter(f => f.type !== "text"), tf = p.fields.filter(f => f.type === "text"); return `${p.id}. ${p.title}: ${nf.length ? `ตัวเลข ${nf.filter(f => has_(ext, f.key)).length}/${nf.length}` : ""}${nf.length && tf.length ? " · " : ""}${tf.length ? `หมายเหตุ ${tf.filter(f => has_(ext, f.key)).length}/${tf.length}` : ""}`; }).join("\n")))
   .setFooter(foot());
 export async function fillPrompt(c, uid, why) {
   const ext = await loadExt(c.code);
   const comps = menuButtons(c.code, ext);
   const quick = (key, label) => new ButtonBuilder().setCustomId(`tr:qk:${pageOf(key)}`).setLabel(`${label} (หน้า ${pageOf(key)})`).setStyle(ext?.[key] != null ? ButtonStyle.Secondary : ButtonStyle.Success);
-  comps.push(row(quick("cash_now", "💰 กรอกเงินในคลังตอนนี้"), quick("tax_total_year", "🧾 กรอกภาษีที่เก็บได้ต่อปี"), quick("budget_total_year", "📅 กรอกงบประมาณประจำปี")));
+  comps.push(row(quick("tax_total_year", "🧾 กรอกภาษีที่เก็บได้ต่อปี"), quick("budget_total_year", "📅 กรอกงบประมาณประจำปี")));     // เงินในคลังอยู่ในข้อความแยก (moneyPrompt)
   return sendPrivate(uid, { embeds: [progressEmbed(c, ext, why)], components: comps }, true);        // DM → ถ้าไม่ได้ ช่องส่วนตัว
 }
-const PROMPT_VER = "3";         // เปลี่ยนเลขนี้เมื่อแบบกรอกเปลี่ยนมาก → ส่งซ้ำให้ทุกคนที่ยังกรอกไม่ครบอีกหนึ่งรอบ
+// ---------- ข้อความ "กรอกเงินในคลัง" แยกเดี่ยว (คนละข้อความกับแบบกรอกข้อมูลละเอียด) ----------
+export async function moneyPayload(c, why) {
+  const ext = await loadExt(c.code), e = await economy.loadEco(c.code);
+  const emb = new EmbedBuilder().setColor(COL.gold).setTitle(`💰 กรอกเงินในคลัง · ${c.code}`)
+    .setDescription([why || "ระบบรายงานเงินในคลังต้องการยอดเงินในคลังของประเทศท่านตอนนี้",
+      e ? `ระบบบันทึกเงินคลังสุทธิของท่านไว้ **${usd(e.treasury || 0)}** (GDP ${usd(e.gdp)})` : null,
+      "ยอดที่ท่านรายงานจะถูกคำนวณแล้ว **ปรับเพิ่ม/ลด** ให้สอดคล้องกับ GDP และรายได้ภาษี ก่อนนำไปใช้จริงในเศรษฐกิจ",
+      "กรอกได้: เงินในคลังตอนนี้ · ทุนสำรองเงินตราต่างประเทศ · ทองคำสำรอง · กองทุนความมั่งคั่ง · หมายเหตุ (เว้นว่างช่องที่ไม่ทราบได้)",
+      ext?.cash_now != null ? `ท่านเคยรายงานเงินในคลังไว้ ${usd(ext.cash_now)} (กรอกใหม่ได้ ปีอนิจินละครั้ง = 2 วันจริง)` : "ท่านยังไม่เคยรายงานเงินในคลัง"].filter(Boolean).join("\n"))
+    .setFooter(foot());
+  return { embeds: [emb], components: [row(new ButtonBuilder().setCustomId("tr:cash").setLabel("💰 กรอกเงินในคลัง").setStyle(ButtonStyle.Success))] };
+}
+export const moneyPrompt = async (c, uid, why) => sendPrivate(uid, await moneyPayload(c, why), true);
+
+const PROMPT_VER = "4";         // เปลี่ยนเลขนี้เมื่อแบบกรอกเปลี่ยนมาก → ส่งซ้ำให้ทุกคนที่ยังกรอกไม่ครบอีกหนึ่งรอบ
+const detailDone = ext => filledCount(ext) >= NUM_KEYS.length * T.doneShare && has_(ext, "tax_total_year") && has_(ext, "budget_total_year");
 export async function sweepPrompts({ force = false } = {}) {
-  const res = { owners: 0, noProfile: 0, noExt: 0, sentDm: 0, sentInbox: 0, failed: [], skipped: 0, complete: 0, forced: false };
+  const res = { owners: 0, noProfile: 0, sentMoney: 0, noExt: 0, sentDm: 0, sentInbox: 0, failed: [], skipped: 0, complete: 0, forced: false };
+  const count = s => { if (s?.ok) { if (s.via === "inbox") res.sentInbox++; else res.sentDm++; return true; } return false; };
   try {
-    if ((await getMeta("treasury_prompt_ver")) !== PROMPT_VER) { force = true; res.forced = true; }   // แบบกรอกใหม่ (หมายเหตุ + งบประมาณประจำปี) ส่งให้ทุกคนที่ยังไม่ครบ
+    if ((await getMeta("treasury_prompt_ver")) !== PROMPT_VER) { force = true; res.forced = true; }   // แบบใหม่: ส่งข้อความกรอกเงินในคลังแยกให้ทุกคนที่ยังไม่กรอก
     const rs = await q("select code,owner_id,country from currencies where owner_id is not null and owner_id!='' and coalesce(kind,'rp')='rp' order by code");
     await economy.loadProfiled(true);
     res.owners = rs.length;
+    const due = async key => force || Date.now() - Number(await getMeta(key) || 0) >= T.promptEveryDays * 86400e3;
     for (const c of rs) {
       try {
-        const key = `trp:${c.code}`, last = Number(await getMeta(key) || 0);
-        if (!force && Date.now() - last < T.promptEveryDays * 86400e3) { res.skipped++; continue; }
-        let sent = null;
+        let did = false;
         if (!economy.hasProfile(c.code)) {
-          const ok = await economy.promptOwner(c.code, c.owner_id, "ระบบรายงานเงินในคลังอัตโนมัติต้องใช้ข้อมูลประเทศของท่าน (ประชากร GDP ภาษี ฯลฯ) กรุณาเลือกพรีเซ็ตด้านล่างเพื่อเริ่ม แล้วกรอกเงินในคลังและงบประมาณประจำปีต่อ");
-          sent = { ok }; res.noProfile++;
+          if (await due(`trp:${c.code}`)) {
+            const ok = await economy.promptOwner(c.code, c.owner_id, "ระบบรายงานเงินในคลังอัตโนมัติต้องใช้ข้อมูลประเทศของท่าน (ประชากร GDP ภาษี ฯลฯ) กรุณาเลือกพรีเซ็ตด้านล่างเพื่อเริ่ม จากนั้นระบบจะส่งข้อความให้กรอกเงินในคลังต่อ");
+            res.noProfile++; did = true;
+            if (ok) await setMeta(`trp:${c.code}`, String(Date.now())); else res.failed.push(`${c.code} <@${c.owner_id}>`);
+            await sleep(900);
+          }
         } else {
           const ext = await loadExt(c.code);
-          if (filledCount(ext) >= FIELD_KEYS.length * T.doneShare && ext?.cash_now != null && ext?.tax_total_year != null && ext?.budget_total_year != null) { res.complete++; continue; }   // ทวงต่อจนกว่าจะกรอก เงินในคลัง ภาษีที่เก็บได้ต่อปี และงบประมาณประจำปี
-          sent = await fillPrompt(c, c.owner_id, "กรุณากรอก **เงินในคลังตอนนี้** · **ภาษีที่เก็บได้ต่อปี** · **งบประมาณประจำปี** (และข้อมูลอื่น พร้อมช่อง **หมายเหตุ** ทุกหมวด) ระบบจะคำนวณแล้ว**ปรับเพิ่ม/ลด**ให้สอดคล้องกับ GDP รายได้ภาษี และผูกเข้าสูตรเศรษฐกิจของประเทศท่านโดยตรง · เวลาในโลกอนิจินเดิน 1 ปี = 2 วันจริง (1 ไตรมาส = 12 ชม.)");
-          res.noExt++;
+          // ข้อความที่ 1: กรอกเงินในคลัง (แยกเดี่ยว)
+          if (!has_(ext, "cash_now") && await due(`trc:${c.code}`)) {
+            const s = await moneyPrompt(c, c.owner_id, "กรุณากรอก **เงินในคลังตอนนี้** ของประเทศท่าน (ข้อความนี้แยกจากแบบกรอกข้อมูลละเอียด)");
+            res.sentMoney++; did = true;
+            if (count(s)) await setMeta(`trc:${c.code}`, String(Date.now())); else res.failed.push(`${c.code} <@${c.owner_id}>`);
+            await sleep(900);
+          }
+          // ข้อความที่ 2: แบบกรอกข้อมูลการคลังละเอียด (คนละข้อความ)
+          if (!detailDone(ext) && await due(`trp:${c.code}`)) {
+            const s = await fillPrompt(c, c.owner_id, "กรอก **ภาษีที่เก็บได้ต่อปี** · **งบประมาณประจำปี** และข้อมูลการคลังอื่นๆ (ทุกหมวดมีช่อง **หมายเหตุ** แยกจากตัวเลข) ระบบจะผูกเข้าสูตรเศรษฐกิจของประเทศท่านโดยตรง · เวลาในโลกอนิจินเดิน 1 ปี = 2 วันจริง (1 ไตรมาส = 12 ชม.)");
+            res.noExt++; did = true;
+            if (count(s)) await setMeta(`trp:${c.code}`, String(Date.now())); else res.failed.push(`${c.code} <@${c.owner_id}>`);
+            await sleep(900);
+          }
+          if (!did) { if (has_(ext, "cash_now") && detailDone(ext)) res.complete++; else res.skipped++; }
         }
-        if (sent?.ok) { await setMeta(key, String(Date.now())); if (sent.via === "inbox") res.sentInbox++; else res.sentDm++; }
-        else res.failed.push(`${c.code} <@${c.owner_id}>`);
       } catch (err) { res.failed.push(`${c.code} (${String(err.message).slice(0, 60)})`); }
-      await sleep(900);
     }
     if (res.forced) await setMeta("treasury_prompt_ver", PROMPT_VER);
   } catch (err) { res.error = err.message; console.error("treasury.sweepPrompts:", err.message); }
   await setMeta("treasury_prompt_last", JSON.stringify({ at: Date.now(), ...res, failed: res.failed.slice(0, 20) })).catch(() => {});
-  console.log(`[treasury] ส่งแบบกรอก: เจ้าของ ${res.owners} · ยังไม่ตั้งค่าประเทศ ${res.noProfile} · ข้อมูลคลังไม่ครบ ${res.noExt} · DM ${res.sentDm} · ช่องส่วนตัว ${res.sentInbox} · ส่งไม่ได้ ${res.failed.length} · ข้าม ${res.skipped + res.complete}`);
+  console.log(`[treasury] ส่งแบบกรอก: เจ้าของ ${res.owners} · ยังไม่ตั้งค่าประเทศ ${res.noProfile} · ข้อความกรอกเงินในคลัง ${res.sentMoney} · แบบละเอียด ${res.noExt} · DM ${res.sentDm} · ช่องส่วนตัว ${res.sentInbox} · ส่งไม่ได้ ${res.failed.length} · ข้าม ${res.skipped + res.complete}`);
   return res;
 }
 // ตัวตั้งเวลาแยกต่างหาก (ไม่ขึ้นกับการโพสต์รายงาน): หลังบอทเริ่มทำงานไม่นาน และทุกชั่วโมง · แต่ละคนถูกทวงซ้ำไม่เกิน promptEveryDays
@@ -427,6 +458,7 @@ export const commands = [
       .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน (เว้นว่าง = ของท่าน)").setMaxLength(8)))
     .addSubcommand(s => s.setName("world").setDescription("สรุปการคลังของทุกประเทศ"))
     .addSubcommand(s => s.setName("fill").setDescription("กรอกหรือแก้ข้อมูลการคลัง เช่น เงินในคลัง ภาษีที่เก็บได้ต่อปี"))
+    .addSubcommand(s => s.setName("money").setDescription("กรอกเงินในคลังตอนนี้ (แยกจากแบบกรอกข้อมูลละเอียด)"))
     .addSubcommand(s => s.setName("mine").setDescription("ดูข้อมูลการคลังที่ท่านกรอกไว้"))
     .addSubcommand(s => s.setName("draw").setDescription("เบิกงบใช้จ่ายจากเงินคลัง หักทันที (เงินไม่พอจะปฏิเสธ)")
       .addStringOption(amountOpt)
@@ -502,6 +534,12 @@ export async function handle(i, say) {
     return say({ embeds: r.embeds });
   }
   if (sub === "world") { const embs = await summaryEmbeds(); return embs.length ? say({ embeds: embs.slice(0, 3) }) : say("ยังไม่มีประเทศที่ตั้งค่าข้อมูลเศรษฐกิจ"); }
+  if (sub === "money") {
+    const c = await ownCurrency(i.user.id);
+    if (!c) return say("ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์");
+    if (!(await economy.loadEco(c.code))) return say(`${c.code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ ใช้ /economy setup ก่อน`);
+    return say(await moneyPayload(c));
+  }
   if (sub === "fill" || sub === "mine") {
     const c = await ownCurrency(i.user.id);
     if (!c) return say("ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์");
@@ -584,7 +622,7 @@ export async function handle(i, say) {
         `ช่องโพสต์รายงาน: treasury ${chT ? `<#${chT}>` : "ยังไม่ได้ตั้ง"} · ถ้าไม่ตั้งจะใช้ economy ${chE ? `<#${chE}>` : "ยังไม่ได้ตั้ง"}${!chT && !chE ? "\n⚠ ยังไม่ได้ตั้งช่องใดเลย รายงานจะไม่ถูกโพสต์ (ตั้งด้วย /autochannel)" : ""}`].join("\n"))
       .addFields(
         { name: "เจ้าของสกุลเงินที่ต้องส่งแบบกรอก", value: `เจ้าของทั้งหมด ${rs.length} · ยังไม่ตั้งค่าประเทศ ${noProf} · ยังไม่กรอกเงินในคลัง ${noCash} · ยังไม่กรอกภาษีที่เก็บได้ต่อปี ${noTax} · ยังไม่กรอกงบประจำปี ${noBud}` },
-        { name: "การส่งแบบกรอกครั้งล่าสุด", value: lastSweep ? `${ago(lastSweep.at)}${lastSweep.forced ? " (ส่งซ้ำรอบแบบกรอกใหม่)" : ""}\nส่ง DM ${lastSweep.sentDm} · ช่องส่วนตัว ${lastSweep.sentInbox} · ส่งไม่ได้ ${lastSweep.failed?.length || 0} · ข้าม (ยังไม่ถึงเวลาทวงซ้ำ ทุก ${T.promptEveryDays} วัน) ${lastSweep.skipped} · กรอกครบแล้ว ${lastSweep.complete}${lastSweep.failed?.length ? `\nส่งไม่ได้: ${lastSweep.failed.join(" · ")}`.slice(0, 600) : ""}${lastSweep.error ? `\n⚠ ผิดพลาด: ${lastSweep.error}` : ""}` : "ยังไม่เคยส่ง (ระบบจะเริ่มส่งหลังบอทเริ่มทำงานราว 1 นาที และทุกชั่วโมง) · สั่งส่งทันทีด้วย /treasury remind" },
+        { name: "การส่งแบบกรอกครั้งล่าสุด", value: lastSweep ? `${ago(lastSweep.at)}${lastSweep.forced ? " (ส่งซ้ำรอบแบบกรอกใหม่)" : ""}\nข้อความกรอกเงินในคลัง ${lastSweep.sentMoney ?? 0} · แบบละเอียด ${lastSweep.noExt ?? 0} · ส่ง DM ${lastSweep.sentDm} · ช่องส่วนตัว ${lastSweep.sentInbox} · ส่งไม่ได้ ${lastSweep.failed?.length || 0} · ข้าม (ยังไม่ถึงเวลาทวงซ้ำ ทุก ${T.promptEveryDays} วัน) ${lastSweep.skipped} · กรอกครบแล้ว ${lastSweep.complete}${lastSweep.failed?.length ? `\nส่งไม่ได้: ${lastSweep.failed.join(" · ")}`.slice(0, 600) : ""}${lastSweep.error ? `\n⚠ ผิดพลาด: ${lastSweep.error}` : ""}` : "ยังไม่เคยส่ง (ระบบจะเริ่มส่งหลังบอทเริ่มทำงานราว 1 นาที และทุกชั่วโมง) · สั่งส่งทันทีด้วย /treasury remind" },
         { name: "รอบรายงานล่าสุด", value: lastTick ? `${ago(lastTick.at)} · สรุป ${lastTick.summary ?? "-"} ข้อความ · รายงานละเอียด ${lastTick.details ?? "-"}${lastTick.summaryError || lastTick.detailError || lastTick.error || lastTick.promptError ? `\n⚠ ผิดพลาด: ${[lastTick.summaryError, lastTick.detailError, lastTick.error, lastTick.promptError].filter(Boolean).join(" | ")}`.slice(0, 500) : ""}` : "ยังไม่เคยรัน" },
         { name: "สิทธิ์ของบอท (สำหรับช่องส่วนตัวแทน DM)", value: `จัดการช่อง: ${me?.permissions?.has?.(PermissionFlagsBits.ManageChannels) ? "มี ✅" : "ไม่มี ❌"} · จัดการสิทธิ์/ยศ: ${me?.permissions?.has?.(PermissionFlagsBits.ManageRoles) ? "มี ✅" : "ไม่มี ❌"}` })
       .setFooter(foot());
@@ -593,7 +631,7 @@ export async function handle(i, say) {
   if (sub === "remind") {
     await say("กำลังส่งแบบกรอกให้เจ้าของสกุลเงินที่ยังไม่กรอกอีกครั้ง");
     const r = await sweepPrompts({ force: true });
-    return i.followUp({ content: `ส่งแล้ว: เจ้าของทั้งหมด ${r.owners} · ยังไม่ตั้งค่าประเทศ ${r.noProfile} · ยังกรอกข้อมูลคลังไม่ครบ ${r.noExt} · ทาง DM ${r.sentDm} · ทางช่องส่วนตัว ${r.sentInbox} · กรอกครบแล้ว (ไม่ส่ง) ${r.complete}${r.failed.length ? `\nส่งไม่ได้ (ไม่ได้เป็นสมาชิกเซิร์ฟเวอร์หรือบอทสร้างช่องไม่ได้ · ให้ใช้ /treasury fill เอง): ${r.failed.join(" · ")}`.slice(0, 1500) : ""}`, ...eph });
+    return i.followUp({ content: `ส่งแล้ว: เจ้าของทั้งหมด ${r.owners} · ยังไม่ตั้งค่าประเทศ ${r.noProfile} · ข้อความกรอกเงินในคลัง ${r.sentMoney} · แบบกรอกละเอียด ${r.noExt} · ทาง DM ${r.sentDm} · ทางช่องส่วนตัว ${r.sentInbox} · กรอกครบแล้ว (ไม่ส่ง) ${r.complete}${r.failed.length ? `\nส่งไม่ได้ (ไม่ได้เป็นสมาชิกเซิร์ฟเวอร์หรือบอทสร้างช่องไม่ได้ · ให้ใช้ /treasury fill เอง): ${r.failed.join(" · ")}`.slice(0, 1500) : ""}`, ...eph });
   }
   if (sub === "post") {
     await say("กำลังโพสต์รายงานลงช่องอัตโนมัติ (ตั้งช่องด้วย /autochannel หัวข้อ treasury · ถ้าไม่ตั้งจะส่งไปช่อง economy)");
@@ -604,9 +642,9 @@ export async function handle(i, say) {
   return say("ไม่รู้จักคำสั่งนี้");
 }
 
-async function pageModal(code, page, ext) {
+async function pageModal(code, page, ext, standalone = false) {
   const p = PAGES.find(x => x.id === page); if (!p) return null;
-  const modal = new ModalBuilder().setCustomId(`trm:${p.id}`).setTitle(`คลัง ${p.id}/${PAGES.length}: ${p.title}`.slice(0, 45));
+  const modal = new ModalBuilder().setCustomId(`trm:${standalone ? "c" : ""}${p.id}`).setTitle((standalone ? "กรอกเงินในคลัง" : `คลัง ${p.id}/${PAGES.length}: ${p.title}`).slice(0, 45));
   for (const f of p.fields) {
     const ti = new TextInputBuilder().setCustomId(f.key).setLabel(f.label.slice(0, 45)).setStyle(f.type === "text" ? TextInputStyle.Paragraph : TextInputStyle.Short)
       .setRequired(false).setMaxLength(f.type === "text" ? 500 : 24).setPlaceholder(f.ph.slice(0, 100));
@@ -634,6 +672,10 @@ export async function onButton(i, act, arg) {
   const c = await ownCurrency(i.user.id);
   if (!c) return i.reply({ content: "ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์", ...eph });
   if (!(await isSigned(i.user.id))) return i.reply({ content: gateText, ...eph });
+  if (act === "cash") {                                              // ข้อความกรอกเงินในคลัง (แยกเดี่ยว) → ฟอร์มเงินในคลังโดยตรง
+    const modal = await pageModal(c.code, pageOf("cash_now"), await loadExt(c.code), true);
+    return i.showModal(modal);
+  }
   if (act === "pg" || act === "qk") {                               // pg = ปุ่มเมนูหน้า · qk = ปุ่มลัด (รหัสแยกกันเพราะ Discord ห้ามซ้ำในข้อความเดียว)
     const modal = await pageModal(c.code, Number(arg), await loadExt(c.code));
     if (!modal) return i.reply({ content: "ไม่พบหน้าฟอร์มนี้", ...eph });
@@ -643,8 +685,8 @@ export async function onButton(i, act, arg) {
   return false;
 }
 
-export async function onModal(i) {                                   // trm:<page>
-  const page = Number(i.customId.split(":")[1]), p = PAGES.find(x => x.id === page);
+export async function onModal(i) {                                   // trm:<page> · trm:c<page> = ฟอร์มกรอกเงินในคลังแยกเดี่ยว
+  const raw = i.customId.split(":")[1], standalone = raw.startsWith("c"), page = Number(raw.replace(/^c/, "")), p = PAGES.find(x => x.id === page);
   const c = await ownCurrency(i.user.id);
   if (!p || !c) return i.reply({ content: "ไม่พบฟอร์มหรือสกุลเงินของท่าน", ...eph });
   const patch = {}, errs = [];
@@ -660,6 +702,11 @@ export async function onModal(i) {                                   // trm:<pag
   const next = PAGES.find(x => x.id === page + 1);
   const bindNote = bind ? `${bind.notes.length ? `\n\n**ระบบคำนวณและปรับให้ตามสูตรเศรษฐกิจ:**\n${bind.notes.join("\n")}` : ""}${bind.skipped.length ? `\n⏳ ${bind.skipped.join(" · ")}` : ""}` : "";
   const note = `บันทึกหน้า ${p.id} แล้ว (${Object.keys(patch).length} ช่อง)${errs.length ? `\n⚠ ช่องที่ไม่ผ่านและไม่ได้บันทึก:\n${errs.join("\n")}` : ""}${bindNote}${next ? `\nต่อไป: หน้า ${next.id} ${next.title}` : "\nครบทุกหน้าแล้ว ดูรายงานได้ที่ /treasury report"}`;
-  console.log(`[treasury] ${i.user.tag || i.user.id} กรอกข้อมูลคลัง ${c.code} หน้า ${p.id} (${Object.keys(patch).length} ช่อง)`);
+  console.log(`[treasury] ${i.user.tag || i.user.id} กรอก${standalone ? "เงินในคลัง" : "ข้อมูลคลัง"} ${c.code} หน้า ${p.id} (${Object.keys(patch).length} ช่อง)`);
+  if (standalone) {                                                  // ตอบสั้นๆ เฉพาะเรื่องเงินในคลัง ไม่ปนรายการแบบละเอียด
+    const money = new EmbedBuilder().setColor(COL.up).setTitle(`💰 บันทึกเงินในคลังแล้ว · ${c.code}`)
+      .setDescription(clip4k(`บันทึก ${Object.keys(patch).length} ช่อง${errs.length ? `\n⚠ ช่องที่ไม่ผ่านและไม่ได้บันทึก:\n${errs.join("\n")}` : ""}${bindNote || ""}\n\nข้อมูลการคลังอื่นๆ (ภาษีที่เก็บได้ต่อปี งบประมาณประจำปี ฯลฯ) กรอกต่อได้ที่ /treasury fill`)).setFooter(foot());
+    return i.reply({ embeds: [money], ...eph });
+  }
   return i.reply({ embeds: [progressEmbed(c, ext, note)], components: menuButtons(c.code, ext), ...eph });
 }

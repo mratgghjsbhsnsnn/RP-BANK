@@ -897,14 +897,48 @@ async function sendPrivate(uid, payload, force = false) {
     if (!force && (await getMeta("dm:" + uid)) === "0") return { ok: false, optedOut: true };
     const message = await (await ctx.bot.users.fetch(uid)).send(payload);
     return { ok: true, via: "dm", message };
-  } catch { /* ส่ง DM ไม่ได้ → ช่องส่วนตัว */ }
+  } catch (e) {
+    // สร้างช่องส่วนตัวเฉพาะกรณีผู้ใช้ปิดรับ DM จริง (Discord รหัส 50007) · ข้อผิดพลาดอื่น (เช่น ข้อความผิดรูปแบบ) ไม่สร้างช่อง
+    if (!(e?.code === 50007 || /Cannot send messages to this user/i.test(e?.message || ""))) { console.error("ส่ง DM ไม่สำเร็จ (ไม่ใช่กรณีปิดรับ DM จึงไม่สร้างช่อง):", e?.message); return { ok: false, error: e?.message }; }
+  }
   try {
     const ch = await inboxChannel(uid); if (!ch) return { ok: false };
     const message = await ch.send({ ...payload, content: payload.content ? `<@${uid}> ${payload.content}` : `<@${uid}>`, allowedMentions: { users: [String(uid)] } });
+    await setMeta("inbox_ts:" + uid, String(Date.now()));
     return { ok: true, via: "inbox", message, channelId: ch.id };
   } catch (e) { console.error("inbox:", e.message); return { ok: false }; }
 }
 async function dm(uid, payload, force = false) { return (await sendPrivate(uid, payload, force)).ok; }
+
+// ลบช่องส่วนตัวที่บอทสร้างอัตโนมัติ: (1) ครั้งแรกหลังอัปเดต ล้างทุกช่องที่เคยสร้างไว้ (ส่วนใหญ่สร้างเกินจำเป็น) ยกเว้นช่องที่มีคำถามรอยืนยัน
+// (2) หลังจากนั้นลบช่องที่ไม่ได้ใช้เกิน INBOX_TTL_HOURS (ค่าเริ่มต้น 24 ชม.) และไม่มีคำถามรอยืนยัน · ลบหมวดเมื่อว่าง · สร้างใหม่ได้เสมอเมื่อมีผู้ปิด DM จริง
+const INBOX_TTL_H = Number(process.env.INBOX_TTL_HOURS || 24);
+async function cleanupInboxes() {
+  const res = { deleted: 0, kept: 0 };
+  const gid = E.GUILD_ID; if (!gid || !ctx.bot) return res;
+  const g = await ctx.bot.guilds.fetch(gid).catch(() => null); if (!g) return res;
+  const purgeDone = (await getMeta("inbox_purge")) === "1";
+  const rows = await q("select k,v from meta where k like 'inbox:%' and v!=''");
+  for (const r of rows) {
+    const uid = r.k.slice("inbox:".length), cid = r.v;
+    const pend = (await q("select 1 as x from treasury_pending where status='pending' and prompt_channel_id=? limit 1", [cid]).catch(() => []))[0];
+    if (pend) { res.kept++; continue; }
+    const ts = Number(await getMeta("inbox_ts:" + uid) || 0);
+    if (purgeDone && Date.now() - ts < INBOX_TTL_H * 3600e3) { res.kept++; continue; }
+    const ch = await g.channels.fetch(cid).catch(() => null);
+    if (ch) await ch.delete("ลบกล่องแจ้งเตือนส่วนตัวอัตโนมัติ (ไม่จำเป็น/หมดอายุ)").catch(e => console.error("ลบช่องไม่สำเร็จ:", e.message));
+    await setMeta(r.k, ""); res.deleted++;
+  }
+  if (!purgeDone) await setMeta("inbox_purge", "1");
+  const catId = await getMeta("inbox_cat");
+  if (catId && res.deleted) {
+    const all = await g.channels.fetch().catch(() => null);
+    const cat = await g.channels.fetch(catId).catch(() => null);
+    if (cat && all && !all.some(c => c.parentId === catId)) { await cat.delete("หมวดกล่องแจ้งเตือนว่าง").catch(() => {}); await setMeta("inbox_cat", ""); }
+  }
+  if (res.deleted) console.log(`[inbox] ลบช่องส่วนตัวอัตโนมัติ ${res.deleted} ช่อง (คงไว้ ${res.kept})`);
+  return res;
+}
 async function announce(payload) {
   try {
     const id = await getMeta("announce");
@@ -914,4 +948,4 @@ async function announce(payload) {
   } catch (e) { console.error("announce:", e.message); return false; }
 }
 
-export { sendPrivate, inboxChannel, hasAdmin, adminWhy, addBotOwners, isBotOwner, permConfig, applyUnverifiedBudget, unverifiedUsage, d1, d1Report, liteMode, dropMeta, REGION, regionFactor, REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce };
+export { cleanupInboxes, sendPrivate, inboxChannel, hasAdmin, adminWhy, addBotOwners, isBotOwner, permConfig, applyUnverifiedBudget, unverifiedUsage, d1, d1Report, liteMode, dropMeta, REGION, regionFactor, REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce };

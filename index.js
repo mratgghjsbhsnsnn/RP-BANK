@@ -3,7 +3,7 @@ import crypto from "crypto";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
-import { applyUnverifiedBudget, unverifiedUsage, REAL_MULT, stricterReal, promptPanel, explainFields, fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce, hasAdmin, addBotOwners, permConfig } from "./lib.js";
+import { applyUnverifiedBudget, unverifiedUsage, REAL_MULT, stricterReal, promptPanel, explainFields, fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce, hasAdmin, addBotOwners, permConfig, cleanupInboxes } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { filterInput, rebuild } from "./chatfilter.js";
 import { assessRemedies, applyRemedies } from "./remedy.js";
@@ -1328,6 +1328,8 @@ cron.schedule("0 * * * *", G(ensureDaily), { timezone: TZN });           // ว�
 setInterval(G(events.tick), 10 * 60e3);                                   // สุ่มเหตุการณ์ตามแผน (รัฐ/หลายประเทศ/ทุกประเทศ) ตรวจทุก 10 นาที
 setInterval(G(phases.tick), 60e3);
 setInterval(G(treasury.sweepPending), 60e3);
+setTimeout(G(() => cleanupInboxes()), 20e3);                                // ลบช่องส่วนตัวที่บอทเคยสร้างเกินจำเป็น (ครั้งแรกหลังอัปเดต)
+setInterval(G(() => cleanupInboxes()), 10 * 60e3);                               // แล้วลบช่องที่หมดอายุทุก 10 นาที
 setTimeout(G(() => treasury.promptTick()), 45e3);                              // ส่งแบบกรอกเงินในคลัง/ภาษี/งบประมาณประจำปี ให้ผู้ที่ยังไม่กรอก ทันทีหลังบอทเริ่มทำงาน
 setInterval(G(() => treasury.promptTick()), 3600e3);                            // แล้วทวงซ้ำเป็นระยะ (แต่ละคนไม่เกิน 1 ครั้งต่อ 3 วัน)                                    // โรลที่ใช้เงินแล้วไม่กดยืนยันภายในเวลาที่กำหนด = ไม่เกิด ไม่มีผล
 setInterval(G(region.loadRegions), 10 * 60e3);
