@@ -356,7 +356,7 @@ const progressEmbed = (c, ext, note = "") => new EmbedBuilder().setColor(COL.gol
 export async function fillPrompt(c, uid, why) {
   const ext = await loadExt(c.code);
   const comps = menuButtons(c.code, ext);
-  const quick = (key, label) => new ButtonBuilder().setCustomId(`tr:pg:${pageOf(key)}`).setLabel(`${label} (หน้า ${pageOf(key)})`).setStyle(ext?.[key] != null ? ButtonStyle.Secondary : ButtonStyle.Success);
+  const quick = (key, label) => new ButtonBuilder().setCustomId(`tr:qk:${pageOf(key)}`).setLabel(`${label} (หน้า ${pageOf(key)})`).setStyle(ext?.[key] != null ? ButtonStyle.Secondary : ButtonStyle.Success);
   comps.push(row(quick("cash_now", "💰 กรอกเงินในคลังตอนนี้"), quick("tax_total_year", "🧾 กรอกภาษีที่เก็บได้ต่อปี"), quick("budget_total_year", "📅 กรอกงบประมาณประจำปี")));
   return sendPrivate(uid, { embeds: [progressEmbed(c, ext, why)], components: comps }, true);        // DM → ถ้าไม่ได้ ช่องส่วนตัว
 }
@@ -634,7 +634,7 @@ export async function onButton(i, act, arg) {
   const c = await ownCurrency(i.user.id);
   if (!c) return i.reply({ content: "ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์", ...eph });
   if (!(await isSigned(i.user.id))) return i.reply({ content: gateText, ...eph });
-  if (act === "pg") {
+  if (act === "pg" || act === "qk") {                               // pg = ปุ่มเมนูหน้า · qk = ปุ่มลัด (รหัสแยกกันเพราะ Discord ห้ามซ้ำในข้อความเดียว)
     const modal = await pageModal(c.code, Number(arg), await loadExt(c.code));
     if (!modal) return i.reply({ content: "ไม่พบหน้าฟอร์มนี้", ...eph });
     return i.showModal(modal);
