@@ -42,6 +42,7 @@ import * as perms from "./perms.js";
 import * as treasury from "./treasury.js";
 import * as bw from "./bubblewatch.js";              // v5.2 ฟองสบู่ลับสนิท: สอบ 20+ · เปราะบาง 40–50 · ราคาสูงเกิน 50 เริ่มมีแวว/60 แตกทันที · ลดค่าเงินลับ
 import { isRegisteredSubcommand, commandHandlerOutcome, findUnroutedCommands } from "./command-routing.js";
+import { externalSupport, exceptionalMoveAllowed } from "./rp-analysis.js";
 import { REGION, d1Report, liteMode, loadAiModels } from "./lib.js";
 import { RULES } from "./rules.js";
 import { localizeCommandJSON } from "./command-locales.js";
@@ -126,7 +127,7 @@ async function flush() {
       for (let k = 0; k < rs.length; k += 16) {
         const part = rs.slice(k, k + 16);
         // trg_events_msg_id_dedupe ทำให้การส่งซ้ำหลัง timeout ไม่สร้างข้อความซ้ำ
-        await q(`insert or ignore into events (channel,author,content,author_id,msg_id,ref_id) values ${part.map(() => "(?,?,?,?,?,?)").join(",")}`, part.flat());
+        await q(`insert or ignore into events (channel,author,content,author_id,msg_id,ref_id,channel_id) values ${part.map(() => "(?,?,?,?,?,?,?)").join(",")}`, part.flat());
       }
     } catch (e) {
       console.error("flush events:", e?.stack || e);
@@ -207,17 +208,19 @@ const fx = s => `${s.countries.length} ประเทศ${s.countries.length ? 
 async function evFloor(maxId) { const f = Number(await getMeta("ev_floor")) || 0; return f > maxId ? 0 : f; }   // ทุกข้อความที่ id ไม่เกินค่านี้วิเคราะห์ครบแล้ว: ไม่ต้องสแกนซ้ำ (กิน D1 น้อยลงมาก)
 async function collect(run, reps) {
   // โหมดวิเคราะห์ย้อนหลัง: ข้อความของรอบนี้ส่งมาในหน่วยความจำ (ไม่เขียนลง D1 เพื่อประหยัดโควตา)
-  const ev = run.mem ? run.mem.events : await q("select author,author_id,channel,content,msg_id,ref_id,created_at from events where analyzed=0 and id>? and id<=? order by id", [await evFloor(run.to_id), run.to_id]);
-  const idx = new Map(), per = {}, items = [], info = new Map();
+  const ev = run.mem ? run.mem.events : await q("select author,author_id,channel,channel_id,content,msg_id,ref_id,created_at from events where analyzed=0 and id>? and id<=? order by id", [await evFloor(run.to_id), run.to_id]);
+  const idx = new Map(), items = [], info = new Map(), messageRefs = [];
   let n = 0, notes = 0, sys = 0;
   for (const e of ev) {
     if (e.author === "AWB EVENT") { sys++; continue; }       // เหตุการณ์ที่ปรับอัตราไปแล้วไม่ถูกนำมาวิเคราะห์เป็นข่าวซ้ำ (กันการนับซ้ำจนค่าเงินตกต่อ)
-    const tag = tagOf(e.author_id, reps), key = e.author_id || e.author;
-    per[key] = (per[key] || 0) + 1;
-    if (per[key] > (tag ? 60 : 30)) continue;
+    const tag = tagOf(e.author_id, reps);
     n++;
     if (e.channel === "บันทึกสถานการณ์") notes++;
-    if (e.msg_id) { idx.set(e.msg_id, n); info.set(e.msg_id, { n, author_id: e.author_id }); }
+    if (e.msg_id) {
+      idx.set(e.msg_id, n);
+      info.set(e.msg_id, { n, author_id: e.author_id });
+      if (e.channel_id) messageRefs.push({ channel_id: e.channel_id, msg_id: e.msg_id });
+    }
     const re = e.ref_id && idx.has(e.ref_id) ? ` (ตอบ #${idx.get(e.ref_id)})` : "";
     items.push({ n, author: e.author, channel: e.channel, content: e.content, author_id: e.author_id, created_at: e.created_at, keepAlways: e.channel === "บันทึกสถานการณ์", text: `#${n} [${e.channel}] ${e.author}${tag}${re}: ${e.content}` });
   }
@@ -231,9 +234,10 @@ async function collect(run, reps) {
     if (!m) continue;
     const t = tally(list, m.author_id, reps, uc);
     if (!t.sup.w && !t.opp.w) continue;
-    rlItems.push({ n: m.n, text: `↳ ปฏิกิริยาต่อ #${m.n}: สนับสนุน ${fx(t.sup)} | คัดค้าน ${fx(t.opp)}` });
+    rlItems.push({ n: m.n, support: { countries: t.sup.countries, weight: t.sup.w }, opposition: { countries: t.opp.countries, weight: t.opp.w },
+      text: `↳ ปฏิกิริยาต่อ #${m.n}: สนับสนุน ${fx(t.sup)} | คัดค้าน ${fx(t.opp)}` });
   }
-  return { items, rlItems, count: { messages: ev.length, used: n, reactions: rx.length, notes, system: sys } };
+  return { items, rlItems, messageRefs, count: { messages: ev.length, used: n, reactions: rx.length, notes, system: sys } };
 }
 
 // ================= รอบการวิเคราะห์ =================
@@ -277,30 +281,50 @@ async function runPanel(issues, world, overview, onProgress = null) {
   let called = false;
   for (let k = 0; k < issues.length; k += 8) {
     const chunk = issues.slice(k, k + 8);
-    try {
-      if (onProgress) await onProgress("คณะผู้วิเคราะห์กำลังทบทวน", `กำลังพิจารณาประเด็นชุด ${Math.floor(k / 8) + 1}/${Math.ceil(issues.length / 8)} · ${chunk.length} ประเด็น`);
-      if (called) await sleep(replayStrict ? 1200 : 7000);  // ระหว่างย้อนหลังใช้จังหวะสั้นลง; การพักเมื่อชนโควตายังจัดการโดยตัวเลือก AI เอง
-      called = true;
-      const o = await askGemini(promptPanel(world, chunk.map(({ src_msgs, panel, ...r }) => r), overview), true, { deep: true });
-      for (const p of Array.isArray(o.issues) ? o.issues : []) {
-        const s = chunk.find(z => z.i === Number(p.i)); if (!s) continue;
-        const spill = (Array.isArray(p.spillover) ? p.spillover : []).filter(z => z && z.code).slice(0, 6).map(z => ({ code: String(z.code).toUpperCase(), base: Number(z.base) || 0, link: String(z.link || "").slice(0, 80) }));
-        const direct = Object.fromEntries(Object.entries(p.direct && typeof p.direct === "object" ? p.direct : {})
-          .map(([c, v]) => [String(c).toUpperCase(), { low: Number(v?.low) || 0, base: Number(v?.base) || 0, high: Number(v?.high) || 0 }])
-          .filter(([c, v]) => knownCodes.has(c) && Math.abs(v.base) > 0.001).slice(0, 12));
-        s.panel = { views: (Array.isArray(p.views) ? p.views : []).slice(0, 10).map(v => String(v).slice(0, 130)), direct,
-          spill, hz: String(p.horizon || "").slice(0, 20), an: String(p.analogs || "").slice(0, 160), rt: String(p.red_team || "").slice(0, 180),
-          realization_reason: String(p.realization_reason || "").slice(0, 120), ch: Array.isArray(p.channels) ? p.channels.slice(0, 6) : [] };
-        // ยอมรับสกุลเงินที่คณะระบุเป็นผลโดยตรงเพิ่มได้ เมื่อมีอยู่ใน catalog จริง
-        s.affected = [...new Set([...(s.affected || []).map(a => String(a).toUpperCase()), ...Object.keys(direct)])].filter(a => knownCodes.has(a)).slice(0, 12);
-        const affectedNow = new Set(s.affected);
-        if (p.realization in REAL_MULT) {
-          s.realization = hasCompletedEvidence(s) ? "done" : stricterReal(s.realization in REAL_MULT ? s.realization : "in_progress", p.realization);
-        } else if (hasCompletedEvidence(s)) s.realization = "done";
-        s.related = [...new Set([...(s.related || []).map(a => String(a).toUpperCase()), ...spill.map(z => z.code)])]
-          .filter(a => knownCodes.has(a) && !affectedNow.has(a)).slice(0, 12);
+    let pending = [...chunk], lastError = null;
+    for (let attempt = 0; attempt < 2 && pending.length; attempt++) {
+      try {
+        if (onProgress) await onProgress("คณะผู้วิเคราะห์กำลังทบทวน", `กำลังพิจารณาประเด็นชุด ${Math.floor(k / 8) + 1}/${Math.ceil(issues.length / 8)} · ${pending.length} ประเด็น${attempt ? " · ตรวจซ้ำ" : ""}`);
+        if (called) await sleep(replayStrict ? 1200 : 7000);
+        else if (attempt) await sleep(1200);
+        called = true;
+        const o = await askGemini(promptPanel(world, pending.map(({ src_msgs, panel, ...r }) => r), overview), true, { deep: true });
+        for (const p of Array.isArray(o.issues) ? o.issues : []) {
+          const issue = pending.find(z => z.i === Number(p.i)); if (!issue) continue;
+          const spill = (Array.isArray(p.spillover) ? p.spillover : []).filter(z => z && z.code).slice(0, 6).map(z => ({ code: String(z.code).toUpperCase(), base: Number(z.base) || 0, link: String(z.link || "").slice(0, 80) }));
+          const direct = Object.fromEntries(Object.entries(p.direct && typeof p.direct === "object" ? p.direct : {})
+            .filter(([c, v]) => knownCodes.has(String(c).toUpperCase()) && v && Object.prototype.hasOwnProperty.call(v, "base") && Number.isFinite(Number(v.base)))
+            .map(([c, v]) => [String(c).toUpperCase(), { low: Number.isFinite(Number(v.low)) ? Number(v.low) : Number(v.base),
+              base: Number(v.base), high: Number.isFinite(Number(v.high)) ? Number(v.high) : Number(v.base) }]).slice(0, 12));
+          const expectedDirect = [...new Set((issue.affected || []).map(c => String(c).toUpperCase()).filter(c => knownCodes.has(c)))];
+          const missingDirect = expectedDirect.filter(c => !Object.prototype.hasOwnProperty.call(direct, c));
+          if (missingDirect.length) {
+            console.warn(`[analysis][panel] ประเด็น #${issue.i} ยังไม่มีค่าประเมินรายประเทศครบ: ${missingDirect.join(", ")}`);
+            continue; // บังคับตรวจซ้ำแทนการแปลงข้อมูลที่ขาดให้กลายเป็นผล 0.0 โดยเงียบๆ
+          }
+          issue.panel = { evaluated: true, evaluated_codes: expectedDirect,
+            views: (Array.isArray(p.views) ? p.views : []).slice(0, 10).map(v => String(v).slice(0, 130)), direct,
+            spill, hz: String(p.horizon || "").slice(0, 20), an: String(p.analogs || "").slice(0, 160), rt: String(p.red_team || "").slice(0, 180),
+            realization_reason: String(p.realization_reason || "").slice(0, 120), ch: Array.isArray(p.channels) ? p.channels.slice(0, 6) : [] };
+          // ยอมรับสกุลเงินที่คณะระบุเป็นผลโดยตรงเพิ่มได้ เมื่อมีอยู่ใน catalog จริง
+          issue.affected = [...new Set([...(issue.affected || []).map(a => String(a).toUpperCase()), ...Object.keys(direct)])].filter(a => knownCodes.has(a)).slice(0, 12);
+          const affectedNow = new Set(issue.affected);
+          if (p.realization in REAL_MULT) issue.realization = hasCompletedEvidence(issue) ? "done" : stricterReal(issue.realization in REAL_MULT ? issue.realization : "in_progress", p.realization);
+          else if (hasCompletedEvidence(issue)) issue.realization = "done";
+          issue.related = [...new Set([...(issue.related || []).map(a => String(a).toUpperCase()), ...spill.map(z => z.code)])]
+            .filter(a => knownCodes.has(a) && !affectedNow.has(a)).slice(0, 12);
+        }
+        pending = pending.filter(issue => !issue.panel);
+        if (pending.length) console.warn(`[analysis][panel] ยังไม่ได้ผลคณะวิเคราะห์ ${pending.length} ประเด็นในชุด ${Math.floor(k / 8) + 1}; ${attempt ? "จะไม่ปิดรอบเป็นสำเร็จ" : "กำลังเรียกตรวจซ้ำ"}`);
+      } catch (error) {
+        lastError = error;
+        if (attempt === 0) { console.warn(`[analysis][panel] ชุด ${Math.floor(k / 8) + 1} ล้มเหลว กำลังลองใหม่: ${error.message}`); continue; }
       }
-    } catch (e) { console.error("คณะผู้วิเคราะห์ชุดที่", k / 8 + 1, e.message); if (replayStrict) throw e; }   // วิเคราะห์ใหม่ทั้งระบบ: ห้ามข้ามขั้นตอน AI (ต้องหยุดพักแล้วทำซ้ำเพื่อให้ได้มาตรฐานเดียวกัน)
+    }
+    if (pending.length) {
+      const ids = pending.map(issue => issue.i).join(", ");
+      throw new Error(`PANEL_INCOMPLETE: คณะวิเคราะห์ยังไม่ประเมินประเด็น ${ids}${lastError ? ` · ${lastError.message}` : ""}`);
+    }
   }
   return issues;
 }
@@ -326,11 +350,37 @@ function worldSituationFromIssues(issues = []) {
 ${lines.join("\n")}`).slice(0, 800);
 }
 
+async function markReviewedMessages(refs = []) {
+  const client = ctx.bot || bot;
+  if (!client || !Array.isArray(refs) || !refs.length) return { marked: 0, failed: 0 };
+  const unique = [...new Map(refs.filter(r => r?.channel_id && r?.msg_id)
+    .map(r => [`${r.channel_id}:${r.msg_id}`, { channel_id: String(r.channel_id), msg_id: String(r.msg_id) }])).values()];
+  const channels = new Map(); let marked = 0, failed = 0;
+  for (let offset = 0; offset < unique.length; offset += 8) {
+    const group = unique.slice(offset, offset + 8);
+    const results = await Promise.allSettled(group.map(async ref => {
+      let channel = channels.get(ref.channel_id);
+      if (!channel) {
+        channel = await client.channels.fetch(ref.channel_id);
+        if (!channel?.messages?.fetch) throw new Error("ช่องไม่รองรับการอ่านประวัติข้อความ");
+        channels.set(ref.channel_id, channel);
+      }
+      const message = await channel.messages.fetch(ref.msg_id);
+      await message.react("🧠");
+    }));
+    for (const result of results) result.status === "fulfilled" ? marked++ : failed++;
+    if (offset + 8 < unique.length) await sleep(180);
+  }
+  console.log(`[analysis][marker] ใส่ 🧠 ให้ข้อความที่ตรวจครบแล้ว ${marked}/${unique.length}${failed ? ` · ทำไม่ได้ ${failed} (ตรวจสิทธิ์ Add Reactions/Read Message History)` : ""}`);
+  return { marked, failed };
+}
+
 async function processRun(run) {
   console.log(`[analysis] เริ่มรอบที่ ${run.id} (${run.key || ""})`);
   if (run.replay) await replayProgress(run, "กำลังเตรียมรอบวิเคราะห์", `เตรียมข้อมูล ${run.mem?.events?.length || 0} ข้อความ และรายการสกุลเงินที่เกี่ยวข้อง`);
   const all = (await q("select code,name,country,rate,coalesce(initial_rate,rate) as initial_rate,locked,coalesce(kind,'rp') as kind,created_at from currencies order by code"))
-    .filter(c => !run.replay || !c.created_at || Date.parse(String(c.created_at).replace(" ", "T") + "Z") <= run.replay.atMs);   // ย้อนหลัง: เฉพาะสกุลเงินที่มีอยู่แล้ว ณ เวลานั้น
+    .filter(c => !run.replay || !c.created_at || Date.parse(String(c.created_at).replace(" ", "T") + "Z") <= run.replay.atMs);
+  const reviewedMessageRefs = run.replay ? [] : await q("select distinct channel_id,msg_id from events where analyzed=0 and id>? and id<=? and channel_id is not null and msg_id is not null", [await evFloor(run.to_id), run.to_id]);   // ย้อนหลัง: เฉพาะสกุลเงินที่มีอยู่แล้ว ณ เวลานั้น
   const done = new Set((await q("select code from analysis_log where run_id=?", [run.id])).map(r => r.code));
   const rpAll = all.filter(c => c.kind === "rp" && c.code !== "USD");
   const eligible = rpAll.filter(c => !c.locked && c.rate > 0);
@@ -351,7 +401,8 @@ async function processRun(run) {
   }
   else {
     await replayProgress(run, "กำลังรวบรวมและคัดกรองข้อมูล", "จัดกลุ่มข้อความจากผู้เล่น บันทึกสถานการณ์ และปฏิกิริยาที่เกี่ยวข้อง");
-    const reps = await loadReps(), inp0 = await filterInput(await collect(run, reps));   // คัดกรองคุยเล่นก่อนสกัดประเด็น
+    const reps = await loadReps(), collected = await collect(run, reps), inp0 = await filterInput(collected);
+    console.log(`[analysis][pipeline] รอบ ${run.id}: รับ ${inp0.count.received || 0} ข้อความ · AI จัดประเภทแล้ว ${inp0.count.reviewed || 0}/${inp0.count.received || 0} · ส่งต่อวิเคราะห์เหตุการณ์ ${inp0.count.kept || 0} · OOC ที่ตรวจแล้ว ${inp0.count.chat || 0} · ข้อความถูกตัดก่อน AI ${inp0.count.omittedBeforeAi ?? "ไม่ทราบ"} · แรงสนับสนุน ${inp0.rlItems.length} ข้อความ`);
     // ประเมินการสวมบทบาทแก้สถานการณ์หลังเหตุการณ์ ข้อความที่ใช้แล้วถูกตัดออกจากข่าว (ใช้ครั้งเดียว)
     const rem = await assessRemedies(inp0.kept), inp = rem.used.size ? { ...inp0, ...rebuild(inp0, rem.used) } : inp0;
     counts = { ...inp0.count, remedies: rem.results };
@@ -361,11 +412,22 @@ async function processRun(run) {
       const prev = JSON.parse((await getMeta("issues_ongoing")) || "[]");
       const o = await askGemini(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react), true, { deep: true });
       // ประเด็นต้องมีข้อความใหม่ที่ผ่านการคัดกรองรองรับ และมีความน่าเชื่อถือ×ความเกี่ยวข้องไม่ต่ำเกินไป (กันประเด็นที่ AI ดึงจากข้อมูลเก่า)
-      issues = (Array.isArray(o.issues) ? o.issues : []).filter(x => (Array.isArray(x.msgs) ? x.msgs : []).some(m => inp.valid.has(Number(m))) && (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.15).slice(0, 30);
-      issues = issues.map((s, k) => ({ ...s, i: k + 1, src_msgs: (Array.isArray(s.msgs) ? s.msgs : []).map(Number).filter(m => inp.valid.has(m)).slice(0, 4).map(m => {
-        const it = (inp.kept || []).find(z => z.n === m);
-        return it ? { n: m, a: String(it.author || "").slice(0, 30), c: String(it.channel || "").slice(0, 30), t: it.created_at, x: String(it.content || "").replace(/\s+/g, " ").slice(0, 140) } : null;
-      }).filter(Boolean) }));                                       // เก็บหมายเลขประเด็นและข้อความต้นทางไว้อ้างอิงในคำอธิบายเหตุผล
+      issues = (Array.isArray(o.issues) ? o.issues : []).filter(x => (Array.isArray(x.msgs) ? x.msgs : []).some(m => inp.valid.has(Number(m))) && (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.08).slice(0, 30);
+      const supportByMessage = new Map((inp.rlItems || []).map(row => [Number(row.n), row]));
+      const sourceByMessage = new Map((inp.kept || []).map(row => [Number(row.n), row]));
+      issues = issues.map((s, k) => {
+        const nums = (Array.isArray(s.msgs) ? s.msgs : []).map(Number).filter(m => inp.valid.has(m));
+        const sourceRows = nums.map(m => sourceByMessage.get(m)).filter(Boolean);
+        const originCodes = [...new Set(sourceRows.flatMap(row => (reps.get(row.author_id) || []).map(rep => String(rep.code).toUpperCase())))];
+        const supported = nums.flatMap(m => supportByMessage.get(m)?.support?.countries || []);
+        const opposed = nums.flatMap(m => supportByMessage.get(m)?.opposition?.countries || []);
+        const international_support = externalSupport(supported, opposed, originCodes);
+        const src_msgs = nums.slice(0, 4).map(m => {
+          const it = sourceByMessage.get(m);
+          return it ? { n: m, a: String(it.author || "").slice(0, 30), c: String(it.channel || "").slice(0, 30), t: it.created_at, x: String(it.content || "").replace(/\s+/g, " ").slice(0, 140) } : null;
+        }).filter(Boolean);
+        return { ...s, i: k + 1, src_msgs, international_support };
+      });                                       // เก็บหมายเลขประเด็นและข้อความต้นทางไว้อ้างอิงในคำอธิบายเหตุผล
       issues = issues.map(s => ({ ...s,
         realization: hasCompletedEvidence(s) ? "done" : (s.realization in REAL_MULT ? s.realization : "in_progress"),
         direction: ["positive", "negative", "neutral"].includes(String(s.direction).toLowerCase()) ? String(s.direction).toLowerCase() : "neutral",
@@ -378,7 +440,7 @@ async function processRun(run) {
         proposer: s.proposer ? String(s.proposer).toUpperCase() : undefined }));
       if (issues.length) { await sleep(replayStrict ? 500 : 2000); issues = await runPanel(issues, String(o.summary || world), overview,
         replayStrict ? (label, detail) => replayProgress(run, label, detail) : null); }        // ขั้นคณะผู้วิเคราะห์: คงจำนวนขั้นและบทบาทเดิมครบถ้วน
-      console.log(`[analysis] รอบ ${run.id}: สกัดและประเมินประเด็นได้ ${issues.length} ประเด็น${issues.length ? " · " + issues.slice(0, 6).map(s => `#${s.i} ${String(s.headline || "").slice(0, 40)} [${s.realization}]`).join(" | ") : ""}`);
+      console.log(`[analysis] รอบ ${run.id}: AI สกัด ${issues.length} ประเด็นจาก ${inp.kept?.length || 0} ข้อความที่ผ่านตัวคัดกรอง${issues.length ? " · " + issues.slice(0, 6).map(s => `#${s.i} ${String(s.headline || "").slice(0, 40)} [${s.realization}] [หนุนต่างประเทศ ${s.international_support?.count || 0}]`).join(" | ") : " · ไม่มีประเด็น IC ที่เข้าเกณฑ์"}`);
       if (!run.replay) issues = await coop.processIssues(run, issues);   // ความร่วมมือที่อีกฝ่ายยังไม่ตอบรับ: ยังไม่มีผล ส่งข้อเสนอให้ตอบรับก่อน (ไม่ส่งข้อเสนอซ้ำตอนวิเคราะห์ย้อนหลัง)
       { // แรงกดดันตกค้าง: สร้างจากเหตุการณ์ที่เกิดแล้ว และลดลงเมื่อประเทศลงมือแก้ไขจริง (ทำงานเบื้องหลัง ไม่แจ้งผล)
         const act = await pressure.activeCodesFor((inp.kept || []).map(z => z.author_id));
@@ -428,6 +490,24 @@ async function processRun(run) {
           console.error(`[analysis] AI batch ${k / 8 + 1} unavailable; using deterministic news-impact fallback:`, aiError.message);
         }
       }
+      // ผสานปัจจัยที่คณะผู้เชี่ยวชาญให้ค่ารายประเทศกับผล batch ก่อนคัดกรอง high-impact
+      // เพื่อไม่ให้การสรุป batch ที่ประเมินต่ำ/ขาด factors กลบผลประเมินเฉพาะประเทศ
+      if (rel.length) {
+        const candidateMap = new Map((Array.isArray(out) ? out : []).filter(x => x?.code).map(x => [String(x.code).toUpperCase(), x]));
+        for (const c of slice) {
+          const fb = fallbackFromIssues(c.code, issues);
+          if (!fb) continue;
+          const current = candidateMap.get(c.code);
+          if (!current || !Array.isArray(current.factors) || !current.factors.length) {
+            candidateMap.set(c.code, { ...(current || {}), ...fb.x, code: c.code, _fb: true });
+            continue;
+          }
+          const keys = new Set(current.factors.map(f => `${Number(f.issue)}:${f.kind === "indirect" ? "indirect" : "direct"}`));
+          const missing = fb.x.factors.filter(f => !keys.has(`${Number(f.issue)}:${f.kind === "indirect" ? "indirect" : "direct"}`));
+          candidateMap.set(c.code, { ...current, factors: [...current.factors, ...missing].slice(0, 6) });
+        }
+        out = [...candidateMap.values()];
+      }
       // ผลเบื้องต้นที่เกิน 4% ต้องผ่าน AI red-team อีกหนึ่งรอบ; เรียกเฉพาะสกุลที่เข้าเกณฑ์เพื่อลดเครดิต
       if (!run.replay && rel.length && Array.isArray(out) && out.length) {
         const highCandidates = [];
@@ -435,7 +515,7 @@ async function processRun(run) {
           if (bubbles.has(c.code)) continue; // ฟองสบู่มีคณะตรวจสอบเฉพาะอยู่แล้ว
           const candidate = out.find(x => String(x.code).toUpperCase() === c.code);
           if (!candidate) continue;
-          const prelim = decide(c, { ...candidate, _highReviewPassed: true }, issues);
+          const prelim = decide(c, { ...candidate, _highReviewPassed: true, _reviewPrecheck: true }, issues);
           if (Math.abs(prelim.ch) > RULES.valuation.highReviewPct) highCandidates.push({
             code: c.code, name: c.name, preliminary_pct: prelim.ch, severity: prelim.sev, confidence: prelim.conf,
             reason: prelim.reason, factors: prelim.factors, economy: c.economyProfile,
@@ -450,15 +530,32 @@ async function processRun(run) {
               const code = String(candidate.code || '').toUpperCase();
               if (!highCandidates.some(x => x.code === code)) return candidate;
               const review = byCode.get(code);
-              const approved = review?.approved === true && Number.isFinite(Number(review.change_pct)) &&
-                Math.abs(Number(review.change_pct)) > RULES.valuation.highReviewPct &&
-                Number(review.confidence) >= 0.85 && Array.isArray(review.factors) && review.factors.length >= 2;
+              const reviewedFactors = Array.isArray(candidate.factors) ? candidate.factors : [];
+              const reviewedIssueIds = [...new Set(reviewedFactors.map(f => Number(f.issue)).filter(Number.isFinite))];
+              const reviewedIssues = reviewedIssueIds.map(id => issues.find(issue => Number(issue.i) === id)).filter(Boolean);
+              const supportCountries = [...new Set(reviewedIssues.flatMap(issue => issue.international_support?.countries || []))];
+              const allImplemented = reviewedIssues.length > 0 && reviewedIssues.every(issue => issue.realization === "done");
+              const hasImplementedEvidence = reviewedIssues.some(issue => ["done", "in_progress"].includes(issue.realization));
+              const combinedConfidence = Math.min(Number(candidate.confidence) || 0, Number(review?.confidence) || 0);
+              const hasEconomyProfile = Number(candidate.economy?.pop) > 0 && Number(candidate.economy?.gdp) > 0;
+              const independentSources = new Set(reviewedIssues.map(issue => issue.src).filter(src => src && src !== "owner"));
+              const multiEvidencePath = reviewedIssueIds.length >= 2 && independentSources.size >= 2 && hasEconomyProfile;
+              const supportedStrongPath = supportCountries.length >= 2 && hasImplementedEvidence && hasEconomyProfile && combinedConfidence >= 0.88;
+              const exceptional = exceptionalMoveAllowed({ supportCount: supportCountries.length,
+                independentIssues: reviewedIssueIds.length, confidence: combinedConfidence,
+                hasEconomyProfile, allImplemented });
+              const validReviewFactors = (Array.isArray(review?.factors) ? review.factors : []).filter(f =>
+                reviewedIssueIds.includes(Number(f.issue)) && ["direct", "indirect"].includes(f.kind));
+              const baseApproved = review?.approved === true && Number.isFinite(Number(review.change_pct)) &&
+                Math.abs(Number(review.change_pct)) > RULES.valuation.highReviewPct && Number(review.confidence) >= 0.85 &&
+                validReviewFactors.length >= (supportedStrongPath ? 1 : 2) && (multiEvidencePath || supportedStrongPath);
+              const approved = baseApproved && (Math.abs(Number(review.change_pct)) <= 12 || exceptional);
               if (!approved) return { ...candidate, change_pct: Math.sign(Number(candidate.change_pct) || 1) * Math.min(RULES.valuation.highReviewPct, Math.abs(Number(review?.change_pct) || RULES.valuation.highReviewPct)), _highReviewPassed: false,
                 reason: review?.reason ? `ตรวจสอบผลเกินเกณฑ์แล้ว: ${String(review.reason).slice(0, 420)}` : candidate.reason };
               return { ...candidate, change_pct: Number(review.change_pct), severity: review.severity || candidate.severity,
                 confidence: Math.min(Number(candidate.confidence) || 0, Number(review.confidence)),
                 reason: `ผ่านการตรวจสอบเชิงลึก: ${String(review.reason || candidate.reason).slice(0, 520)}`,
-                factors: review.factors, _highReviewPassed: true };
+                factors: review.factors, _highReviewPassed: true, _exceptionalReviewAllowed: exceptional };
             });
             console.log(`[analysis] ตรวจสอบผลเกิน 4% เพิ่ม ${highCandidates.length} สกุล`);
           } catch (reviewError) {
@@ -481,10 +578,14 @@ async function processRun(run) {
             factors: [...(bubble.factors || []), ...fb.x.factors].slice(0, 6),
             reason: `${String(bubble.reason || "ฟองสบู่แตก").slice(0, 420)} · ผลข่าวรอบนี้: ${String(fb.x.reason || "").slice(0, 160)}`.slice(0, 700), _bypass: true };
         } else if (fb) {
-          const fbKeys = new Set(fb.x.factors.map(f => `${f.issue}:${f.kind}`));
-          const extra = (Array.isArray(ai1?.factors) ? ai1.factors : []).filter(f => !fbKeys.has(`${Number(f.issue)}:${f.kind === "indirect" ? "indirect" : "direct"}`));
-          ai1 = { ...(ai1 || {}), ...fb.x, change_pct: fb.x.change_pct,
-            factors: [...fb.x.factors, ...extra].slice(0, 6), reason: ai1?.reason || fb.x.reason, _fb: true };
+          if (!ai1 || !Array.isArray(ai1.factors) || !ai1.factors.length) {
+            ai1 = { ...fb.x, _fb: true };
+          } else {
+            const keys = new Set(ai1.factors.map(f => `${Number(f.issue)}:${f.kind === "indirect" ? "indirect" : "direct"}`));
+            const extra = fb.x.factors.filter(f => !keys.has(`${Number(f.issue)}:${f.kind === "indirect" ? "indirect" : "direct"}`));
+            // รักษาคะแนน/เหตุผลของ AI batch ไว้ แต่เติม factor ที่มีค่าประเมินรายประเทศจาก panel ให้ครบ
+            ai1 = { ...ai1, factors: [...ai1.factors, ...extra].slice(0, 6), reason: ai1.reason || fb.x.reason };
+          }
         }
         const ap = applyRemedies(run.id, applyUnverifiedBudget(decide(c, ai1, issues), used.get(c.code)), (counts.remedies || []).filter(r => r.code === c.code));
         { const dg = ap.d.zero ? 0 : pressure.dragOf(PM.get(c.code), run.id);
@@ -509,6 +610,7 @@ async function processRun(run) {
     await q("update events set analyzed=1 where analyzed=0 and id>? and id<=?", [await evFloor(run.to_id), run.to_id]);
     await setMeta("ev_floor", String(run.to_id));
     await q("update reactions set analyzed=1 where analyzed=0 and created_at<=?", [run.started_at]);
+    await markReviewedMessages(reviewedMessageRefs);
     if ((await getMeta("ev_prune_day")) !== today()) {                                   // ล้างข้อมูลเก่าวันละครั้ง (เดิมสแกนทั้งตารางทุกชั่วโมง)
       await setMeta("ev_prune_day", today());
       await q("delete from events where analyzed=1 and created_at < datetime('now','-7 day')");
@@ -636,12 +738,35 @@ const btn = (id, label, style) => new ButtonBuilder().setCustomId(id).setLabel(l
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (ส่งทาง DM ต้องกดยอมรับเอง) =================
 function contractDbFailureHint(error) {
   const details = `${error?.code || ""} ${error?.message || ""} ${typeof error?.details === "string" ? error.details : JSON.stringify(error?.details || "")}`;
+  if (/CURRENCY_CODE_ALREADY|CURRENCY_CODE_RESERVED|UNIQUE constraint failed.*currencies|ux_currencies_code/i.test(details)) return "รหัสสกุลเงินนี้ถูกใช้งานหรือถูกจองโดยคำขออื่นแล้ว";
   if (/no such column|no such table|schema/i.test(details)) return "โครงสร้างฐานข้อมูลยังไม่ครบหรือยังไม่ได้อัปเดต";
-  if (/CURRENCY_CODE_ALREADY|CURRENCY_CODE_RESERVED/i.test(details)) return "รหัสสกุลเงินนี้ถูกใช้งานหรือถูกจองโดยคำขออื่นแล้ว";
+  if (/CHECK constraint failed/i.test(details) && /\bkind\b/i.test(details)) return "ข้อกำหนด currencies.kind ใน D1 ยังไม่รองรับชนิดสกุลเงินรวม โปรดตรวจ log การ migration schema ตอนเริ่มบอท";
+  if (/CHECK constraint failed/i.test(details)) return "ข้อมูลไม่ผ่านข้อกำหนด CHECK ของตาราง currencies โปรดตรวจรายละเอียด D1 ใน log ของบอท";
+  if (/NOT NULL constraint failed/i.test(details)) return "ฐานข้อมูลปฏิเสธข้อมูลเพราะมีช่องบังคับที่ไม่ได้รับค่า (โปรดตรวจ schema ของ currencies)";
+  if (/FOREIGN KEY constraint failed/i.test(details)) return "ข้อมูลอ้างอิงที่จำเป็นในฐานข้อมูลไม่ครบหรือไม่ตรงกัน";
+  if (/datatype mismatch|cannot store/i.test(details)) return "ชนิดข้อมูลที่ส่งไปยังฐานข้อมูลไม่ตรงกับโครงสร้างคอลัมน์";
   if (/quota|limit|too many|D1_RATE_LIMIT/i.test(details)) return "ฐานข้อมูลใช้โควตาหรือจำนวนคำขอถึงขีดจำกัดชั่วคราว";
   if (/D1_TIMEOUT|D1_NETWORK_ERROR|fetch failed|timed out/i.test(details)) return "การเชื่อมต่อฐานข้อมูลขัดข้องหรือใช้เวลาตอบกลับนานเกินไป";
   if (/D1_AUTH_ERROR|D1 HTTP 401|D1 HTTP 403/i.test(details)) return "ระบบเชื่อมต่อฐานข้อมูลไม่ได้ โปรดให้ผู้ดูแลตรวจสอบสิทธิ์การเชื่อมต่อ";
-  return "ฐานข้อมูลไม่สามารถยืนยันการบันทึกได้ในขณะนี้";
+  return "ฐานข้อมูลปฏิเสธการบันทึกหรือไม่สามารถยืนยันผลการบันทึกได้ในขณะนี้";
+}
+
+function contractDbFailureCode(error) {
+  const detailText = typeof error?.details === "string" ? error.details : JSON.stringify(error?.details || "");
+  const raw = `${error?.code || ""} ${error?.message || ""} ${detailText}`;
+  if (/CURRENCY_CODE_ALREADY_REGISTERED|CURRENCY_CODE_ALREADY_RESERVED|CURRENCY_CODE_RESERVED_BY_PENDING_REQUEST/i.test(raw)) return "CURRENCY_CODE_RESERVED_OR_REGISTERED";
+  if (/UNIQUE constraint failed/i.test(raw)) return "SQLITE_CONSTRAINT_UNIQUE";
+  if (/CHECK constraint failed/i.test(raw) && /\bkind\b/i.test(raw)) return "SQLITE_CONSTRAINT_CURRENCY_KIND";
+  if (/CHECK constraint failed/i.test(raw)) return "SQLITE_CONSTRAINT_CHECK";
+  if (/NOT NULL constraint failed/i.test(raw)) return "SQLITE_CONSTRAINT_NOTNULL";
+  if (/FOREIGN KEY constraint failed/i.test(raw)) return "SQLITE_CONSTRAINT_FOREIGNKEY";
+  if (/no such column/i.test(raw)) return "SQLITE_NO_SUCH_COLUMN";
+  if (/no such table/i.test(raw)) return "SQLITE_NO_SUCH_TABLE";
+  if (/datatype mismatch/i.test(raw)) return "SQLITE_DATATYPE_MISMATCH";
+  if (/quota|limit|too many/i.test(raw)) return "D1_QUOTA_OR_RATE_LIMIT";
+  if (/timed out|timeout/i.test(raw)) return "D1_TIMEOUT";
+  const code = String(error?.code || "").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 36);
+  return code || "D1_INSERT_FAILED";
 }
 
 async function onContract(i, act, id) {
@@ -718,7 +843,7 @@ async function onContract(i, act, id) {
             await q("update contracts set status='failed' where id=? and status='pending'", [id]);
             return i.editReply({ content: `มีผู้ยื่นคำขอรหัส ${code} ไว้ก่อนแล้ว (คำขอที่ ${pendingOther.id}) กรุณายื่นคำขอใหม่ด้วยรหัสอื่น`, embeds: [], components: [] });
           }
-          return i.editReply({ content: `ระบบยังเปิดใช้งาน ${code} ไม่สำเร็จ เนื่องจาก${contractDbFailureHint(insertError)} ยังไม่พบสกุลเงินที่บันทึกสำเร็จ คำขอยังคงอยู่และสามารถกู้คืนได้ รหัสตรวจสอบ ${traceId} กรุณาแจ้งผู้ดูแลระบบหากเกิดซ้ำ`, embeds: [], components: retryButtons });
+          return i.editReply({ content: `ระบบยังเปิดใช้งาน ${code} ไม่สำเร็จ เนื่องจาก${contractDbFailureHint(insertError)} (${contractDbFailureCode(insertError)}) ยังไม่พบสกุลเงินที่บันทึกสำเร็จ คำขอยังคงอยู่และสามารถกู้คืนได้ รหัสตรวจสอบ ${traceId} กรุณาแจ้งผู้ดูแลระบบหากเกิดซ้ำ`, embeds: [], components: retryButtons });
         }
       }
     }
@@ -1509,7 +1634,7 @@ bot.on(Events.MessageCreate, async m => {
     noteMember(m.author, m.member?.displayName);
     treasury.onRpMessage(m).catch(e => console.error("[treasury] ประมวลผลข้อความโรลไม่สำเร็จ:", e?.stack || e));
     buf.push([(th ? m.channel.parent?.name : m.channel.name) || "?", m.member?.displayName || m.author.username,
-      text.slice(0, 1000), m.author.id, m.id, m.reference?.messageId || null]);
+      text.slice(0, 1000), m.author.id, m.id, m.reference?.messageId || null, m.channelId]);
   } catch (e) {
     console.error("[message-create] ประมวลผลข้อความไม่สำเร็จ:", e?.stack || e);
   }

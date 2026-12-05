@@ -40,32 +40,32 @@ export const RULES = Object.freeze({
   }),
   // การประเมินมูลค่า: เพดานยืดหยุ่น มีการตรวจ AI ซ้ำเฉพาะผลเกิน 4%
   valuation: Object.freeze({
-    maxAbsPct: 12,
+    maxAbsPct: 15,
     highReviewPct: 4,
     eventScale: 36,
     offerEventScale: 4.5,
     offerEventMaxPct: 4,
-    maxIssueDirectPct: 9.0,            // เพดานผลต่อ 1 ประเด็น (v4.0.0: จาก 5.0) ยังถูกจำกัดด้วยค่า high ของคณะผู้วิเคราะห์ และต้องมีหลายประเด็น/หลายแหล่งจึงเกิน 3.5% ได้
-    directTotalPct: 16.0,
-    indirectPerFactorPct: 0.6,
-    indirectTotalPct: 1.2,
-    singleIssuePct: 3.5,
-    lowEvidencePct: 3.0,               // ถ้ามีแต่ประกาศแผน/พูดลอย (ไม่มีเรื่องที่ in_progress หรือ done เลย) ผลรวมไม่เกินร้อยละนี้ (v4.0.0)
+    maxIssueDirectPct: 15.0,            // เพดานผลต่อ 1 ประเด็น (v4.0.0: จาก 5.0) ยังถูกจำกัดด้วยค่า high ของคณะผู้วิเคราะห์ และต้องมีหลายประเด็น/หลายแหล่งจึงเกิน 3.5% ได้
+    directTotalPct: 22.0,
+    indirectPerFactorPct: 0.9,
+    indirectTotalPct: 2.0,
+    singleIssuePct: 4.5,
+    lowEvidencePct: 4.0,               // ถ้ามีแต่ประกาศแผน/พูดลอย (ไม่มีเรื่องที่ in_progress หรือ done เลย) ผลรวมไม่เกินร้อยละนี้ (v4.0.0)
     // งบผลสะสมต่อสกุลเงินของข่าวที่ "ยังไม่มีหลักฐานลงมือจริง" (ประกาศ/พูดลอย/คำแนะนำ/เจ้าของฝ่ายเดียว): กันการปั๊มด้วยการโพสต์ซ้ำทุกรอบ (v4.3.0)
     // ผลสะสมทิศทางเดียวกันใน 24 ชม. และ 7 วันห้ามเกินค่านี้ ส่วนเหตุการณ์ที่ลงมือแล้ว (done/in_progress) และข่าวจากหลายแหล่งไม่ถูกจำกัดด้วยงบนี้ (v5.0.3 เพิ่มพื้นที่ให้ผล RP เห็นชัดขึ้น แต่ยังมีเพดานกันปั่น)
-    unverifiedDailyPct: 3.0,
-    unverifiedWeeklyPct: 7.5,
+    unverifiedDailyPct: 4.0,
+    unverifiedWeeklyPct: 9.0,
     minEffectPct: 0.02,                // ผลต่ำสุดที่ยังนับเป็นผล (เดิม 0.05 ทำให้ผลเล็กถูกตัดทิ้ง)
     reportMinPct: 0.02,                // รายงานภาพรวมตลาดนับ "แข็งค่า/อ่อนค่า" เมื่อขยับเกินค่านี้ (เดิม 0.05)
-    ownerOnlyPct: 1.25,              // เพิ่มจาก 0.65 เพื่อไม่ให้โรลของเจ้าของประเทศเบาจนแทบไม่เห็นผล
-    noProfilePct: 3.5,
+    ownerOnlyPct: 2.0,              // เพิ่มจาก 0.65 เพื่อไม่ให้โรลของเจ้าของประเทศเบาจนแทบไม่เห็นผล
+    noProfilePct: 4.5,
     evidenceFallback: 0.4,
     sourceTrust: Object.freeze({ owner: 0.45, rep: 0.72, public: 0.58, reaction: 0.25, system: 1, world: 0.62 }),
     // น้ำหนักตามสถานะความเป็นจริงของเรื่อง (v4.0.0) — เดิม done 1 / in_progress 0.42 / announced 0.12 / rhetoric 0.025
     // ถูกคูณซ้อนกับคุณภาพหลักฐานและความน่าเชื่อถือของแหล่งข่าว ทำให้ผลวิเคราะห์ปกติเหลือเพียง 0.0x–0.2% ปรับใหม่ให้ผลที่มีหลักฐานเห็นได้ชัด
-    realMult: Object.freeze({ done: 1, in_progress: 0.8, announced: 0.55, rhetoric: 0.2 }),   // v4.3.0: ปรับให้ข่าวประกาศ/คำแนะนำได้ผลที่เห็นได้ (กันการปั๊มด้วยงบสะสมด้านล่าง)
+    realMult: Object.freeze({ done: 1, in_progress: 0.92, announced: 0.65, rhetoric: 0.28 }),   // v4.3.0: ปรับให้ข่าวประกาศ/คำแนะนำได้ผลที่เห็นได้ (กันการปั๊มด้วยงบสะสมด้านล่าง)
     // ความน่าเชื่อถือของแหล่ง: ใช้สูตร floor + (1 - floor) × trust แทนการคูณตรง ๆ (คุณภาพหลักฐานถูกนับไปแล้วอีกชั้น) ใส่ 0 เพื่อกลับไปใช้สูตรเดิม
-    sourceTrustFloor: 0.55,
+    sourceTrustFloor: 0.7,
   }),
   bubble: Object.freeze({
     monthlyChance: 0.003,            // สุ่มทั่วโลกเดือนละครั้ง โอกาสเริ่มตรวจ 0.3% (นานๆ ครั้งมาก) · แอดมินสั่ง /event bubble ได้ทันที

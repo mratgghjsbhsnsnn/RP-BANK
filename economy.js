@@ -2,17 +2,18 @@
 // หลักการ:
 //  1) "เงินต้องมีที่มา" — ทุกการกู้ต้องระบุแหล่ง (พันธบัตรในประเทศ / ตลาดต่างประเทศ / ธนาคารโลก AWB / ประเทศอื่นที่ยอมให้กู้จริง / พิมพ์เงิน) แต่ละแหล่งมีเพดานและต้นทุนของตัวเอง
 //     พิมพ์เงินมากเกินไปทำให้เงินเฟ้อและค่าเงินร่วง กู้มากเกินไปทำให้เครดิตเรตติ้งตกและดอกเบี้ยแพงขึ้น
-//  2) ไม่น่ารำคาญ — ทุกอย่างเดินเองทุกวัน (1 วัน = 1 ไตรมาส) ผู้เล่นตัดสินใจเฉพาะเรื่องใหญ่ ค่าเริ่มต้นใช้ได้ทันที ตั้งค่าด้วยพรีเซ็ตคลิกเดียว
+//  2) ไม่น่ารำคาญ — ทุกอย่างเดินเองทุก 12 ชั่วโมงจริง (1 ไตรมาสอนิจิน) ผู้เล่นตัดสินใจเฉพาะเรื่องใหญ่ ค่าเริ่มต้นใช้ได้ทันที ตั้งค่าด้วยพรีเซ็ตคลิกเดียว
 //  3) ไม่เรียก AI เลย — สูตรคำนวณล้วนในโค้ด (ไฟล์นี้ไม่ import ตัวเรียก AI และไม่มีการเรียกเครือข่าย) จึงไม่กินเครดิตเอไอ
 //  4) เชื่อมกับระบบอื่น — ผลเศรษฐกิจพื้นฐานค่อยๆ ขยับค่าเงินเป็นเฟส · เหตุการณ์ที่ยอมรับแล้วเป็นช็อกการเติบโต · แรงกดดันตกค้างฉุดเศรษฐกิจและความมั่นคง · ค่าเงินที่อ่อนทำให้เงินเฟ้อนำเข้า
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder } from "discord.js";
-import { q, sq, getMeta, setMeta, dm, COL, foot, sgn, clamp, ADMIN, lineURL, sleep, today, ctx, hasAdmin } from "./lib.js";
+import { q, qBatch, sq, getMeta, setMeta, dm, COL, foot, sgn, clamp, ADMIN, lineURL, sleep, today, ctx, hasAdmin } from "./lib.js";
 import { RULES } from "./rules.js";
 import * as phases from "./phases.js";
 import { slotNow } from "./anijin-time.js";
-import { bindEnv } from "./treasury-bind.js";
+import { bindEnv, deriveBindings } from "./treasury-bind.js";
 import * as feed from "./feed.js";
 import { pairBlock, isSigned, gateText } from "./contract.js";
+import { calculateInterestFlows, moneySupplyAfter, reservesAfterFlows, tickCycleComplete, quarterLedgerEntries } from "./economy-accounting.js";
 
 const EC = RULES.economy;
 const eph = { flags: 64 };
@@ -73,9 +74,8 @@ export function stepEconomy(src, debtsIn, env = {}) {
 
   // --- เงินสด: รายได้ − รายจ่าย − ดอกเบี้ย
   const rev = quarter * (e.tax / 100) * (0.85 + 0.15 * e.stab / 100), exp = quarter * (e.spend / 100);
-  const interestQ = m0.interest / 4;
-  const lenderIncome = new Map();
-  for (const d of debts) if (d.status !== "repaid" && d.kind === "country" && d.lender) lenderIncome.set(d.lender, (lenderIncome.get(d.lender) || 0) + d.principal * d.rate / 400);
+  // ดอกเบี้ยในประเทศหมุนกลับสู่ผู้ถือพันธบัตร; ดอกเบี้ยต่างประเทศเป็นเงินไหลออก
+  const { interestQ, domesticInterestQ, externalInterestQ, interestCirculation, lenderIncome } = calculateInterestFlows(debts);
   let cash = e.cash + rev - exp - interestQ;
   const adds = [], changed = new Map();
   let forced = 0;
@@ -113,7 +113,7 @@ export function stepEconomy(src, debtsIn, env = {}) {
 
   // --- การค้าและทุนสำรอง
   const tb = clamp(1.2 * ((e.ind + 0.6 * e.agri) - 38) / 10 - 0.10 * (g - 3) - 0.2 * fx + (env.tbBias || 0), -12, 12);
-  let reserves = e.reserves + quarter * tb / 100;
+  let reserves = reservesAfterFlows({ reserves: e.reserves, quarterGdp: quarter, tradeBalancePct: tb, externalInterest: externalInterestQ });
   const reserveCrisis = reserves <= 0 && debts.some(d => FOREIGN.has(d.kind) && d.status !== "repaid");
   reserves = Math.max(0, reserves);
 
@@ -126,9 +126,10 @@ export function stepEconomy(src, debtsIn, env = {}) {
   const treasury = Math.max(0, (e.treasury || 0) + rev - exp - interestQ);
   const out = {
     ...e, pop: e.pop * (1 + pg / 400), gdp: gdp1, agri, ind, serv, growth: g, infl, unemp, stab, cash,
-    reserves, money: e.money * (1 + (g + infl) / 400) + printedQ, invest_pool: e.invest_pool * 0.9, shock: e.shock * 0.75,
+    reserves, money: moneySupplyAfter({ money: e.money, growth: g, inflation: infl, printed: printedQ, taxRevenue: rev, governmentSpending: exp, interestCirculation }), invest_pool: e.invest_pool * 0.9, shock: e.shock * 0.75,
     printed_q: 0, printed_total: (e.printed_total || 0) + forced, trade_bal: tb, ticks: (e.ticks || 0) + 1,
     treasury, tax_year: (e.tax_year || 0) + rev, tariff_year: e.tariff_year || 0, export_year: e.export_year || 0, import_year: e.import_year || 0,
+    spend_year: (e.spend_year || 0) + exp, interest_year: (e.interest_year || 0) + interestQ,
   };
   // หนี้หลังเปลี่ยนแปลง → เครดิตเรตติ้งใหม่
   const finalDebts = debts.map(d => ({ ...d })).concat(adds.map(a => ({ ...a, id: -1 })));
@@ -141,7 +142,7 @@ export function stepEconomy(src, debtsIn, env = {}) {
   let pct = clamp(0.6 * (score - (e.score || 0)), -1.5, 1.5);
   if (infl > 20) pct -= Math.min(2, (infl - 20) * 0.03);
   out.score = score;
-  return { e: out, adds, changed, lenderIncome, forced, printPct, pct: +pct.toFixed(3), notes, reserveCrisis, potential, deficitPct };
+  return { e: out, adds, changed, lenderIncome, forced, rev, exp, interestQ, domesticInterestQ, externalInterestQ, interestCirculation, printPct, pct: +pct.toFixed(3), notes, reserveCrisis, potential, deficitPct };
 }
 
 // ================= ข้อมูลในฐานข้อมูล =================
@@ -156,7 +157,7 @@ async function ownEco(uid) {
 }
 const SAVE_COLS = ["pop", "gdp", "agri", "ind", "serv", "growth", "infl", "unemp", "stab", "policy_rate", "tax", "spend", "a_edu", "a_health", "a_infra", "a_def", "a_welfare", "a_admin",
   "cash", "reserves", "money", "invest_pool", "shock", "printed_q", "score", "rate_prev", "printed_total", "trade_bal", "ticks",
-  "treasury", "tax_year", "tariff_year", "export_year", "import_year"];   // v5.0: คลังสุทธิ (ไม่รวมกู้) ภาษี/ศุลกากร/การค้าสะสมปีปัจจุบัน
+  "treasury", "tax_year", "tariff_year", "export_year", "import_year", "spend_year", "interest_year"];   // v5.0: คลังสุทธิ (ไม่รวมกู้) ภาษี/ศุลกากร/การค้าสะสมปีปัจจุบัน
 const saveSQL = e => `update economies set ${SAVE_COLS.map(c => `${c}=${num(e[c] ?? 0)}`).join(",")},rating=${sq(e.rating)},last_tick=${sq(e.last_tick ?? null)},flags=${sq(e.flags ?? null)} where code=${sq(e.code)};`;
 const logSQL = (code, kind, amount, detail) => `insert into econ_log (code,kind,amount,detail) values (${sq(code)},${sq(kind)},${num(amount)},${sq(detail || "")});`;
 
@@ -188,7 +189,7 @@ async function createProfile(c, o) {
   const gdp = pop * pc, serv = 100 - agri - ind;
   const e = { code: c.code, pop, gdp, agri, ind, serv, growth: 3, infl: 2.5, unemp: 5, stab: 65, policy_rate: p.rate, tax, spend: clamp(tax - 1, EC.spendMin, EC.spendMax),     // เริ่มต้นเกินดุลปฐมภูมิเล็กน้อย พอครอบคลุมดอกเบี้ยหนี้เริ่มต้น (ไม่ให้ทุกประเทศขาดดุลเรื้อรังตั้งแต่วันแรก)
     a_edu: 20, a_health: 15, a_infra: 20, a_def: 10, a_welfare: 25, a_admin: 10, cash: 0.03 * gdp, reserves: p.res / 100 * gdp, money: 0.9 * gdp, invest_pool: 0, shock: 0, printed_q: 0,
-    score: 0, rate_prev: c.rate, rating: "BBB", printed_total: 0, trade_bal: 0, gov: o.gov || null, capital: o.capital || null, ticks: 0 };
+    score: 0, rate_prev: c.rate, rating: "BBB", printed_total: 0, trade_bal: 0, treasury: 0, tax_year: 0, tariff_year: 0, export_year: 0, import_year: 0, spend_year: 0, interest_year: 0, gov: o.gov || null, capital: o.capital || null, ticks: 0 };
   const dom = debtPct / 100 * gdp * 0.7, fgn = debtPct / 100 * gdp * 0.3;
   const tmp = [{ kind: "domestic", principal: dom, rate: 0, status: "active" }, { kind: "foreign", principal: fgn, rate: 0, status: "active" }];
   e.rating = ratingOf(e, tmp).rating;
@@ -245,45 +246,130 @@ export async function tick({ force = false } = {}) {
   ticking = true;
   try {
     if (!(await economyOn())) return { skipped: "off" };
-    const day = slotNow();                      // 1 รอบ = 1 ไตรมาสอนิจิน = 12 ชั่วโมงจริง (ป้าย "YYYY-MM-DD 00|12")
-    if (!force && (await getMeta("eco_day")) === day) return { skipped: "done" };
-    await setMeta("eco_day", day);
+    const day = slotNow(); // ไตรมาสอนิจิน 12 ชั่วโมงจริง
+    const priorDay = await getMeta("eco_day");
     const es = await q("select * from economies");
-    if (!es.length) return { n: 0 };
+    if (!es.length) { await setMeta("eco_day", day); return { n: 0 }; }
     const debtsAll = await q("select * from econ_debts where status='active'");
-    const byCode = new Map(); for (const d of debtsAll) (byCode.get(d.code) || byCode.set(d.code, []).get(d.code)).push(d);
+    const byCode = new Map();
+    for (const d of debtsAll) (byCode.get(d.code) || byCode.set(d.code, []).get(d.code)).push(d);
     const rates = new Map((await q("select code,rate,locked from currencies")).map(r => [r.code, r]));
     const press = new Map((await q("select code,coalesce(sum(units),0) as u from pressures where status='active' group by code").catch(() => [])).map(r => [r.code, Number(r.u)]));
-    const extMap = new Map((await q("select * from econ_ext").catch(() => [])).map(r => [r.code, r]));   // ตัวเลขการคลังที่ผู้เล่นกรอก ผูกเข้าสูตรทุกไตรมาส
-    const results = []; const income = new Map(); const st = [];
+    const extMap = new Map((await q("select * from econ_ext").catch(() => [])).map(r => [r.code, r]));
+    const completedRows = await q("select code from economy_tick_runs where cycle_key=?", [day]);
+    const completed = new Set(completedRows.map(r => r.code));
+    const processable = es.filter(e => rates.has(e.code));
+    const [pendingPaymentCount] = await q("select count(*) as n from economy_lender_payments where cycle_key=? and applied=0", [day]);
+    const [pendingPhaseCount] = await q("select count(*) as n from economy_tick_runs where cycle_key=? and phase_done=0", [day]);
+    // eco_day อย่างเดียวไม่ใช่หลักฐานว่ารอบครบ: รุ่นเก่าอาจเขียน marker ก่อนจบ หรือค้างตอนจัดเฟส/จ่ายดอกเบี้ย
+    if (tickCycleComplete({ force, priorDay, day, processableCodes: processable.map(e => e.code), completedCodes: completed,
+      pendingPayments: pendingPaymentCount?.n || 0, pendingPhases: pendingPhaseCount?.n || 0 })) return { skipped: "done" };
+    const results = [];
+
     for (const e of es) {
-      const cur = rates.get(e.code); if (!cur) continue;
+      const cur = rates.get(e.code);
+      if (!cur || completed.has(e.code)) continue;
+      const code = sq(e.code), cycle = sq(day);
+      const guard = `not exists (select 1 from economy_tick_runs where code=${code} and cycle_key=${cycle})`;
+      const ext = extMap.get(e.code);
+      // ข้อมูลภาษี/งบที่เคยรายงานจะค่อยๆ ปรับโมเดลให้อัตโนมัติทุกไตรมาส
+      // ภายใต้เพดานการเปลี่ยนต่อรอบและ cooldown เดิมของ deriveBindings
+      const binding = deriveBindings(e, ext, byCode.get(e.code) || []);
+      const current = { ...e, ...binding.patch };
       const fxPct = e.rate_prev > 0 ? (cur.rate / e.rate_prev - 1) * 100 : 0;
-      const r = stepEconomy(e, byCode.get(e.code) || [], { fxPct, pressure: press.get(e.code) || 0, ...bindEnv(extMap.get(e.code), e) });
+      const r = stepEconomy(current, byCode.get(e.code) || [], { fxPct, pressure: press.get(e.code) || 0, ...bindEnv(ext, current) });
       r.e.rate_prev = cur.rate; r.e.last_tick = day; r.e.flags = e.flags;
-      st.push(saveSQL(r.e));
-      // v5.0: ปีหนึ่ง = 4 ไตรมาส (4 รอบ = 2 วันจริง): รีเซ็ตยอดภาษี ศุลกากร ส่งออก นำเข้าสะสมประจำปีที่ต้นปีงบประมาณ
-      if ((r.e.ticks || 0) > 0 && (r.e.ticks || 0) % 4 === 0) {
-        st.push(`update economies set tax_year=0,tariff_year=0,export_year=0,import_year=0 where code=${sq(e.code)};`);
+
+      const statements = [];
+      statements.push(saveSQL(r.e).replace(`where code=${code};`, `where code=${code} and ${guard};`));
+      for (const debt of binding.addDebts) statements.push(`insert into econ_debts (code,kind,lender,principal,rate,purpose)
+        select ${code},${sq(debt.kind)},NULL,${num(debt.principal)},${num(debt.rate)},'declared' where ${guard};`);
+      if ("treasury" in binding.patch) {
+        const delta = Number(binding.patch.treasury) - Number(e.treasury || 0);
+        statements.push(`insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,by_id,source,circulation)
+          select ${code},'calibrate',${num(Math.abs(delta))},${num(delta)},${num(binding.patch.treasury)},'calibrate',${sq("ปรับยอดตามข้อมูลการคลังที่รายงาน")},'SYSTEM','system',0 where ${guard};`);
       }
-      st.push(`insert or replace into econ_history (code,day,gdp,pop,growth,infl,unemp,debt,reserves,rating,stab) values (${sq(e.code)},${sq(day)},${num(r.e.gdp)},${num(r.e.pop)},${num(r.e.growth)},${num(r.e.infl)},${num(r.e.unemp)},${num(debtSum([...(byCode.get(e.code) || []).map(d => ({ ...d, principal: r.changed.has(d.id) ? r.changed.get(d.id) : d.principal })), ...r.adds]))},${num(r.e.reserves)},${sq(r.e.rating)},${num(r.e.stab)});`);
-      for (const [id, p] of r.changed) st.push(p < 1 ? `update econ_debts set principal=0,status='repaid' where id=${Number(id)};` : `update econ_debts set principal=${num(p)} where id=${Number(id)};`);
-      for (const a of r.adds) st.push(`insert into econ_debts (code,kind,lender,principal,rate,purpose) values (${sq(e.code)},${sq(a.kind)},NULL,${num(a.principal)},${num(a.rate)},'auto');`);
-      if (r.forced > 0) st.push(logSQL(e.code, "forced_print", r.forced, "เพดานกู้เต็ม ธนาคารกลางพิมพ์เงินอุดงบ"));
-      for (const [lender, amt] of r.lenderIncome) income.set(lender, (income.get(lender) || 0) + amt);
+      const bindStamps = [binding.taxFlow && "bound_tax_at=datetime('now')", binding.allocFlow && "bound_alloc_at=datetime('now')",
+        binding.stock && "bound_stock_at=datetime('now')", binding.debts && "bound_debt_at=datetime('now')"].filter(Boolean);
+      if (bindStamps.length) statements.push(`update econ_ext set ${bindStamps.join(",")} where code=${code} and ${guard};`);
+      if (binding.changed) statements.push(`insert into econ_log (code,kind,amount,detail)
+        select ${code},'bind',0,${sq(binding.notes.join(" | ").slice(0, 900))} where ${guard};`);
+
+      const ledgerRow = (entry) => {
+        if (!(entry.amount > 0)) return;
+        const ref = sq(`eco:${day}:${e.code}:${entry.suffix}`);
+        statements.push(`insert or ignore into treasury_ledger
+          (code,kind,amount,signed,balance_after,category,purpose,by_id,source,ref,circulation)
+          select ${code},${sq(entry.kind)},${num(entry.amount)},${num(entry.signed)},${num(entry.balance)},${sq(entry.category)},${sq(entry.purpose)},'SYSTEM','system',${ref},${num(entry.circulation)} where ${guard};`);
+      };
+      for (const entry of quarterLedgerEntries({ treasury: current.treasury, taxRevenue: r.rev, governmentSpending: r.exp,
+        domesticInterest: r.domesticInterestQ, externalInterest: r.externalInterestQ })) ledgerRow(entry);
+
+      statements.push(`insert into econ_history (code,day,gdp,pop,growth,infl,unemp,debt,reserves,rating,stab)
+        select ${code},${cycle},${num(r.e.gdp)},${num(r.e.pop)},${num(r.e.growth)},${num(r.e.infl)},${num(r.e.unemp)},
+        ${num(debtSum([...(byCode.get(e.code) || []).map(d => ({ ...d, principal: r.changed.has(d.id) ? r.changed.get(d.id) : d.principal })), ...r.adds]))},
+        ${num(r.e.reserves)},${sq(r.e.rating)},${num(r.e.stab)} where ${guard}
+        and not exists (select 1 from econ_history where code=${code} and day=${cycle});`);
+
+      for (const [id, principal] of r.changed) {
+        statements.push(principal < 1
+          ? `update econ_debts set principal=0,status='repaid' where id=${Number(id)} and code=${code} and ${guard};`
+          : `update econ_debts set principal=${num(principal)} where id=${Number(id)} and code=${code} and ${guard};`);
+      }
+      for (const debt of r.adds) statements.push(`insert into econ_debts (code,kind,lender,principal,rate,purpose)
+        select ${code},${sq(debt.kind)},NULL,${num(debt.principal)},${num(debt.rate)},'auto' where ${guard};`);
+      if (r.forced > 0) statements.push(`insert into econ_log (code,kind,amount,detail)
+        select ${code},'forced_print',${num(r.forced)},'เพดานกู้เต็ม ธนาคารกลางพิมพ์เงินอุดงบ' where ${guard};`);
+      for (const [lender, amount] of r.lenderIncome) {
+        statements.push(`insert or ignore into economy_lender_payments (debtor_code,cycle_key,lender_code,amount,applied)
+          select ${code},${cycle},${sq(lender)},${num(amount)},0 where ${guard};`);
+      }
+
+      if ((r.e.ticks || 0) > 0 && (r.e.ticks || 0) % 4 === 0) {
+        const fy = Math.ceil(r.e.ticks / 4);
+        statements.push(`insert or ignore into economy_fiscal_years
+          (code,fiscal_year,tax_total,tariff_total,export_total,import_total,spend_total,interest_total,gdp,population)
+          select ${code},${fy},${num(r.e.tax_year)},${num(r.e.tariff_year)},${num(r.e.export_year)},${num(r.e.import_year)},
+          ${num(r.e.spend_year)},${num(r.e.interest_year)},${num(r.e.gdp)},${num(r.e.pop)} where ${guard};`);
+        statements.push(`update economies set tax_year=0,tariff_year=0,export_year=0,import_year=0,spend_year=0,interest_year=0 where code=${code} and ${guard};`);
+      }
+      statements.push(`insert or ignore into economy_tick_runs
+        (code,cycle_key,pct,locked,old_rating,new_rating,growth,infl,gdp,forced,reserve_crisis)
+        values (${code},${cycle},${num(r.pct)},${cur.locked ? 1 : 0},${sq(e.rating)},${sq(r.e.rating)},${num(r.e.growth)},${num(r.e.infl)},${num(r.e.gdp)},${num(r.forced)},${r.reserveCrisis ? 1 : 0});`);
+
+      // D1 batch เป็น transaction: หากเขียนข้อมูลส่วนใดไม่สำเร็จ จะไม่ทำเครื่องหมายว่ารอบนี้เสร็จ
+      await qBatch(statements);
       results.push({ e, r, cur, old: e.rating });
     }
-    for (const [lender, amt] of income) st.push(`update economies set reserves=reserves+${num(amt)} where code=${sq(lender)};`);
-    for (let k = 0; k < st.length; k += 40) await q(st.slice(k, k + 40).join("\n"));
-    // ผลต่อค่าเงิน: ปรับเป็นเฟสผ่านระบบเดิม (ไม่กระโดดทีเดียว)
+
+    // รวมดอกเบี้ยที่ประเทศผู้กู้จ่ายให้ประเทศผู้ให้กู้ หลังบันทึกเศรษฐกิจทุกประเทศแล้ว
+    // ป้องกันการเขียนทับทุนสำรอง หากประเทศผู้ให้กู้ถูกประมวลผลทีหลังในลูปเดียวกัน
+    const paymentLenders = await q("select distinct lender_code from economy_lender_payments where cycle_key=? and applied=0", [day]);
+    for (const item of paymentLenders) {
+      const lender = sq(item.lender_code), cycle = sq(day);
+      await qBatch([
+        `update economies set reserves=coalesce(reserves,0)+(select coalesce(sum(amount),0) from economy_lender_payments where lender_code=${lender} and cycle_key=${cycle} and applied=0) where code=${lender};`,
+        `update economy_lender_payments set applied=1 where lender_code=${lender} and cycle_key=${cycle} and applied=0;`,
+      ]);
+    }
+
+    // ประมวลผลเฟสค่าเงินที่ยังค้างจากรอบนี้ แม้บอทจะรีสตาร์ตหลังบันทึกเศรษฐกิจแล้วก็ตาม
     let moved = 0;
-    for (const { e, r, cur } of results) {
-      if (cur.locked || Math.abs(r.pct) < 0.03) continue;
-      try { await phases.scheduleSrc(`econ:${e.code}:${day}`, e.code, r.pct, "ปัจจัยพื้นฐานทางเศรษฐกิจ", "เศรษฐกิจ"); moved++; } catch (err) { console.error("economy phases:", err.message); }
+    const pendingPhases = await q("select * from economy_tick_runs where cycle_key=? and phase_done=0", [day]);
+    for (const item of pendingPhases) {
+      try {
+        if (!item.locked && Math.abs(Number(item.pct) || 0) >= 0.03) {
+          await phases.scheduleSrc(`econ:${item.code}:${day}`, item.code, Number(item.pct), "ปัจจัยพื้นฐานทางเศรษฐกิจ", "เศรษฐกิจ");
+          moved++;
+        }
+        await q("update economy_tick_runs set phase_done=1 where code=? and cycle_key=?", [item.code, day]);
+      } catch (err) { console.error("economy phases:", err.message); }
     }
     if (moved) await phases.tick().catch(() => {});
     await loadProfiled(true);
-    await notifyAndReport(results, day);
+    await notifyAndReport(results, day).catch(err => console.error("economy.notifyAndReport:", err.message));
+    // ตราประจำรอบเขียนหลังประมวลผลครบเท่านั้น หาก D1 ล้มกลางทาง รอบถัดไปจะทำต่อเฉพาะประเทศที่ยังไม่สำเร็จ
+    await setMeta("eco_day", day);
     console.log(`[economy] ไตรมาสของ ${day}: ${results.length} ประเทศ ปรับค่าเงิน ${moved}`);
     return { n: results.length, moved };
   } catch (e) { console.error("economy.tick:", e.message); return { error: e.message }; }

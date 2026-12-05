@@ -3,6 +3,7 @@ import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlag
 import { RULES } from "./rules.js";
 import { adjustPositiveAppreciation } from "./fx-adjustment.js";
 import { isReadOnlyD1, makeD1Error } from "./d1-utils.js";
+import { supportMultiplier, positiveSupportCap, panelGroundedEffect } from "./rp-analysis.js";
 
 export const ctx = { bot: null };   // index.js กำหนดค่า ctx.bot เมื่อสร้างบอทแล้ว
 
@@ -62,8 +63,8 @@ const rows = j => Array.isArray(j)
 // ================= หลักเกณฑ์การคำนวณ =================
 // RP-BANK 3.1: ขอบเขตผลประเมินชุดเดียวกันทั้งระบบ ไม่ใช่คะแนนเป้าหมาย และไม่มีการยกผลขั้นต่ำ
 const VALUATION_MAX = RULES.valuation.maxAbsPct;
-const UPCAP = { none: 0.5, minor: 1.5, moderate: 3, major: 9.5, severe: VALUATION_MAX, collapse: 0 };
-const DOWNCAP = { none: 0.5, minor: 1.5, moderate: 3, major: 9.5, severe: VALUATION_MAX, collapse: 100 };
+const UPCAP = { none: 0.5, minor: 1.5, moderate: 6, major: VALUATION_MAX, severe: VALUATION_MAX, collapse: 0 };
+const DOWNCAP = { none: 0.5, minor: 1.5, moderate: 6, major: VALUATION_MAX, severe: VALUATION_MAX, collapse: 100 };
 const MINMAG = { none: 0, minor: 0, moderate: 0, major: 0, severe: 0, collapse: 0 };
 const ROLE_W = { owner: 3, official: 2, rep: 1 }, PUBLIC_W = 0.2, MAX_REACT_MSGS = 15;
 const ROLE_TH = { owner: "เจ้าของสกุลเงิน", official: "เจ้าหน้าที่รัฐ", rep: "ผู้แทน" };
@@ -574,6 +575,8 @@ const promptPanel = (world, issues, overview) => `คุณคือคณะก
 อัตราปัจจุบัน: ${overview}
 ประเด็นที่ต้องประเมิน: ${JSON.stringify(issues)}
 
+การอ่านแรงสนับสนุนระหว่างประเทศ: international_support เป็นจำนวนประเทศที่ผู้แทนซึ่งลงทะเบียนไว้แสดงปฏิกิริยาสนับสนุนสุทธิจากประเทศต้นทางแล้ว ใช้เป็นสัญญาณด้านความชอบธรรม/ความเชื่อมั่นได้เล็กน้อย แต่ห้ามนับเป็นหลักฐานว่าโครงการเกิดขึ้นจริง และห้ามใช้แทนกลไกเศรษฐกิจ
+
 บทบาทผู้เชี่ยวชาญ: เศรษฐกิจมหภาคและผลิตภาพ; การคลังและหนี้; นโยบายการเงินและเงินเฟ้อ; ดุลการชำระเงินและการค้า; เงินทุนเคลื่อนย้าย; เสถียรภาพสถาบันการเงิน; ตลาดแรงงาน; ความสามารถแข่งขัน; ผู้ตรวจสอบเชิงโต้แย้ง
 
 กรอบอ้างอิงเชิงวิธีวิทยา (ไม่ใช่การอ้างว่าเป็นสูตรภายในของหน่วยงาน):
@@ -593,6 +596,7 @@ const promptPanel = (world, issues, overview) => `คุณคือคณะก
 9) ผู้ตรวจสอบเชิงโต้แย้งต้องระบุการกล่าวเกินจริงและเหตุผลที่ควรลดน้ำหนัก
 10) ห้ามเปิดเผยสูตร น้ำหนัก คะแนนภายใน หรือรายละเอียดการสอบเทียบของระบบ
 11) ค่า low/base/high ของแต่ละประเทศคือผลเต็มเมื่อเรื่องนั้นเกิดขึ้นจริง หน่วย % ก่อนถ่วงตามสถานะ realization (ระบบถ่วง announced/rhetoric และความน่าเชื่อถือของแหล่งให้เองอีกชั้น ห้ามลดตัวเลขซ้ำเพราะเรื่องยังไม่ลงมือ) แต่ต้องไม่เกินขนาดที่เศรษฐกิจของประเทศนั้นรองรับ ประเด็นทั่วไปที่มีช่องทางส่งผลจริงอยู่ราว 0.3–2% ประเด็นหนักแน่นมากจึงเกิน 3%
+12) ต้องประเมินทุกสกุลเงินที่อยู่ใน affected ของประเด็นนั้น โดยใส่ direct ให้ครบทุก code แม้ผลสุทธิเป็นศูนย์ก็ต้องใส่ {low:0,base:0,high:0} พร้อมอธิบายใน views ห้ามละ code ที่ได้รับผลแล้วปล่อยให้ระบบตีความเป็น 0 โดยไม่ทราบว่าได้ตรวจหรือยัง หากไม่มีผลจริงให้ระบุเป็นศูนย์อย่างชัดเจน
 
 ตอบ JSON object เดียว:
 {"issues":[{"i":1,"realization":"done|in_progress|announced|rhetoric","realization_reason":"หลักฐานสั้น ๆ","channels":["trade"],"views":["macro: ...","fiscal: ...","monetary: ...","trade: ...","capital: ...","politics: ...","commodity: ...","behavior: ...","history: ...","redteam: ..."],"direct":{"XYZ":{"low":-1.2,"base":-0.6,"high":0.4}},"spillover":[{"code":"ABC","base":-0.2,"link":"ความเชื่อมโยงที่พิสูจน์ได้"}],"horizon":"วัน|สัปดาห์|เดือน","analogs":"กรณีเปรียบเทียบและข้อจำกัด","red_team":"ข้อกล่าวเกินจริงหรือเหตุผลที่ควรลดน้ำหนัก"}]}
@@ -604,6 +608,7 @@ const promptBatch = (world, overview, rel, batch) => `คุณเป็นค�
 
 บริบทพื้นหลัง (ห้ามใช้เป็นเหตุผลให้ค่าเงินเปลี่ยนโดยตัวมันเอง): ${String(world).slice(0, 400)}
 ประเด็นใหม่และผลสอบทานจากคณะผู้เชี่ยวชาญ: ${JSON.stringify(rel.map(({ src_msgs, ...r }) => r))}
+แรงสนับสนุนข้ามประเทศใน international_support ใช้เพิ่มความเชื่อมั่นได้เมื่อมีอย่างน้อย 2 ประเทศที่ไม่ใช่ประเทศต้นทาง แต่ไม่ใช่หลักฐานแทนการดำเนินงาน
 อัตราปัจจุบันและข้อมูลประเทศ: ${JSON.stringify(batch)}
 
 กรอบอ้างอิงเชิงวิธีวิทยา ไม่ใช่การอ้างว่าเป็นแบบจำลองหรือสูตรภายในของหน่วยงาน:
@@ -637,7 +642,7 @@ J. Red team: เหตุใดผลอาจน้อยกว่า กลั
 - ห้ามใช้ความรุนแรงของถ้อยคำเป็นตัวแทนขนาดเศรษฐกิจ
 - หากไม่มีข้อมูลเศรษฐกิจประเทศ ให้ลด confidence และห้ามสร้างตัวเลข GDP/ทุนสำรอง/เงินทุนขึ้นเอง
 - ผลรอบปกติต้องสมดุลกับหลักฐาน ไม่จำกัดให้ทุกสกุลเงินเปลี่ยนเพียงเล็กน้อย หากผลสุทธิเกิน 4% ต้องมีหลักฐานอิสระหลายประเด็นและข้อมูลเศรษฐกิจรองรับ พร้อมผ่านการตรวจสอบเชิงลึกอีกหนึ่งขั้น; ห้ามใช้ระดับวิกฤตจากถ้อยคำหรือเหตุการณ์เดียว
-- เหตุการณ์ดีหรือร้ายมาก ๆ ที่ \"done\" ชัดเจน กระทบเศรษฐกิจสกุลนั้นโดยตรงอย่างหนัก และมีหลักฐานอิสระจากหลายประเด็นหลายแหล่ง อาจประเมินผลสุทธิในช่วง 8–12% ได้ (ตัวเลขในตัวอย่าง JSON เป็นเพียงรูปแบบ ไม่ใช่ขนาดที่ควรให้) แต่ถ้อยคำ ประกาศแผน หรือเหตุการณ์เดียวห้ามเกิน 4% และอย่าให้ทุกสกุลเงินใกล้เพดาน
+- เหตุการณ์ดีหรือร้ายมากที่ done ชัดเจน กระทบเศรษฐกิจโดยตรงและมีหลักฐานอิสระหลายประเด็น อาจประเมิน 8–12%; ผลเกิน 12 ถึง 15% ใช้ได้เฉพาะกรณีพิเศษที่มีหลักฐานเศรษฐกิจครบถ้วนและแรงสนับสนุนข้ามประเทศหลายประเทศ โดยต้องผ่านผู้ตรวจสอบขั้นสุดท้าย
 - effect_pct ของแต่ละ factor คือผลเมื่อเรื่องนั้นเกิดขึ้นจริงตามประมาณการของคณะผู้เชี่ยวชาญ (ระบบถ่วงตามสถานะ announced/rhetoric และความน่าเชื่อถือให้เองอีกชั้น ห้ามลดซ้ำ) และ change_pct ต้องสอดคล้องกับผลรวมสุทธิของ factors ห้ามตอบ 0 โดยปริยายเมื่อมีประเด็นที่เกี่ยวข้องและมีค่าประมาณการรองรับ
 - confidence สะท้อนคุณภาพและความเป็นอิสระของหลักฐาน ไม่ใช่ความมั่นใจในการเขียน
 - factors ไม่เกิน 4 รายการ ต้องอ้าง issue จริง ระบุ direct/indirect และกลไกส่งผ่าน
@@ -655,8 +660,8 @@ const promptHighImpactReview = (world, rel, candidates) => `คุณเป็�
 ประเด็นและหลักฐานที่ตรวจสอบได้: ${JSON.stringify(rel.map(({src_msgs,...r})=>r))}
 ผลที่ต้องตรวจ: ${JSON.stringify(candidates)}
 
-ตรวจทีละสกุลเงินโดยทำ red-team review: (1) หลักฐานอิสระอย่างน้อย 2 ประเด็นและมากกว่า 1 แหล่งหรือไม่ (2) ข้อมูลเศรษฐกิจประเทศรองรับขนาดผลหรือไม่ (3) causal chain ไปถึงอุปสงค์/อุปทาน FX ชัดหรือไม่ (4) มีการนับเหตุการณ์ซ้ำหรือผลที่ตลาดรับรู้แล้วหรือไม่ (5) ปัจจัยหักล้าง/ต้นทุน/เงินทุนไหลออกถูกนับครบหรือไม่ (6) หากลดผลลงครึ่งหนึ่งยังอธิบายได้ดีกว่าหรือไม่
-อนุมัติผลเกิน 4% เฉพาะเมื่อข้อมูลเศรษฐกิจจริงในโลกจำลองและหลักฐานหลายด้านสอดคล้องกันอย่างหนักแน่น หากไม่ผ่าน ให้ปรับตัวเลขกลับมาไม่เกิน 4% หรือต่ำกว่านั้นตามหลักฐาน ห้ามสร้าง issue หรือข้อมูลเศรษฐกิจใหม่ ห้ามเพิ่ม factor ที่ไม่มีอยู่จริง ห้ามให้คะแนนจากจำนวนข้อความหรือสถานะ/ตำแหน่งผู้กล่าว
+ตรวจทีละสกุลเงินโดยทำ red-team review: ตรวจ causal chain ไปถึงอุปสงค์/อุปทาน FX การนับซ้ำ ผลที่ตลาดรับรู้แล้ว ปัจจัยหักล้าง ต้นทุน และเงินทุนไหลออก
+ผล 4–10% อนุมัติได้เมื่อผ่านอย่างใดอย่างหนึ่ง: (ก) มีอย่างน้อย 2 ประเด็นอิสระจากมากกว่า 1 แหล่ง พร้อมข้อมูลเศรษฐกิจ หรือ (ข) มีหลักฐานการลงมือทำอย่างน้อย 1 ประเด็น มีผู้สนับสนุนต่างประเทศสุทธิอย่างน้อย 2 ประเทศ มีข้อมูลเศรษฐกิจ และความเชื่อมั่นรวมอย่างน้อย 0.88 โดย causal chain ต้องชัดและไม่ถูกหักล้างจนผลสุทธิใกล้ศูนย์ หากไม่ผ่านให้ปรับกลับมาไม่เกิน 4% หรือต่ำกว่าตามหลักฐาน ผลเกิน 12% ต้องมีผู้สนับสนุนต่างประเทศอย่างน้อย 3 ประเทศ ประเด็นอิสระอย่างน้อย 3 เรื่อง ความเชื่อมั่นอย่างน้อย 0.92 มีข้อมูลเศรษฐกิจประเทศ และประเด็นที่นำมาคิดต้องอยู่ในสถานะ done ทั้งหมด ห้ามสร้าง issue หรือข้อมูลเศรษฐกิจใหม่ ห้ามเพิ่ม factor ที่ไม่มีอยู่จริง ห้ามให้คะแนนจากจำนวนข้อความหรือสถานะ/ตำแหน่งผู้กล่าว
 ตอบ JSON array เท่านั้น: [{"code":"XYZ","approved":true,"change_pct":5.2,"severity":"major","confidence":0.9,"reason":"เหตุผลหลังตรวจซ้ำ","factors":[{"src":"rep","issue":1,"kind":"direct","effect_pct":4.5}],"red_team":"ข้อโต้แย้งที่ตรวจแล้ว"}] โดย approved เป็น true/false; factors ต้องอ้าง issue เดิมเท่านั้นและรักษา src/issue/kind เดิม; หากไม่ผ่าน approved=false และ change_pct ต้องไม่เกิน 4% ในค่าสัมบูรณ์`;
 
 
@@ -664,15 +669,19 @@ const promptHighImpactReview = (world, rel, candidates) => `คุณเป็�
 // ไม่มีคะแนนฐานตามชนิดข่าวหรือระดับถ้อยคำอีกต่อไป: หากคณะผู้วิเคราะห์ไม่ให้ค่าที่มีหลักฐานรองรับ ระบบไม่สร้างคะแนนสำรองขึ้นเอง
 // ตัวคูณตามสถานะความเป็นจริง: สิ่งที่เกิดขึ้นแล้วมีน้ำหนักเต็ม นโยบายที่ยังไม่ลงมือทำมีน้ำหนักน้อยมาก
 const REAL_MULT = RULES.valuation.realMult;   // ปรับได้ที่ rules.js (valuation.realMult)
-const smoothImpact = value => { const n = Number(value) || 0, a = Math.abs(n); return a < 0.001 ? 0 : Math.sign(n) * (a / (1 + a / RULES.valuation.eventScale)); };
+const smoothImpact = value => { const n = Number(value) || 0, a = Math.abs(n); return a < 0.001 ? 0 : Math.sign(n) * (a / (1 + a / Math.max(1, RULES.valuation.eventScale))); };
 const sourceTrust = src => {
   const t = Number(RULES.valuation.sourceTrust?.[String(src || "world").toLowerCase()]) || 0.5, f = Number(RULES.valuation.sourceTrustFloor) || 0;
   return f + (1 - f) * t;
 };
 const evidenceQuality = issue => {
   const c = Number(issue?.credibility), r = Number(issue?.relevance);
-  if (Number.isFinite(c) && Number.isFinite(r)) return clamp(Math.sqrt(clamp(c, 0, 1) * clamp(r, 0, 1)), 0.15, 1);
-  return RULES.valuation.evidenceFallback;
+  if (Number.isFinite(c) && Number.isFinite(r)) {
+    // ความน่าเชื่อถือ/ความเกี่ยวข้องยังมีผล แต่ไม่คูณลดจนผลที่มีหลักฐานจริงหายเหลือ 0.0x%
+    const raw = Math.sqrt(clamp(c, 0, 1) * clamp(r, 0, 1));
+    return clamp(0.55 + 0.45 * raw, 0.65, 1);
+  }
+  return Math.max(0.65, Number(RULES.valuation.evidenceFallback) || 0.4);
 };
 const REAL_TH = { done: "เกิดขึ้นแล้ว", in_progress: "กำลังดำเนินการ", announced: "ประกาศหรือสัญญา ยังไม่ลงมือทำ", rhetoric: "คำพูด ยังไม่มีการลงมือทำ" };
 const REAL_ORDER = ["rhetoric", "announced", "in_progress", "done"];
@@ -704,10 +713,7 @@ function calibrate(x, issues, code) {
     const isIndirect = !isDirect && (indirectCodes.includes(codeKey) || spillCodes.includes(codeKey));
     if (!isDirect && !isIndirect) continue;
     const realization = issue.realization in REAL_MULT ? issue.realization : "announced";
-    const raw = Number(f.effect_pct) || 0;
-    if (!raw) continue;
-    const direction = issue.direction === "positive" ? 1 : issue.direction === "negative" ? -1 : 0;
-    if (direction && Math.sign(raw) !== direction) continue;
+    const raw = Number(f.effect_pct) || 0; // เก็บค่า batch ไว้ตรวจสอบย้อนหลัง ไม่ใช้ลดค่าประเมินรายประเทศซ้ำ
     const quality = evidenceQuality(issue);
     const panelDirect = issue.panel?.direct?.[codeKey];
     const panelSpill = spill.find(v => String(v.code || '').toUpperCase() === codeKey);
@@ -715,16 +721,17 @@ function calibrate(x, issues, code) {
     const panelHigh = Number(isDirect ? panelDirect?.high : panelSpill?.high);
     // ต้องมีค่าประมาณการจาก panel รองรับทั้งผลตรงและผลทางอ้อม ไม่รับตัวเลขที่ batch AI สร้างขึ้นเอง
     if (!Number.isFinite(panelBase) || Math.abs(panelBase) < 0.001) continue;
-    if (direction && Math.sign(panelBase) !== direction) continue;
-    const maxBound = Math.min(RULES.valuation.maxIssueDirectPct, Number.isFinite(panelHigh) && Math.abs(panelHigh) > 0
-      ? Math.max(Math.abs(panelBase), Math.abs(panelHigh)) : Math.abs(panelBase) * 1.15);
-    const grounded = Math.sign(raw) * Math.min(Math.abs(raw), maxBound);
-    let adjusted = grounded * REAL_MULT[realization] * quality * sourceTrust(issue.src);
+    // ใช้ทิศทาง/ขนาดจากคณะผู้เชี่ยวชาญรายประเทศ ไม่ลดซ้ำตามค่า batch หรือทิศทางจากขั้นสกัดข่าว
+    const grounded = panelGroundedEffect(panelBase, panelHigh, RULES.valuation.maxIssueDirectPct);
+    const supportCount = Number(issue.international_support?.count) || 0;
+    const supportFactor = grounded > 0 ? supportMultiplier(supportCount) : 1;
+    let adjusted = grounded * REAL_MULT[realization] * quality * sourceTrust(issue.src) * supportFactor;
     if (isIndirect) adjusted = clamp(adjusted * 0.4, -INDIRECT_CAP, INDIRECT_CAP);
     if (Math.abs(adjusted) < 0.001) continue;
     if (isIndirect) indirect += adjusted;
     else { direct += adjusted; hasDirect = true; }
-    rows.push({ issue: Number(f.issue), realization, before: +raw.toFixed(2), after: +adjusted.toFixed(3), indirect: isIndirect, quality: +quality.toFixed(2) });
+    rows.push({ issue: Number(f.issue), realization, before: +raw.toFixed(2), after: +adjusted.toFixed(3), indirect: isIndirect,
+      quality: +quality.toFixed(2), support_countries: supportCount, support_factor: +supportFactor.toFixed(2) });
     any = true;
     if (realization === "done" || realization === "in_progress") low = false;
   }
@@ -752,21 +759,18 @@ function fallbackFromIssues(code, issues) {
     const panelDirect = direct ? issue.panel?.direct?.[codeKey] : null;
     const base = Number(direct ? panelDirect?.base : spill?.base);
     if (!Number.isFinite(base) || Math.abs(base) < RULES.valuation.minEffectPct) continue;
-    const direction = issue.direction === 'positive' ? 1 : issue.direction === 'negative' ? -1 : 0;
-    if (direction && Math.sign(base) !== direction) continue;
-
     const high = Number(direct ? panelDirect?.high : spill?.high);
-    const bound = Number.isFinite(high) && Math.abs(high) > 0 ? Math.max(Math.abs(base), Math.abs(high)) : Math.abs(base) * 1.35;
-    const grounded = Math.sign(base) * Math.min(Math.abs(base), bound);
-    let raw = grounded * REAL_MULT[realization] * quality;
-    if (indirect) raw = clamp(raw * 0.45 * regionFactor(affected, codeKey), -INDIRECT_CAP, INDIRECT_CAP);
+    const grounded = panelGroundedEffect(base, high, RULES.valuation.maxIssueDirectPct);
+    const supportCount = Number(issue.international_support?.count) || 0;
+    // effect_pct เป็นค่าประมาณเต็มจากคณะผู้เชี่ยวชาญ; calibrate() จะถ่วง realization/quality/source เพียงครั้งเดียว
+    const raw = grounded;
     if (Math.abs(raw) < RULES.valuation.minEffectPct) continue;
     rows.push({
       src: issue.src === 'owner' ? 'owner' : issue.src === 'rep' ? 'rep' : issue.src === 'public' ? 'public' : 'world',
       label: String(issue.headline || 'ประเด็นเศรษฐกิจ').slice(0, 80),
       issue: Number(issue.i), kind: direct ? 'direct' : 'indirect', msgs: (issue.msgs || []).slice(0, 4),
       mech: `${direct ? 'ผลโดยตรง' : `ผลทางอ้อม${spill?.link ? ` ผ่าน${spill.link}` : ''}`} · ประมาณการจากคณะผู้วิเคราะห์`,
-      effect_pct: +raw.toFixed(3), weight: +quality.toFixed(2),
+      effect_pct: +raw.toFixed(3), weight: +quality.toFixed(2), support_countries: supportCount,
     });
   }
   if (!rows.length) return null;
@@ -788,10 +792,20 @@ function fallbackFromIssues(code, issues) {
   };
 }
 
+function externalSupportFromIssues(issueRows = []) {
+  const countries = new Set();
+  for (const issue of issueRows) for (const code of (issue.international_support?.countries || [])) {
+    const value = String(code || "").toUpperCase();
+    if (/^[A-Z0-9]{2,8}$/.test(value)) countries.add(value);
+  }
+  return { countries: [...countries].sort(), count: countries.size };
+}
+
 function decide(c, x, issues) {
   if (!x) return { ch: 0, zero: false, sev: "none", conf: 1, reason: "ไม่พบเหตุการณ์ใหม่ที่เกี่ยวข้อง", factors: [] };
   const rawSeverity = typeof x.severity === "string" && x.severity in UPCAP ? x.severity : "minor";
-  const sev = rawSeverity === "collapse" && x._verifiedCollapse !== true ? "severe" : rawSeverity;
+  let sev = rawSeverity === "collapse" && x._verifiedCollapse !== true ? "severe" : rawSeverity;
+  if (Math.abs(Number(x.change_pct) || 0) > 4 && ["none", "minor", "moderate"].includes(sev)) sev = "major";
   const issueById = new Map((issues || []).map(issue => [Number(issue.i), issue]));
   const factors = (Array.isArray(x.factors) ? x.factors : []).slice(0, 6).map(f => ({
     src: String(issueById.get(Number(f.issue))?.src || f.src || "world").slice(0, 12), label: String(f.label || "").slice(0, 80),
@@ -804,13 +818,26 @@ function decide(c, x, issues) {
   let conf = Number(x.confidence); conf = isFinite(conf) ? clamp(conf, 0, 1) : 0.45;
   let ch = Number(x.change_pct); if (!isFinite(ch)) ch = 0;
   const calc = { ai: +ch.toFixed(2), capped: null, conf_mult: 1, floored: false, fb: !!x._fb, cal: null };
+  const factorIssues = [...new Set(factors.map(f => Number(f.issue)).filter(Number.isFinite))]
+    .map(id => issueById.get(id)).filter(Boolean);
+  const internationalSupport = externalSupportFromIssues(factorIssues);
+  const supportCount = internationalSupport.count;
+  const supportedPositiveCap = positiveSupportCap(supportCount, RULES.valuation.singleIssuePct);
+  calc.international_support = { countries: internationalSupport.countries, count: supportCount,
+    multiplier: supportMultiplier(supportCount) };
   const cal = x._bypass ? null : calibrate(x, issues, c.code);
   if (cal) {
     const before = ch;
-    ch = cal.ch === 0 ? 0 : Math.sign(before) === Math.sign(cal.ch) ? Math.sign(cal.ch) * Math.min(Math.abs(cal.ch), Math.abs(before)) : cal.ch;
-    calc.cal = { before: +before.toFixed(2), after: +ch.toFixed(2), rows: cal.rows.slice(0, 5) };
+    // ค่าประเมินรายประเทศจากคณะผู้เชี่ยวชาญเป็นฐานหลัก; batch AI ใช้จัดกลุ่ม factors ไม่ใช่เพดานลดคะแนนซ้ำ
+    // แต่เมื่อผ่าน high-impact red-team แล้ว ต้องเคารพผลตรวจขั้นสุดท้ายเป็นเพดานอีกชั้น
+    const finalReview = x._highReviewPassed === true && x._reviewPrecheck !== true;
+    if (finalReview) {
+      ch = before === 0 || Math.sign(before) !== Math.sign(cal.ch)
+        ? 0 : Math.sign(cal.ch) * Math.min(Math.abs(cal.ch), Math.abs(before));
+    } else ch = cal.ch;
+    calc.cal = { before: +before.toFixed(2), after: +ch.toFixed(2), rows: cal.rows.slice(0, 5), final_review_cap: finalReview };
     if (cal.low) { const lo = RULES.valuation.lowEvidencePct; ch = clamp(ch, -lo, lo); calc.low_evidence = true; }
-    if (cal.low || ownerOnly) calc.unverified = true;      // ยังไม่มีหลักฐานลงมือจริง: นับเข้างบสะสม (applyUnverifiedBudget)   // ไม่มีเรื่องที่ลงมือแล้ว: ผลไม่เกิน lowEvidencePct
+    if (cal.low || (ownerOnly && supportCount < 2)) calc.unverified = true; // คำกล่าวเจ้าของประเทศล้วนต้องจำกัดงบสะสม เว้นแต่มีแรงสนับสนุนต่างประเทศสุทธิอย่างน้อย 2 ประเทศ
   }
 
   // Collapse ต้องมาจากเหตุการณ์วิกฤตที่ผ่านระบบเฉพาะ ไม่อนุญาตให้ข้อความ RP หรือโมเดลตั้งสถานะเอง
@@ -826,14 +853,15 @@ function decide(c, x, issues) {
     if (!x._bypass) {
       // ป้องกันการปั่นคะแนน: แหล่งเดียว/ประเด็นเดียว/คำกล่าวของเจ้าของไม่สร้างแรงกระแทกขนาดใหญ่
       if (!factors.length) ch = 0;
-      else if (ownerOnly) ch = clamp(ch, -RULES.valuation.ownerOnlyPct, RULES.valuation.ownerOnlyPct);
-      else if (independentIssues <= 1 || sourceKinds.size <= 1) ch = clamp(ch, -RULES.valuation.singleIssuePct, RULES.valuation.singleIssuePct);
+      else if (ownerOnly) ch = clamp(ch, -RULES.valuation.ownerOnlyPct, ch > 0 ? Math.max(RULES.valuation.ownerOnlyPct, supportedPositiveCap) : RULES.valuation.ownerOnlyPct);
+      else if (independentIssues <= 1 || sourceKinds.size <= 1) ch = clamp(ch, -RULES.valuation.singleIssuePct, ch > 0 ? supportedPositiveCap : RULES.valuation.singleIssuePct);
 
-      // หากไม่มีงบเศรษฐกิจจริงประกอบ จะไม่อนุมานผลระดับใหญ่จากข้อความ RP อย่างเดียว
-      if (!c.economyProfile) ch = clamp(ch, -RULES.valuation.noProfilePct, RULES.valuation.noProfilePct);
+      // หากไม่มีข้อมูลมหภาคจริง จำกัดผลตามปกติ แต่เปิดพื้นที่ให้กรณีมีแรงสนับสนุนข้ามประเทศที่ตรวจนับได้
+      if (!c.economyProfile) ch = clamp(ch, -RULES.valuation.noProfilePct, ch > 0 ? Math.max(RULES.valuation.noProfilePct, supportedPositiveCap) : RULES.valuation.noProfilePct);
     }
     ch = clamp(ch, -VALUATION_MAX, VALUATION_MAX);
     if (Math.abs(ch) > RULES.valuation.highReviewPct && x._highReviewPassed !== true) ch = Math.sign(ch) * RULES.valuation.highReviewPct;
+    if (!x._reviewPrecheck && ch > 12 && x._exceptionalReviewAllowed !== true) ch = 12;
     if (sev === "collapse") ch = Math.max(ch, -VALUATION_MAX);
   }
   if (ch > 0 && c.pressureU > 0) { const f = 1 - Math.min(DAMP_MAX, c.pressureU / 80); ch *= f; calc.damp = +f.toFixed(2); }
@@ -903,6 +931,7 @@ function explainFields(x) {
   if (c.bg) steps.push(`ปรับตามปัจจัยเบื้องหลังของระบบ ${sgn(c.bg)}`);
   if (n != null && o > 0) steps.push(`ผลสุดท้าย ${n > 0 ? sgn(pct(n, o)) : "สูญเสียมูลค่าทั้งหมด"} จาก ${fmt(o)} เป็น ${fmt(n)} USD`);
   if (f.phases) steps.push(`ทยอยปรับเป็น ${f.phases} เฟส ห่างกันเฟสละ ${PHASE_MIN} นาที`);
+  if (c.international_support?.count) steps.push(`แรงสนับสนุนจากต่างประเทศ ${c.international_support.count} ประเทศ (${(c.international_support.countries || []).join(", ")}) · ตัวคูณ ${c.international_support.multiplier} เท่า`);
   if (steps.length) out.push({ name: "วิธีคำนวณขนาดการเปลี่ยนแปลง", value: clip(steps.map((t, k) => `${k + 1}. ${t}`).join("\n")) });
   // embed ของ Discord รวมกันได้ไม่เกิน 6000 ตัวอักษร: คงสาเหตุและวิธีคำนวณไว้เสมอ ย่อส่วนที่มาเมื่อยาวเกิน
   let total = out.reduce((a, b) => a + b.name.length + b.value.length, 0);

@@ -1,10 +1,12 @@
 // บัญชีเงินคลัง v5.5: เบิก (draw) · ถอน (withdraw จากทุนสำรอง/กองทุน) · ฝาก (deposit) · โอน (transfer) · ปรับยอดโดยผู้ดูแล · คืนรายการ
 // และ "หักเงินอัตโนมัติทันที" เมื่อผู้เล่นโรลเพลย์ใช้เงินของรัฐ (อ่านข้อความโรลของเจ้าของสกุลเงิน)
 // ยอดคงเหลืออยู่ที่ economies.treasury (เงินคลังสุทธิ) และ cash (เงินสดรวม) · ทุกรายการลง treasury_ledger และกระทบสูตรเศรษฐกิจจริง
-import { q, sq, askGemini, dm, sendPrivate, ctx, COL, foot } from "./lib.js";
+import { q, qBatch, sq, askGemini, dm, sendPrivate, ctx, COL, foot } from "./lib.js";
+import { randomUUID } from "node:crypto";
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
 import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
+import { localSpendingFlow } from "./economy-accounting.js";
 
 const R = RULES.treasury.rp, usd = economy.usd;
 const sqn = v => (v == null ? "NULL" : sq(String(v)));
@@ -31,9 +33,13 @@ export async function postEntry({ code, kind, signed, category = null, purpose =
   }
   const st = [];
   let upd = `treasury=${num(newBal)}, cash=max(0,coalesce(cash,0)+${num(signed + shortfall)})`;
+  let circulation = 0;
   if (spend && signed < 0) {
     const out = -signed, pct = out / e.gdp * 100;
-    upd += `, shock=min(8,coalesce(shock,0)+${num(Math.min(2, 0.5 * pct))}), invest_pool=coalesce(invest_pool,0)+${num(out * (POOL[category] ?? POOL.other))}`;
+    // เงินที่เบิกจากคลังไม่ได้หายไป: คืนเข้าสู่เงินหมุนเวียนของครัวเรือน/ธุรกิจในประเทศ
+    const flow = localSpendingFlow(out);
+    circulation = flow.circulation;
+    upd += `, money=coalesce(money,0)+${num(flow.moneySupplyDelta)}, shock=min(8,coalesce(shock,0)+${num(Math.min(2, 0.5 * pct))}), invest_pool=coalesce(invest_pool,0)+${num(out * (POOL[category] ?? POOL.other))}`;
   }
   if (sets) upd += ", " + sets;
   st.push(`update economies set ${upd} where code=${sq(code)};`);
@@ -42,7 +48,7 @@ export async function postEntry({ code, kind, signed, category = null, purpose =
     st.push(`insert into econ_debts (code,kind,lender,principal,rate,purpose) values (${sq(code)},'domestic',NULL,${num(shortfall)},${num(economy.baseRate ? economy.baseRate("domestic", e, e.rating) : 5)},'auto');`);
     st.push(`insert into econ_log (code,kind,amount,detail) values (${sq(code)},'borrow',${num(shortfall)},${sq("auto/ชดเชยรายจ่ายนอกงบ " + usd(shortfall))});`);
   }
-  st.push(`insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,counter,by_id,source,ref) values (${sq(code)},${sq(kind)},${num(Math.abs(signed))},${num(signed)},${num(newBal)},${sqn(category)},${sq(String(purpose).slice(0, 300))},${sqn(counter)},${sq(String(by))},${sq(source)},${sqn(ref)});`);
+  st.push(`insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,counter,by_id,source,ref,circulation) values (${sq(code)},${sq(kind)},${num(Math.abs(signed))},${num(signed)},${num(newBal)},${sqn(category)},${sq(String(purpose).slice(0, 300))},${sqn(counter)},${sq(String(by))},${sq(source)},${sqn(ref)},${num(circulation)});`);
   await q(st.join("\n"));
   const id = (await q("select max(id) as id from treasury_ledger where code=?", [code]))[0]?.id;
   return { ok: true, id, balance: newBal, before: bal, shortfall };
@@ -66,6 +72,46 @@ export async function depositTo(code, target, amount, by) {
   const col = target === "invest" ? "invest_pool" : "reserves";
   return postEntry({ code, kind: "deposit", signed: -amount, category: col === "reserves" ? "reserves" : "invest", purpose: `ฝากเข้า${col === "reserves" ? "ทุนสำรอง" : "กองทุนลงทุน"}`, by, sets: `${col}=coalesce(${col},0)+${num(amount)}` });
 }
+// ธุรกรรม FX แยกจากเงินคลัง: รับเงินตราต่างประเทศเข้าทุนสำรอง หรือใช้ USD ซื้อคืนสกุลเงินและดูดซับปริมาณเงิน
+export async function fxOperation(code, action, amount, purpose, by) {
+  code = String(code || "").toUpperCase();
+  amount = Number(amount);
+  if (!(amount > 0) || !Number.isFinite(amount)) return { ok: false, why: "จำนวนเงินต้องมากกว่า 0 USD" };
+  const e = await economy.loadEco(code);
+  if (!e) return { ok: false, why: `${code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ (/economy setup)` };
+  const id = randomUUID().replace(/-/g, "").slice(0, 20);
+  const ref = `fx:${id}`;
+  const bal = Number(e.treasury || 0);
+  if (action === "reserve_in") {
+    await qBatch([
+      `update economies set reserves=coalesce(reserves,0)+${num(amount)} where code=${sq(code)};`,
+      `insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,by_id,source,ref,circulation)
+        values (${sq(code)},'fx_reserve_in',${num(amount)},0,${num(bal)},'fx',${sq(String(purpose || "เงินตราต่างประเทศไหลเข้าทุนสำรอง").slice(0,300))},${sq(by)},'cmd',${sq(ref)},0);`,
+      `insert into econ_log (code,kind,amount,detail) values (${sq(code)},'fx_reserve_in',${num(amount)},${sq(String(purpose || "เงินตราต่างประเทศไหลเข้าทุนสำรอง").slice(0,300))});`,
+    ]);
+    return { ok: true, action, amount, reserves: Number(e.reserves || 0) + amount, treasury: bal, id: ref };
+  }
+  if (action !== "intervention") return { ok: false, why: "ไม่รู้จักประเภทธุรกรรม FX" };
+  const floor = Math.max(0, Number(e.gdp || 0) * 0.02);
+  const available = Math.max(0, Number(e.reserves || 0) - floor);
+  const money = Math.max(0, Number(e.money || 0));
+  const cap = Math.min(available, money * 0.2);
+  if (amount > cap) return { ok: false, why: `ซื้อคืนได้ไม่เกิน ${usd(cap)} ต่อรายการ (ทุนสำรองที่ใช้ได้ ${usd(available)} หลังกันสำรองขั้นต่ำ 2% GDP และไม่เกิน 20% ของปริมาณเงิน)` };
+  // ปริมาณเงินในระบบจัดเก็บเป็นมูลค่าเทียบ USD จึงดูดกลับในมูลค่าเดียวกับ USD ที่ใช้ซื้อคืน
+  const impactPct = Math.max(0.03, Math.min(1.5, 0.35 * amount / Math.max(1, money) * 100));
+  await qBatch([
+    `update economies set reserves=max(0,coalesce(reserves,0)-${num(amount)}), money=max(0,coalesce(money,0)-${num(amount)}) where code=${sq(code)};`,
+    `insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,by_id,source,ref,circulation)
+      values (${sq(code)},'fx_intervention',${num(amount)},0,${num(bal)},'fx',${sq(String(purpose || "ธนาคารกลางซื้อคืนสกุลเงิน").slice(0,300))},${sq(by)},'cmd',${sq(ref)},${num(-amount)});`,
+    `insert into econ_log (code,kind,amount,detail) values (${sq(code)},'fx_intervention',${num(amount)},${sq(`ใช้ทุนสำรองซื้อคืนและดูดซับเงินหมุนเวียน · ${String(purpose || "").slice(0,220)}`)});`,
+  ]);
+  let phaseError = null;
+  try {
+    const phases = await import("./phases.js");
+    await phases.scheduleSrc(ref, code, impactPct, "ธนาคารกลางใช้ทุนสำรองซื้อคืนสกุลเงินและดูดซับสภาพคล่อง", "FX intervention");
+  } catch (err) { phaseError = err.message; console.error("treasury.fxOperation phase:", err.message); }
+  return { ok: true, action, amount, reserves: Number(e.reserves || 0) - amount, money: money - amount, treasury: bal, impactPct, id: ref, phaseError };
+}
 // โอนให้ประเทศอื่น (หักผู้ส่ง เพิ่มผู้รับ ทันที)
 export async function transfer(from, to, amount, purpose, by) {
   from = String(from).toUpperCase(); to = String(to).toUpperCase();
@@ -85,7 +131,10 @@ export async function refund(id, by) {
   if (!r) return { ok: false, why: `ไม่พบรายการ #${id}` };
   if (r.refunded) return { ok: false, why: "รายการนี้ถูกคืนไปแล้ว" };
   if (!["draw", "rp_spend", "credit", "debit"].includes(r.kind)) return { ok: false, why: "คืนได้เฉพาะรายการเบิก/หักจากโรล/ปรับยอดของผู้ดูแล (การโอนและการถอนให้ทำรายการย้อนกลับเอง)" };
-  const res = await postEntry({ code: r.code, kind: "refund", signed: -r.signed, category: r.category, purpose: `คืนรายการ #${r.id}: ${r.purpose || ""}`, by, source: "admin", ref: `refund:${r.id}`, overdraft: true });
+  const undoCirculation = Math.max(0, Number(r.circulation) || 0);
+  const res = await postEntry({ code: r.code, kind: "refund", signed: -r.signed, category: r.category,
+    purpose: `คืนรายการ #${r.id}: ${r.purpose || ""}`, by, source: "admin", ref: `refund:${r.id}`, overdraft: true,
+    sets: undoCirculation > 0 ? `money=max(0,coalesce(money,0)-${num(undoCirculation)})` : "" });
   if (res.ok) await q("update treasury_ledger set refunded=1 where id=?", [r.id]);
   return res;
 }

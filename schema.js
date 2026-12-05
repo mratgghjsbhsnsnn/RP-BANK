@@ -1,6 +1,7 @@
 // ตารางใหม่ของระบบเงินรวม ทองคำ โหมดทดสอบ การแจ้งเตือนราคา และบันทึกการแก้ไข
 // บอทสร้างให้อัตโนมัติเมื่อเริ่มทำงาน (create table if not exists) ไม่กระทบตารางเดิม
 import { q, qBatch } from "./lib.js";
+import { expandCurrencyKindCheck, renameCurrenciesCreateSql, quoteSqlIdentifier } from "./currency-schema-compat.js";
 
 export const SCHEMA = [
   // ข้อมูลเฉพาะของสกุลเงินรวม (ตัวสกุลเงินอยู่ในตาราง currencies โดย kind = 'union')
@@ -390,11 +391,45 @@ export const SCHEMA = [
      category text, purpose text, counter text, by_id text,
      source text,                          -- cmd | rp | admin | system
      ref text,                             -- กันบันทึกซ้ำ (เช่น รหัสข้อความโรล)
+     circulation real not null default 0, -- ผลต่อเงินหมุนเวียนนอกภาครัฐ (+ คืนสู่ตลาด / - ดูดกลับด้วยภาษี)
      refunded integer not null default 0,
      created_at text default (datetime('now'))
    );`,
   `create unique index if not exists ix_tl_ref on treasury_ledger(ref) where ref is not null;`,
   `create index if not exists ix_tl_code on treasury_ledger(code, id);`,
+  // รายงานปิดปีงบประมาณและป้องกันประมวลผลไตรมาสซ้ำเมื่อ D1 สะดุดระหว่างทำงาน
+  `create table if not exists economy_fiscal_years (
+     code text not null, fiscal_year integer not null,
+     tax_total real not null default 0, tariff_total real not null default 0,
+     export_total real not null default 0, import_total real not null default 0,
+     spend_total real not null default 0, interest_total real not null default 0,
+     gdp real, population real, closed_at text default (datetime('now')),
+     primary key (code, fiscal_year)
+   );`,
+  `create table if not exists economy_tick_runs (
+     code text not null, cycle_key text not null,
+     pct real not null default 0, locked integer not null default 0,
+     old_rating text, new_rating text, growth real, infl real, gdp real,
+     forced real not null default 0, reserve_crisis integer not null default 0,
+     phase_done integer not null default 0,
+     processed_at text default (datetime('now')),
+     primary key (code, cycle_key)
+   );`,
+  `create index if not exists ix_etr_cycle on economy_tick_runs(cycle_key, phase_done);`,
+  `create table if not exists economy_lender_payments (
+     debtor_code text not null, cycle_key text not null, lender_code text not null,
+     amount real not null default 0, applied integer not null default 0,
+     primary key (debtor_code, cycle_key, lender_code)
+   );`,
+  `create index if not exists ix_elp_pending on economy_lender_payments(cycle_key, applied, lender_code);`,
+  // สำเนาประวัติก่อนคำสั่งลบ เพื่อให้ผู้ดูแลกู้คืนได้ภายหลัง
+  `create table if not exists history_archives (
+     id integer primary key autoincrement,
+     archive_id text not null, code text not null, table_name text not null,
+     row_id integer, payload text not null, archived_by text,
+     reason text, archived_at text default (datetime('now')), restored_at text
+   );`,
+  `create index if not exists ix_history_archives_lookup on history_archives(code, table_name, archived_at);`,
   // v5.6 โรลที่ใช้เงินรอผู้เล่นกดยืนยัน (ไม่กด = โรลนั้นไม่เกิด ไม่มีผล)
   `create table if not exists treasury_pending (
      id integer primary key autoincrement,
@@ -656,6 +691,10 @@ const ALTERS = [
   "alter table economies add column tariff_year real default 0",
   "alter table economies add column export_year real default 0",
   "alter table economies add column import_year real default 0",
+  "alter table economies add column spend_year real default 0",
+  "alter table economies add column interest_year real default 0",
+  "alter table treasury_ledger add column circulation real not null default 0",
+  "alter table events add column channel_id text", // ใช้เรียกคืนข้อความ Discord เพื่อทำเครื่องหมายเมื่อวิเคราะห์เสร็จ
 ];
 
 // ตรวจและเพิ่มคอลัมน์ให้ตาราง Ticket ที่มีอยู่ก่อนหน้า โดยไม่ลบหรือสร้างตารางทับข้อมูลเดิม
@@ -726,6 +765,62 @@ export async function ensureIndexes() {
   if (statements.length) await qBatch(statements);
   if (statements.length) console.log("[schema] สร้างดัชนีเพื่อลดการสแกน D1:", statements.length);
   return statements.map(sql => sql.match(/index if not exists ([a-z0-9_]+)/i)?.[1]).filter(Boolean);
+}
+
+async function ensureUnionCurrencyKindCompatibility() {
+  const [table] = await q("select sql from sqlite_master where type='table' and name='currencies'");
+  if (!table?.sql) throw new Error("ไม่พบตาราง currencies ใน D1");
+  const expanded = expandCurrencyKindCheck(table.sql);
+  if (expanded.unsupported) {
+    console.warn("[schema] ตรวจพบ CHECK ของ currencies.kind รูปแบบที่ยังแก้ให้อัตโนมัติไม่ได้; ข้าม migration เพื่อไม่เสี่ยงทำลายข้อกำหนดเดิม โปรดตรวจ CREATE TABLE currencies ใน D1");
+    return { migrated: false, unsupported: true };
+  }
+  if (!expanded.changed) return { migrated: false, unsupported: false };
+
+  // การ rebuild ตารางที่มีตารางอื่นอ้าง FK อยู่ไม่ปลอดภัยใน D1 จึงตรวจและหยุดก่อน
+  const references = await q(`select name from sqlite_master
+    where type='table' and sql is not null and lower(sql) like '%references%currencies%'`);
+  if (references.length) {
+    console.warn(`[schema] ข้าม currencies.kind migration เพราะพบ foreign key อ้างอิงจาก: ${references.map(row => row.name).join(", ")}`);
+    return { migrated: false, blockedByForeignKeys: references.map(row => row.name) };
+  }
+
+  const createSql = renameCurrenciesCreateSql(expanded.sql);
+  if (!createSql) {
+    console.warn("[schema] ข้าม currencies.kind migration เพราะไม่สามารถปรับชื่อ CREATE TABLE ได้อย่างปลอดภัย");
+    return { migrated: false, unsupported: true };
+  }
+  const columns = await q("pragma table_info(currencies)");
+  const names = columns.map(column => column.name).filter(Boolean);
+  if (!names.length) throw new Error("ไม่สามารถอ่านคอลัมน์ currencies เพื่อทำ migration สหภาพได้");
+  const columnList = names.map(quoteSqlIdentifier).join(",");
+  const dependents = await q(`select type,sql from sqlite_master
+    where tbl_name='currencies' and type in ('index','trigger') and sql is not null order by type,name`);
+  const temp = "currencies_union_migration";
+  const statements = [
+    `drop table if exists ${quoteSqlIdentifier(temp)}`,
+    createSql,
+    `insert into ${quoteSqlIdentifier(temp)} (${columnList}) select ${columnList} from currencies`,
+    "drop table currencies",
+    `alter table ${quoteSqlIdentifier(temp)} rename to currencies`,
+    ...dependents.map(row => row.sql),
+  ];
+  try {
+    // D1 batch transaction: เก็บทุกแถวและสร้างดัชนี/trigger คืนก่อน commit
+    await qBatch(statements);
+  } catch (error) {
+    // รองรับหลาย instance เริ่มพร้อมกัน: หากอีก instance ทำ migration เสร็จ ให้ถือว่าผ่าน
+    const [current] = await q("select sql from sqlite_master where type='table' and name='currencies'").catch(() => []);
+    const check = expandCurrencyKindCheck(current?.sql || "");
+    if (!check.changed && !check.unsupported) {
+      console.warn("[schema] currencies.kind รองรับ union แล้วจาก migration ของ instance อื่น");
+      return { migrated: false, concurrent: true };
+    }
+    throw new Error(`ขยายข้อจำกัด currencies.kind ให้รองรับสกุลเงินรวมไม่สำเร็จ: ${error.message}`, { cause: error });
+  }
+  const [count] = await q("select count(*) as n from currencies");
+  console.log(`[schema] ปรับ CHECK currencies.kind ให้รองรับ union แล้ว · คงข้อมูล ${Number(count?.n || 0)} แถวและคืนดัชนี/trigger เดิม`);
+  return { migrated: true, rows: Number(count?.n || 0) };
 }
 
 async function ensureCurrencyCodeGuards() {
@@ -835,8 +930,9 @@ async function verifyCriticalSchema() {
     meta: ["k", "v"],
     unions: ["code", "utype"],
     union_members: ["union_code", "user_id", "country", "weight", "status"],
-    economies: ["treasury", "tax_year", "tariff_year", "export_year", "import_year"],
-    events: ["msg_id"],
+    economies: ["treasury", "tax_year", "tariff_year", "export_year", "import_year", "spend_year", "interest_year"],
+    treasury_ledger: ["circulation", "ref", "signed", "balance_after"],
+    events: ["msg_id", "channel_id"],
   };
   const columns = await readColumnMaps(Object.keys(required));
   const missing = [];
@@ -879,6 +975,7 @@ export async function ensureSchema() {
   ]);
 
   await ensureAlterColumns();
+  await ensureUnionCurrencyKindCompatibility();
   // Backfill ค่าเริ่มต้นต้องสำเร็จก่อนเปิดรับการสร้างสกุลเงิน เพราะ onContract ใช้คอลัมน์นี้
   await q(`update currencies set initial_rate = coalesce(
     (select rate from rate_history rh where rh.code=currencies.code order by rh.id asc limit 1),

@@ -1,8 +1,9 @@
 // เครื่องมือจัดการ: แก้ไขข้อมูลสกุลเงินโดยผู้สร้าง โอนความเป็นเจ้าของ แจ้งเตือนราคา
 // และเครื่องมือผู้ดูแลระบบสำหรับการทดสอบ (รีเซ็ตเป็นค่าเริ่มต้น โหมดทดสอบ ลบผลเฉพาะรอบ)
 import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
+import { randomUUID } from "node:crypto";
 import { resolveTargets, problems, multiOpt } from "./targets.js";
-import { q, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, slotKey, hasAdmin } from "./lib.js";
+import { q, qBatch, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, slotKey, hasAdmin } from "./lib.js";
 import { queueSync, deleteCurrencyRoles } from "./roles.js";
 import * as contractMod from "./contract.js";
 import * as region from "./region.js";
@@ -127,9 +128,11 @@ export const commands = [
   new SlashCommandBuilder().setName("resetrate").setDescription("รีเซ็ตอัตราเป็นค่าเริ่มต้นเมื่อสร้างสกุลเงิน (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
     .addStringOption(multiOpt(false, "สกุลเงินที่จะรีเซ็ต หลายสกุลได้ หรือ ALL (เว้นว่าง = ทุกสกุลเงิน)"))
     .addBooleanOption(o => o.setName("clear_history").setDescription("ลบประวัติหลังจุดเริ่มต้นของสกุลเงินด้วย (ค่าเริ่มต้น ไม่ลบ)"))
+    .addBooleanOption(o => o.setName("recover_history").setDescription("กู้คืนประวัติที่เคยสำรองไว้ก่อนลบ โดยไม่รีเซ็ตค่าเงิน"))
+    .addStringOption(o => o.setName("archive_id").setDescription("รหัสชุดสำรอง (เว้นว่าง = ชุดล่าสุดของสกุลเงินนั้น)").setMaxLength(40))
     .addBooleanOption(o => o.setName("confirm").setDescription("ยืนยัน (จำเป็นเมื่อรีเซ็ตมากกว่า 5 สกุลเงินหรือทุกสกุลเงิน)")),
   new SlashCommandBuilder().setName("resetall").setDescription("รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง: ค่าเงิน ประวัติ ข้อความ การวิเคราะห์ (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
-    .addStringOption(o => o.setName("confirm_text").setDescription("พิมพ์ RESET ALL เพื่อยืนยัน (ย้อนกลับไม่ได้)").setRequired(true))
+    .addStringOption(o => o.setName("confirm_text").setDescription("พิมพ์ RESET ALL เพื่อยืนยัน (สำรองประวัติอัตรา; ข้อมูลอื่นลบถาวร)").setRequired(true))
     .addBooleanOption(o => o.setName("keep_chat").setDescription("เก็บประวัติข้อความและปฏิกิริยาไว้ (ค่าเริ่มต้น ลบทั้งหมด)")),
   new SlashCommandBuilder().setName("test").setDescription("โหมดทดสอบ บันทึกสถานะเริ่มต้นและรีเซ็ตกลับได้ (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
     .addSubcommand(s => s.setName("start").setDescription("บันทึกสถานะปัจจุบันเป็นจุดเริ่มต้นของการทดสอบ"))
@@ -410,33 +413,75 @@ export async function handle(i, say, deps) {
 
   if (n === "resetrate") {
     const input = i.options.getString("code"), clear = !!i.options.getBoolean("clear_history");
+    const recover = !!i.options.getBoolean("recover_history");
+    const requestedArchive = i.options.getString("archive_id");
+
+    // กู้คืนเฉพาะประวัติที่ระบบเก็บสำเนาไว้ก่อนลบ ไม่แตะอัตราเริ่มต้นและไม่รีเซ็ตค่าปัจจุบันโดยไม่จำเป็น
+    if (recover) {
+      const code = String(input || "").trim().toUpperCase();
+      if (!/^[A-Z]{3}$/.test(code)) return say("การกู้คืนต้องระบุรหัสสกุลเงินเพียง 1 รหัส เช่น AAA และห้ามใช้ ALL");
+      const params = requestedArchive ? [code, requestedArchive] : [code];
+      const archiveSql = requestedArchive
+        ? "select archive_id,count(*) as n from history_archives where code=? and table_name='rate_history' and archive_id=? and restored_at is null group by archive_id"
+        : "select archive_id,count(*) as n from history_archives where code=? and table_name='rate_history' and restored_at is null group by archive_id order by max(id) desc limit 1";
+      const [archive] = await q(archiveSql, params);
+      if (!archive || !(Number(archive.n) > 0)) return say(`ไม่พบชุดสำรองประวัติที่ยังไม่เคยกู้คืนของ ${code}${requestedArchive ? ` ในชุด ${requestedArchive}` : ""} หากประวัติถูกลบก่อนติดตั้งรุ่นนี้ และไม่มี Snapshot/Backup ของ D1 จะกู้คืนจากบอทไม่ได้`);
+      const A = sq(archive.archive_id), C = sq(code);
+      await qBatch([
+        `insert into rate_history (code,rate,forecast,reason,detail,run_id,created_at)
+          select json_extract(payload,'$.code'), cast(json_extract(payload,'$.rate') as real),
+            cast(json_extract(payload,'$.forecast') as real), json_extract(payload,'$.reason'),
+            json_extract(payload,'$.detail'), cast(json_extract(payload,'$.run_id') as integer),
+            coalesce(json_extract(payload,'$.created_at'),datetime('now'))
+          from history_archives where archive_id=${A} and code=${C} and table_name='rate_history' and restored_at is null order by row_id;`,
+        `update currencies set rate=(select rate from rate_history where code=${C} order by id desc limit 1) where code=${C};`,
+        `update history_archives set restored_at=datetime('now') where archive_id=${A} and code=${C} and table_name='rate_history' and restored_at is null;`,
+      ]);
+      return say(`กู้คืนประวัติอัตราแลกเปลี่ยน ${code} สำเร็จ ${archive.n} รายการ จากชุดสำรอง ${archive.archive_id} และปรับอัตราปัจจุบันให้ตรงกับรายการล่าสุดแล้ว`);
+    }
+
     const R = await resolveTargets(input, { all: ["rp", "union"], allow: ["rp", "union"], emptyMeansAll: true }), cs = R.rows;
     if (!cs.length) return say(problems(R) || "ไม่พบสกุลเงินที่สามารถรีเซ็ตได้ (รีเซ็ตได้เฉพาะสกุลเงินโรลเพลย์และสกุลเงินรวม)");
     if ((!input || cs.length > 5) && !i.options.getBoolean("confirm")) return say(`จะรีเซ็ต ${cs.length} สกุลเงิน กรุณาระบุ confirm เป็น true เพื่อยืนยัน`);
     const st = []; let done = 0;
+    const archiveId = clear ? randomUUID().replace(/-/g, "").slice(0, 16) : null;
     for (const c of cs) {
       const [f] = await q("select id,rate from rate_history where code=? order by id asc limit 1", [c.code]);
       if (!f || !(f.rate > 0)) continue;
       const C = sq(c.code);
-      st.push(`update rate_phases set status='cancelled' where code=${C} and status in ('pending','applying');`);     // เฟสที่ค้างต้องไม่ปรับค่าที่รีเซ็ตแล้วซ้ำ
-      if (clear) st.push(`delete from rate_history where code=${C} and id>${f.id};`, `delete from analysis_log where code=${C};`, `delete from gold_log where code=${C};`, `update gold_state set premium=0 where code=${C};`);
-      st.push(`update currencies set rate=${f.rate} where code=${C};`);
+      st.push(`update rate_phases set status='cancelled' where code=${C} and status in ('pending','applying');`);
+      if (clear) {
+        st.push(`insert into history_archives (archive_id,code,table_name,row_id,payload,archived_by,reason)
+          select ${sq(archiveId)},code,'rate_history',id,
+            json_object('code',code,'rate',rate,'forecast',forecast,'reason',reason,'detail',detail,'run_id',run_id,'created_at',created_at),
+            ${sq(uid)},'resetrate clear_history'
+          from rate_history where code=${C} and id>${Number(f.id)};`);
+        st.push(`delete from rate_history where code=${C} and id>${Number(f.id)};`, `delete from analysis_log where code=${C};`, `delete from gold_log where code=${C};`, `update gold_state set premium=0 where code=${C};`);
+      }
+      st.push(`update currencies set rate=${Number(f.rate)} where code=${C};`);
       if (!clear && Math.abs(f.rate - c.rate) > 1e-12) st.push(`insert into rate_history (code,rate,forecast,reason) values (${C},${f.rate},${f.rate},'ผู้ดูแลระบบรีเซ็ตอัตราเป็นค่าเริ่มต้น');`);
       done++;
     }
     await chunk(st);
-    return say(`รีเซ็ตอัตราเป็นค่าเริ่มต้นเมื่อสร้างสกุลเงินแล้ว ${done} สกุลเงิน${clear ? " (ลบประวัติหลังจุดเริ่มต้นแล้ว)" : " (เก็บประวัติเดิมไว้และบันทึกการรีเซ็ต)"}`);
+    return say(`รีเซ็ตอัตราเป็นค่าเริ่มต้นเมื่อสร้างสกุลเงินแล้ว ${done} สกุลเงิน${clear ? ` (สำรองประวัติก่อนลบแล้ว · รหัสชุดสำรอง ${archiveId})` : " (เก็บประวัติเดิมไว้และบันทึกการรีเซ็ต)"}`);
   }
 
   if (n === "resetall") {
-    if (i.options.getString("confirm_text") !== "RESET ALL") return say("ยกเลิก: ต้องพิมพ์ RESET ALL (ตัวพิมพ์ใหญ่ มีเว้นวรรค) ในช่อง confirm_text เพื่อยืนยัน การรีเซ็ตนี้ย้อนกลับไม่ได้");
+    if (i.options.getString("confirm_text") !== "RESET ALL") return say("ยกเลิก: ต้องพิมพ์ RESET ALL (ตัวพิมพ์ใหญ่ มีเว้นวรรค) ในช่อง confirm_text เพื่อยืนยัน ระบบจะสำรองประวัติอัตราแลกเปลี่ยนไว้ แต่ข้อมูลอื่นบางส่วนจะถูกลบถาวร");
     await deps.flush?.();                                  // เขียนข้อความที่ค้างในหน่วยความจำก่อน เพื่อไม่ให้ไหลเข้ามาหลังรีเซ็ต
     const cs = await q("select code from currencies where coalesce(kind,'rp') in ('rp','union')"), st = [];
+    const resetArchiveId = randomUUID().replace(/-/g, "").slice(0, 16);
     let restored = 0;
     for (const c of cs) {
       const [f] = await q("select id,rate from rate_history where code=? order by id asc limit 1", [c.code]);
       if (!f || !(f.rate > 0)) continue;
-      st.push(`update currencies set rate=${f.rate} where code=${sq(c.code)};`, `delete from rate_history where code=${sq(c.code)} and id>${f.id};`);
+      const C = sq(c.code);
+      st.push(`insert into history_archives (archive_id,code,table_name,row_id,payload,archived_by,reason)
+        select ${sq(resetArchiveId)},code,'rate_history',id,
+          json_object('code',code,'rate',rate,'forecast',forecast,'reason',reason,'detail',detail,'run_id',run_id,'created_at',created_at),
+          ${sq(uid)},'resetall'
+        from rate_history where code=${C} and id>${Number(f.id)};`,
+        `update currencies set rate=${Number(f.rate)} where code=${C};`, `delete from rate_history where code=${C} and id>${Number(f.id)};`);
       restored++;
     }
     st.push("delete from rate_phases;", "delete from world_events;", "delete from analysis_log;", "delete from event_remedy_log;", "delete from analysis_runs;", "delete from awb_events;", "delete from gold_log;", "update gold_state set premium=0;",
@@ -448,7 +493,7 @@ export async function handle(i, say, deps) {
     st.push(`insert or ignore into analysis_runs (key,kind,to_id,status) values (${sq("d:" + slotKey())},'daily',0,'done');`);
     await chunk(st);
     return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("รีเซ็ตทั้งระบบเรียบร้อยแล้ว")
-      .setDescription(`คืนอัตรา ${restored} สกุลเงิน เป็นค่าเริ่มต้นเมื่อสร้างสกุลเงิน และลบประวัติอัตราหลังจุดเริ่มต้น\nลบรอบวิเคราะห์ บันทึกการวิเคราะห์ สรุปสถานการณ์โลก ประเด็นค้าง เหตุการณ์ AWB ข้อเสนอสหภาพ ประวัติ/วิกฤตฟองสบู่ และบันทึกราคาทองคำท้องถิ่น (ส่วนต่างราคาทองกลับเป็น 0)\n${i.options.getBoolean("keep_chat") ? "เก็บประวัติข้อความไว้ แต่ทำเครื่องหมายว่าวิเคราะห์แล้ว จะไม่ถูกนำมาคำนวณ" : "ลบประวัติข้อความและปฏิกิริยาทั้งหมด"}\n\nสิ่งที่ยังอยู่: สกุลเงิน เจ้าของ ผู้แทน สัญญา สมาชิกสหภาพ การแจ้งเตือนราคา ช่องที่ติดตาม และสกุลเงินจริง/ราคาทองโลก`).setFooter(foot())] });
+      .setDescription(`คืนอัตรา ${restored} สกุลเงิน เป็นค่าเริ่มต้นเมื่อสร้างสกุลเงิน และสำรองประวัติที่ถูกลบไว้ (รหัสชุดสำรอง ${resetArchiveId}) ก่อนลบประวัติอัตราหลังจุดเริ่มต้น\nลบรอบวิเคราะห์ บันทึกการวิเคราะห์ สรุปสถานการณ์โลก ประเด็นค้าง เหตุการณ์ AWB ข้อเสนอสหภาพ ประวัติ/วิกฤตฟองสบู่ และบันทึกราคาทองคำท้องถิ่น (ส่วนต่างราคาทองกลับเป็น 0)\n${i.options.getBoolean("keep_chat") ? "เก็บประวัติข้อความไว้ แต่ทำเครื่องหมายว่าวิเคราะห์แล้ว จะไม่ถูกนำมาคำนวณ" : "ลบประวัติข้อความและปฏิกิริยาทั้งหมด"}\n\nสิ่งที่ยังอยู่: สกุลเงิน เจ้าของ ผู้แทน สัญญา สมาชิกสหภาพ การแจ้งเตือนราคา ช่องที่ติดตาม และสกุลเงินจริง/ราคาทองโลก`).setFooter(foot())] });
   }
 
   if (n === "test") {

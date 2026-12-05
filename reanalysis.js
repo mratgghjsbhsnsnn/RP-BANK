@@ -14,7 +14,6 @@ import { SlashCommandBuilder, EmbedBuilder, ChannelType } from "discord.js";
 import { q, sq, getMeta, setMeta, dm, announce, COL, foot, ADMIN, E, ctx, sleep, askGemini, d1Report, setAiMode, aiReport, hasAdmin } from "./lib.js";
 import { RULES } from "./rules.js";
 import * as feed from "./feed.js";
-import { substantive } from "./chatfilter.js";
 import * as gold from "./gold.js";
 
 const RA = RULES.reanalysis;
@@ -285,7 +284,7 @@ export function toRow(m, { readBots = false, channelName } = {}) {
   if (!text) return { drop: "ไม่มีข้อความ (รูป/ไฟล์/สติกเกอร์ล้วน)" };
   if (/\uFFFD/.test(text) || (text.replace(/[\p{L}\p{N}\s]/gu, "").length > text.length * 0.8 && text.length > 6)) return { drop: "ข้อความเสีย/อ่านไม่ออก" };
   if (/^[\/!.][\p{L}]{2,}/u.test(text) && text.length < 80) return { drop: "คำสั่งบอท" };
-  if (!substantive(text)) return { drop: "สั้น/คำติดปาก/ไม่มีเนื้อหา" };
+  // ส่งข้อความสั้น/คำติดปากให้ตัวคัดกรอง AI ระหว่าง replay แทนการทิ้งก่อนวิเคราะห์
   return { row: { author: m.member?.displayName || m.author.globalName || m.author.username || "?", author_id: m.author.id, channel: channelName || "?", content: text.slice(0, 1000),
     msg_id: m.id, ref_id: m.reference?.messageId || null, created_at: sqlTime(idToMs(m.id)) } };
 }
