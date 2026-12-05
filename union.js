@@ -326,6 +326,10 @@ const memberLine = m => `${m.status === "left" ? "~~" : ""}**${m.country}**${m.m
 export async function handle(i, say, deps) {
   if (i.commandName !== "union") return false;
   const grp = i.options.getSubcommandGroup(false), sub = i.options.getSubcommand(), uid = i.user.id;
+  const validRoute = grp === "member"
+    ? ["add", "edit", "remove", "list"].includes(sub)
+    : !grp && ["create", "info", "list", "settings", "leave", "propose", "votes", "cohesion"].includes(sub);
+  if (!validRoute) return say("ไม่รู้จักคำสั่งย่อยของ /union กรุณาใช้คำสั่งหลักหรือ /union member ตามรายการที่แสดงใน Discord");
 
   if (sub === "create") {
     const code = normalizeCurrencyCode(i.options.getString("code"));
@@ -417,7 +421,7 @@ export async function handle(i, say, deps) {
     await q("insert into union_proposals (union_code,proposer_id,text,closes_at) values (?,?,?,?)", [code, uid, text, closes]);
     const [p] = await q("select id from union_proposals where union_code=? order by id desc limit 1", [code]);
     deps.noteMember(i.user, i.member?.displayName);
-    const msg = await i.editReply({ content: null, allowedMentions: { parse: [] }, embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`ข้อเสนอที่ ${p.id} · ${u.name} (${code})`)
+    const msg = await say({ content: null, allowedMentions: { parse: [] }, embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`ข้อเสนอที่ ${p.id} · ${u.name} (${code})`)
       .setDescription(text).addFields({ name: "ผู้เสนอ", value: `<@${uid}>`, inline: true }, { name: "ปิดโหวต", value: `<t:${unix(closes)}:R>`, inline: true }, { name: "องค์ประชุมขั้นต่ำ", value: `${Math.round(u.quorum * 100)}% ของน้ำหนัก`, inline: true })
       .setFooter({ text: "กด ✅ เห็นด้วย หรือ ❌ คัดค้าน · นับเฉพาะสมาชิกที่ผู้สร้างรับรองไว้ในระบบ" })] });
     await q("update union_proposals set msg_id=?, channel_id=? where id=?", [msg.id, msg.channelId, p.id]);

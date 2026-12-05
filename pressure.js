@@ -221,6 +221,7 @@ export const commands = [
 export async function handle(i, say) {
   if (i.commandName !== "pressure") return false;
   const sub = i.options.getSubcommand();
+  if (!["list", "show", "add", "clear"].includes(sub)) return say("ไม่รู้จักคำสั่งย่อยของ /pressure กรุณาเลือก list, show, add หรือ clear");
   if (sub === "list") {
     const map = await activeMap();
     if (!map.size) return say("ไม่มีแรงกดดันตกค้างในขณะนี้");

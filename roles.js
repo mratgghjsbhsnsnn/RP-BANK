@@ -147,7 +147,9 @@ const PERM_HELP = "บอทไม่มีสิทธิ์ Manage Roles ก�
 
 export async function handle(i, say) {
   if (i.commandName !== "roles") return false;
-  const sub = i.options.getSubcommand(), g = await getGuild();
+  const sub = i.options.getSubcommand();
+  if (!["sync", "naming", "status", "auto", "clear"].includes(sub)) return say("ไม่รู้จักคำสั่งย่อยของ /roles กรุณาเลือก sync, naming, status, auto หรือ clear");
+  const g = await getGuild();
   if (sub === "auto") {
     const on = i.options.getBoolean("on");
     await setMeta("roles_auto", on ? "1" : "0");

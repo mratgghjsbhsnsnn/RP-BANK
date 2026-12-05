@@ -41,6 +41,7 @@ import * as anitime from "./anijin-time.js";
 import * as perms from "./perms.js";
 import * as treasury from "./treasury.js";
 import * as bw from "./bubblewatch.js";              // v5.2 ฟองสบู่ลับสนิท: สอบ 20+ · เปราะบาง 40–50 · ราคาสูงเกิน 50 เริ่มมีแวว/60 แตกทันที · ลดค่าเงินลับ
+import { isRegisteredSubcommand, commandHandlerOutcome, findUnroutedCommands } from "./command-routing.js";
 import { REGION, d1Report, liteMode, loadAiModels } from "./lib.js";
 import { RULES } from "./rules.js";
 import { localizeCommandJSON } from "./command-locales.js";
@@ -844,6 +845,34 @@ const commands = [
 ];
 const COMMANDS_WITH_VISIBILITY = applyCommandVisibility(commands, ADMIN);
 
+// รายการตัวจัดการต้องตรงกับลำดับ dispatch ด้านล่างเสมอ เพื่อให้ตรวจเส้นทางคำสั่งได้จากจุดเดียว
+const COMMAND_HANDLERS = [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, perms, anitime, ra, aimodels, recheck, featc, commerce, bw];
+const DIRECT_COMMAND_ROUTES = new Set([
+  "help", "helpadmin", "market", "convert", "createcurrency", "situation", "notify", "audit",
+  "analyze", "delcurrency", "addreal", "rep", "contract", "announce", "watch", "dbusage",
+]);
+const routedCommandNames = new Set(DIRECT_COMMAND_ROUTES);
+// multi.handle() รองรับเส้นทางหลายสกุล/หลายเหตุการณ์ของคำสั่งหลักเหล่านี้
+for (const name of ["rate", "events", "mycurrency", "setrate", "event"]) routedCommandNames.add(name);
+for (const mod of [...COMMAND_HANDLERS, serverAccess]) {
+  const exported = [ ...(Array.isArray(mod.commands) ? mod.commands : []), ...(mod.command ? [mod.command] : []) ];
+  for (const command of exported) {
+    const name = command?.name || command?.toJSON?.().name;
+    if (name) routedCommandNames.add(name);
+  }
+}
+const commandNames = commands.map(command => command?.name || command?.toJSON?.().name).filter(Boolean);
+const unroutedCommands = findUnroutedCommands(commandNames, routedCommandNames);
+if (unroutedCommands.length) {
+  console.error(`[route-audit] คำสั่งไม่มีตัวจัดการ: ${unroutedCommands.map(name => "/" + name).join(", ")}`);
+} else {
+  console.log(`[route-audit] ตรวจเส้นทางคำสั่งแล้ว ${new Set(commandNames).size} คำสั่ง · ไม่พบคำสั่งที่ขาดตัวจัดการ`);
+}
+const commandDefinitions = new Map(commands.map(command => {
+  const definition = command?.toJSON?.() || command;
+  return [definition.name, definition];
+}));
+
 const ADMIN_CMDS = new Set(ADMIN_ONLY_COMMANDS);
 const EPH = new Set(["treasury", "permcheck", "anijintime", "serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี", "bubblecheck"]);
 let lastRun = 0;
@@ -908,11 +937,33 @@ async function onCommand(i) {
   if ((ADMIN_CMDS.has(n) || (n === "audit" && !["code", "why"].includes(sub))) && !hasAdmin(i)) return i.editReply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ" });
   // InteractionCreate จะ defer ก่อนตรวจนโยบาย/เรียก D1 เพื่อให้ Discord รับคำสั่งภายใน deadline
   if (!i.deferred && !i.replied) await i.deferReply(EPH.has(n) || (n === "union" && union.isEph(i)) ? eph : {});
-  const say = c => i.editReply(typeof c === "string"
-    ? { content: c.slice(0, 1990), allowedMentions: { parse: [] } }
-    : { content: null, ...c, allowedMentions: { parse: [] } });
+  let responseIssued = false;
+  let lastReplyPromise = null;
+  const say = c => {
+    responseIssued = true;
+    lastReplyPromise = i.editReply(typeof c === "string"
+      ? { content: c.slice(0, 1990), allowedMentions: { parse: [] } }
+      : { content: null, ...c, allowedMentions: { parse: [] } });
+    return lastReplyPromise;
+  };
   try {
-    if (n === "serveradmin") return await serverAccess.handle(i, say, CMD_JSON);
+    const definition = commandDefinitions.get(n);
+    if (!definition) return await say(`ไม่พบคำสั่ง /${n} ในรายการของบอทรุ่นนี้ จึงยังไม่ได้ดำเนินการ (CMD_NOT_REGISTERED) กรุณาแจ้งผู้ดูแลให้ซิงก์คำสั่งใหม่`);
+    const group = i.options.getSubcommandGroup(false);
+    if (!isRegisteredSubcommand(definition, { group, subcommand: sub })) {
+      const path = [n, group, sub].filter(Boolean).join(" ");
+      return await say(`ไม่พบคำสั่งย่อย /${path} ในรุ่นปัจจุบัน คำสั่งนี้ยังไม่ได้ดำเนินการ (CMD_SUBCOMMAND_NOT_REGISTERED) กรุณาแจ้งผู้ดูแลให้ซิงก์คำสั่งกับ Discord ใหม่`);
+    }
+    if (n === "serveradmin") {
+      const result = await serverAccess.handle(i, say, CMD_JSON);
+      const outcome = commandHandlerOutcome(result, responseIssued);
+      if (outcome === "unhandled" || outcome === "missing-response") {
+        console.error(`[cmd-route] /${n} ไม่มีผลตอบกลับจาก serverAccess (result=${String(result)})`);
+        return await say(`ระบบรับคำสั่ง /${n} แล้ว แต่ตัวจัดการยังไม่ได้ส่งผลลัพธ์กลับ (CMD_HANDLER_NO_REPLY) กรุณาแจ้งผู้ดูแลระบบ`);
+      }
+      if (lastReplyPromise) await lastReplyPromise;
+      return;
+    }
     const deps = { sendContract, noteMember, flush, rateEmbed, createOffer: events.createOffer,
       resendPendingEvents: events.resendPendingOwnerOffers, resendPendingCoop: coop.resendPendingOwnerOffers };
     // บล็อกเจ้าของสกุลเงินที่ยังไม่ยอมรับสัญญาฉบับปัจจุบัน (คำสั่งปฏิสัมพันธ์/แก้ไขข้อมูล) และผู้ที่ยังไม่เลือกภูมิภาค (ปฏิบัติการ/ความร่วมมือ/เทรด/สหภาพ)
@@ -939,9 +990,17 @@ async function onCommand(i) {
         .addFields({ name: "คำสั่งที่กินโควตามากที่สุด", value: ("```\n" + (r.top.map(t => `${String(t.k).slice(0, 38).padEnd(38)} x${t.n} r${t.r} w${t.w}`).join("\n") || "-") + "\n```").slice(0, 1000) })
         .setFooter(foot())] });
     }
-    for (const m of [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, perms, anitime, ra, aimodels, recheck, featc, commerce, bw]) if ((await m.handle(i, say, deps)) !== false) {
-      // v5.0.6: ตัวจัดการที่รับคำสั่งแล้วแต่ไม่ได้ตอบ (คืน undefined) จะทำให้ Discord ค้าง "กำลังคิด" ตลอดไป
-      if (i.deferred && !i.replied) await i.editReply({ content: "ดำเนินการเสร็จแล้ว (คำสั่งนี้ไม่มีข้อความตอบกลับ)", allowedMentions: { parse: [] } }).catch(() => {});
+    for (const m of COMMAND_HANDLERS) {
+      const result = await m.handle(i, say, deps);
+      const outcome = commandHandlerOutcome(result, responseIssued);
+      if (outcome === "unhandled") continue;
+      if (outcome === "missing-response") {
+        console.error(`[cmd-route] /${n}${sub ? " " + sub : ""} ถูกส่งให้ตัวจัดการแล้ว แต่ไม่มีการส่งคำตอบ`);
+        await say(`ระบบรับคำสั่ง /${[n, group, sub].filter(Boolean).join(" ")} แล้ว แต่ตัวจัดการไม่ได้ส่งผลลัพธ์กลับ (CMD_HANDLER_NO_REPLY) คำสั่งอาจยังไม่สมบูรณ์ กรุณาแจ้งผู้ดูแลระบบ`);
+      } else if (lastReplyPromise) {
+        // รอให้คำตอบจากโมดูลส่งสำเร็จก่อนออกจาก onCommand ป้องกัน fallback แข่งกับ editReply
+        await lastReplyPromise;
+      }
       return;
     }
     if (n === "help") {
@@ -1044,6 +1103,7 @@ async function onCommand(i) {
           : "ท่านจะไม่ได้รับการแจ้งเตือนและข้อเสนอเหตุการณ์ทางข้อความส่วนตัว (สัญญายังคงจัดส่งทางข้อความส่วนตัวเนื่องจากต้องได้รับการยอมรับ)")] });
     }
     if (n === "audit") {
+      if (!["code", "why", "run", "rollback", "deleterun"].includes(sub)) return await say("ไม่รู้จักคำสั่งย่อยของ /audit กรุณาเลือก code, why, run, rollback หรือ deleterun");
       if (sub === "code") {
         const code = i.options.getString("code").toUpperCase();
         const hs = (await q("select rate,reason,run_id,created_at from rate_history where code=? order by id desc limit 10", [code])).reverse();
@@ -1153,6 +1213,7 @@ async function onCommand(i) {
       return say({ embeds: [await rateEmbed({ code, name, country, rate: usd, locked: 1 })] });
     }
     if (n === "rep") {
+      if (!["add", "remove", "list"].includes(sub)) return await say("ไม่รู้จักคำสั่งย่อยของ /rep กรุณาเลือก add, remove หรือ list");
       if (sub === "list") {
         const code = i.options.getString("code")?.toUpperCase();
         const rs = await q(`select r.user_id,r.code,r.role,m.username from representatives r left join members m on m.user_id=r.user_id ${code ? "where r.code=?" : ""} order by r.code limit 40`, code ? [code] : []);
@@ -1178,6 +1239,7 @@ async function onCommand(i) {
         .setDescription(`<@${u.id}> (${u.username}) เป็นผู้แทนของสกุลเงิน **${code}**\nบทบาท: ${ROLE_TH[role]} · น้ำหนัก ${ROLE_W[role]}\nยืนยันโดย <@${i.user.id}>`).setFooter(foot())] });
     }
     if (n === "contract") {
+      if (!["pending", "resend", "sendall"].includes(sub)) return await say("ไม่รู้จักคำสั่งย่อยของ /contract กรุณาเลือก pending, resend หรือ sendall");
       if (sub === "pending") {
         const rs = await q("select user_id,code,payload,expires_at from contracts where status='pending' order by id limit 20");
         const st = await q("select status,count(*) as n from contracts group by status");
@@ -1210,6 +1272,7 @@ async function onCommand(i) {
       return say(`กำหนดช่องประกาศเป็น <#${ch.id}> เรียบร้อยแล้ว`);
     }
     if (n === "watch") {
+      if (!["add", "ignore", "remove", "list"].includes(sub)) return await say("ไม่รู้จักคำสั่งย่อยของ /watch กรุณาเลือก add, ignore, remove หรือ list");
       if (sub === "list") {
         const rs = await q("select id,kind,mode from watch_channels order by kind desc");
         if (!rs.length) return say("ยังไม่ได้กำหนดห้องที่ระบบใช้เป็นแหล่งข้อมูล ใช้คำสั่ง /watch add เพื่อเริ่มต้น");
@@ -1229,9 +1292,15 @@ async function onCommand(i) {
       }
       return say(`${mode === "watch" ? "กำหนดให้ระบบอ่านข้อมูล" : "กำหนดให้ยกเว้น"}${kind === "category" ? "ทั้งหมวดหมู่ " : " "}<#${ch.id}> เรียบร้อยแล้ว${warn}`);
     }
+    return await say(`ยังไม่พบตัวจัดการสำหรับคำสั่ง /${[n, group, sub].filter(Boolean).join(" ")} (CMD_ROUTE_NOT_FOUND) คำสั่งนี้ยังไม่ได้ดำเนินการ กรุณาแจ้งผู้ดูแลระบบ`);
   } catch (e) {
-    console.error(e);
-    say("ระบบไม่สามารถดำเนินการได้ในขณะนี้: " + String(e.message).slice(0, 150)).catch(() => {});
+    console.error(`[cmd-error] /${n}${sub ? " " + sub : ""}`, e);
+    try {
+      return await say("ระบบไม่สามารถดำเนินการได้ในขณะนี้: " + String(e?.message || e).slice(0, 150));
+    } catch (replyError) {
+      console.error(`[cmd-reply-error] /${n} ส่งข้อความแจ้งข้อผิดพลาดไม่สำเร็จ`, replyError);
+      return;
+    }
   }
 }
 
@@ -1542,7 +1611,10 @@ bot.on(Events.InteractionCreate, async i => {
       if (i.deferred && !i.replied) i.editReply({ content: "กำลังประมวลผล ใช้เวลานานกว่าปกติเล็กน้อย กรุณารอสักครู่ ผลจะแสดงที่ข้อความนี้", allowedMentions: { parse: [] } }).catch(() => {});
     }, 25000);
     try { await onCommand(i); } finally { clearTimeout(watchdog); }
-    if (i.deferred && !i.replied) await i.editReply({ content: "ไม่พบคำสั่งย่อยที่ตรงกัน หรือคำสั่งนี้ไม่มีผลลัพธ์ที่จะแสดง", allowedMentions: { parse: [] } }).catch(() => {});
+    if (i.deferred && !i.replied) {
+      console.error(`[cmd-route] /${i.commandName}${sub ? " " + sub : ""} ออกจาก onCommand โดยไม่มีการตอบกลับ`);
+      await i.editReply({ content: "ระบบรับคำสั่งแล้ว แต่ยังไม่มีผลลัพธ์จากตัวจัดการ (CMD_NO_FINAL_REPLY) กรุณาแจ้งผู้ดูแลระบบ", allowedMentions: { parse: [] } }).catch(() => {});
+    }
     console.log(`[cmd] /${i.commandName}${sub ? " " + sub : ""} เสร็จใน ${Date.now() - t0}ms (รวมรับคำสั่ง ${Date.now() - interactionStartedAt}ms)`);
   } catch (e) {
     console.error("interaction:", e?.stack || e?.message || e);

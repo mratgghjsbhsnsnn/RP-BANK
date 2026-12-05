@@ -34,6 +34,7 @@ const guide = (code, uid) => `**รหัสเชื่อมบัญชีเ
 export async function handle(i, say) {
   if (i.commandName !== "web") return false;
   const sub = i.options.getSubcommand(), me = i.user.id, isAdm = hasAdmin(i);
+  if (!["link", "status", "revoke", "register", "remove"].includes(sub)) return say("ไม่รู้จักคำสั่งย่อยของ /web กรุณาเลือก link, status, revoke, register หรือ remove");
   if (sub === "link") return say(guide(await issue(me, isAdm, me), me));
   if (sub === "status") {
     const [a] = await q("select is_admin,disabled,created_at,last_login from web_accounts where user_id=?", [me]);
@@ -46,11 +47,13 @@ export async function handle(i, say) {
   }
   if (!isAdm) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
   const t = i.options.getUser("user");
+  if (!t) return say("กรุณาระบุสมาชิกที่ต้องการจัดการ");
   if (t.bot) return say("บอทลงทะเบียนไม่ได้");
   if (sub === "register") {
     const code = await issue(t.id, !!i.options.getBoolean("admin"), me);
     return say(`ออกรหัสลงทะเบียนให้ <@${t.id}> แล้ว ส่งต่อให้เจ้าตัวเท่านั้น (หมดอายุ 10 นาที)\n\n${guide(code, t.id)}`);
   }
+  if (sub !== "remove") return say("ไม่รู้จักคำสั่งย่อยนี้ ระบบไม่ได้เปลี่ยนแปลงบัญชีเว็บใด ๆ");
   await q(`delete from web_sessions where user_id=${sq(t.id)};\ndelete from web_codes where user_id=${sq(t.id)};\ndelete from web_accounts where user_id=${sq(t.id)};\ninsert into web_audit (user_id,kind,detail) values (${sq(t.id)},'admin_remove',${sq("โดย " + me)});`);
   return say(`ลบบัญชีเว็บของ <@${t.id}> แล้ว`);
 }

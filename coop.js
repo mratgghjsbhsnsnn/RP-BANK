@@ -154,6 +154,7 @@ export const commands = [
 export async function handle(i, say) {
   if (i.commandName !== "coop") return false;
   const sub = i.options.getSubcommand(), uid = i.user.id;
+  if (!["propose", "list"].includes(sub)) return say("ไม่รู้จักคำสั่งย่อยของ /coop กรุณาเลือก propose หรือ list");
   const [mine] = await q("select code,country from currencies where owner_id=? and coalesce(kind,'rp')='rp' and locked=0 and rate>0", [uid]);
   if (sub === "list") {
     if (!mine) return say("ท่านยังไม่ได้เป็นเจ้าของสกุลเงิน");

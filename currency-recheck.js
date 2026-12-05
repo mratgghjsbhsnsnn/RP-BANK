@@ -427,6 +427,7 @@ export async function handle(i, say) {
   if (i.commandName !== "recheck") return false;
   if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
   const sub = i.options.getSubcommand();
+  if (!["run", "status"].includes(sub)) return say("ไม่รู้จักคำสั่งย่อยของ /recheck กรุณาเลือก run หรือ status");
   const code = String(i.options.getString("code") || "").trim().toUpperCase();
   if (!/^[A-Z0-9]{2,8}$/.test(code)) return say("รหัสสกุลเงินไม่ถูกต้อง");
   try {

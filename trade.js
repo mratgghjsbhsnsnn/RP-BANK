@@ -176,7 +176,11 @@ export async function handle(i, say) {
   const n = i.commandName;
   if (n !== "trade" && n !== "tradeadmin") return false;
   const sub = i.options.getSubcommand(), uid = i.user.id;
-  if (n === "tradeadmin") return adminHandle(i, sub, say);
+  if (n === "tradeadmin") {
+    if (!["flags", "review", "suspend", "unsuspend", "user", "stats"].includes(sub)) return say("ไม่รู้จักคำสั่งย่อยของ /tradeadmin กรุณาเลือก flags, review, suspend, unsuspend, user หรือ stats");
+    return adminHandle(i, sub, say);
+  }
+  if (!["rules", "leaderboard", "register", "portfolio", "history", "close", "buy", "sell"].includes(sub)) return say("ไม่รู้จักคำสั่งย่อยของ /trade กรุณาเลือก rules, leaderboard, register, portfolio, history, close, buy หรือ sell");
 
   if (sub === "rules") return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("กติกาและมาตรการป้องกันการโกง · AWB Exchange").setDescription(RULES.join("\n\n")).setFooter(foot())] });
 
