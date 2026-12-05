@@ -318,12 +318,21 @@ export const SCHEMA = [
      user_id text not null, guild_id text not null, thread_id text not null, message_id text,
      phase text not null default 'lesson', step integer not null default 0,
      sim_stage integer not null default 0, sample_text text, feedback_text text,
-     course_type text not null default 'full', training_version text,
+     course_type text not null default 'full', training_version text, scenario_id text,
+     practical_score integer not null default 0, case_scores text not null default '{}',
      exam_index integer not null default 0, exam_score integer not null default 0,
      status text not null default 'active', started_at text default (datetime('now')),
      updated_at text default (datetime('now')), primary key (user_id,guild_id)
    );`,
   `create index if not exists ix_training_thread on training_sessions(thread_id,status);`,
+  `create table if not exists training_attempts (
+     id integer primary key autoincrement, user_id text not null, guild_id text not null,
+     training_version text not null, course_type text not null, scenario_id text not null,
+     stage integer not null, attempt integer not null default 1, response_json text not null,
+     assessment_json text not null, score integer not null, command_audit_json text,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_training_attempts_user on training_attempts(user_id,guild_id,training_version,created_at);`,
   `create table if not exists training_completions (
      user_id text primary key, guild_id text not null, score integer not null,
      total integer not null, thread_id text, training_version text default '', completed_at text default (datetime('now'))
@@ -783,6 +792,9 @@ const ALTERS = [
   "alter table training_sessions add column feedback_text text",
   "alter table training_sessions add column course_type text not null default 'full'",
   "alter table training_sessions add column training_version text",
+  "alter table training_sessions add column scenario_id text",
+  "alter table training_sessions add column practical_score integer not null default 0",
+  "alter table training_sessions add column case_scores text not null default '{}'",
   "alter table training_completions add column training_version text default ''",
   "alter table union_treasury_accounts add column fee_revision integer not null default 0",
   "alter table events add column channel_id text", // ใช้เรียกคืนข้อความ Discord เพื่อทำเครื่องหมายเมื่อวิเคราะห์เสร็จ
@@ -1098,6 +1110,8 @@ async function ensureAlterColumns() {
 async function verifyCriticalSchema() {
   const required = {
     currencies: ["code", "name", "country", "rate", "initial_rate", "owner_id", "kind"],
+    training_sessions: ["user_id", "guild_id", "phase", "sim_stage", "scenario_id", "practical_score", "case_scores"],
+    training_attempts: ["id", "user_id", "guild_id", "training_version", "scenario_id", "stage", "response_json", "assessment_json", "score"],
     contracts: ["id", "user_id", "code", "version", "status", "payload", "expires_at", "signed_at", "created_at"],
     rate_history: ["id", "code", "rate", "forecast", "reason"],
     meta: ["k", "v"],

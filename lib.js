@@ -458,8 +458,10 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
   const errs = [];
   const all = providers();
   if (!all.length) throw new Error("ไม่พบคีย์ AI: ตั้งค่า GROQ_API_KEY (หรือ GEMINI_API_KEY / OPENROUTER_API_KEY)");
+  // โหมดบังคับใช้ AI สำรอง: ใช้สำหรับผู้ประเมินหลักสูตรเท่านั้น หากไม่มีโมเดลตัวที่สองให้พักงานไว้ ไม่แอบใช้ตัวหลักแทน
+  if (opts.requireBackup && all.length < 2) throw new Error("ยังไม่มีโมเดล AI สำรองตัวที่สอง กรุณาตั้งค่า/เปิดใช้งานโมเดลสำรองผ่าน GROQ_MODELS, GEMINI_LITE_MODEL หรือ OPENROUTER_MODEL แล้วตรวจด้วย /aimodels status");
   // โหมดนักวิเคราะห์สำรองจะข้าม Provider แรก และเริ่มจาก Provider ลำดับถัดไป
-  // หากกำหนดไว้เพียง Provider เดียว จะใช้ตัวเดียวนั้นเพื่อไม่ให้ระบบวิเคราะห์หยุดทำงาน
+  // งานอื่นที่ไม่ได้บังคับสำรองยังใช้ Provider เดียวได้ตามระบบเดิม
   const selected = opts.backupOnly && all.length > 1 ? all.slice(1) : all;
   const now = () => Date.now();
   const waitUntil = now() + (opts.waitMs ?? aiMode.waitMs ?? 0);
