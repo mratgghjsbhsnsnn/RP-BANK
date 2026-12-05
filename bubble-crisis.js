@@ -1,8 +1,8 @@
-// วิกฤตฟองสบู่ (bubble-crisis) v5.3
+// วิกฤตฟองสบู่ (bubble-crisis) v5.3 · แก้ไข v5.0.6: เลิกย้อนตรวจ/กระจายเหตุการณ์เก่าทุกรอบ, ลดแรงกดดัน, คลี่คลายเองตามเวลา, มี /bubblecheck recover
 // ฟองสบู่แตกแล้ว (จาก bubblewatch / เหตุการณ์ events.js / แรงกดดัน pressure.js) ค่าเงินจะ "ลดลงเรื่อยๆ จนกว่ารัฐจะมีนโยบายแก้ไข"
 // ถ้ารัฐนิ่งเฉย เงินเฟ้อพุ่งขั้นสุด ค่าเงินเกือบเป็นศูนย์ · นโยบายแก้ไขวัดจากการใช้คำสั่งเศรษฐกิจจริง (ดอกเบี้ย งบประมาณ หยุดพิมพ์เงิน กู้เพื่อฟื้นฟู)
 // ทุกก้าวเขียนลงบันทึกกราฟ (rate_history) พร้อมเหตุผล · ไม่มีการแจ้งเตือนระหว่างทาง
-import { q, sq, clamp, sleep } from "./lib.js";
+import { q, clamp, sleep } from "./lib.js";
 import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
 import * as region from "./region.js";
@@ -73,13 +73,19 @@ async function step(cr) {
   const cur = (await q("select code,rate,locked from currencies where code=?", [code]))[0];
   if (!cur) { await resolve(code, "system", "ไม่พบสกุลเงิน"); return; }
   const e = await economy.loadEco(code).catch(() => null);
+  const contagionSrc = String(cr.source || "").startsWith("contagion:");
+  const ageDays = (Date.now() - new Date(String(cr.started_at).replace(" ", "T") + "Z").getTime()) / 86400e3;
+  if (Number.isFinite(ageDays) && ageDays >= (contagionSrc ? C.contagionMaxDays : C.maxDays)) {   // ไม่มีนโยบายก็คลี่คลายเอง: ไม่ดิ่งไม่สิ้นสุด
+    await resolve(code, "system", `ครบ ${contagionSrc ? C.contagionMaxDays : C.maxDays} วัน แรงกดดันจางลงตามธรรมชาติ`, "วิกฤตฟองสบู่คลี่คลายตามเวลา แรงกดดันจางลง ค่าเงินหยุดร่วง");
+    return;
+  }
   let score = 0, streak = 0;
   if (e) {
     const ps = await policyScore(cr, e);
     score = ps.score;
     streak = score >= C.policyNeed && !ps.printing ? Number(cr.ok_streak || 0) + 1 : 0;
     if (streak >= C.streakNeed) { await resolve(code, "policy", `นโยบายครบ ${score} ข้อ ต่อเนื่อง ${streak} รอบ`); return; }
-  } else if ((Date.now() - new Date(cr.started_at + "Z").getTime()) / 86400e3 >= C.noProfileMaxDays) {
+  } else if ((Date.now() - new Date(String(cr.started_at).replace(" ", "T") + "Z").getTime()) / 86400e3 >= C.noProfileMaxDays) {
     await resolve(code, "system", "ไม่มีข้อมูลเศรษฐกิจ คลี่คลายตามเวลา"); return;
   }
   const n = Number(cr.steps) || 0;
@@ -88,7 +94,7 @@ async function step(cr) {
   const growth = contagion ? C.contagionGrowth : C.growth;
   const maxDecline = contagion ? C.contagionMaxDeclinePct : C.maxDeclinePct;
   if (Number(cur.locked) === 0 && Number(cur.rate) > 0) {
-    const floor = Math.max(Number(cr.start_rate) * C.floorFrac, 1e-6);
+    const floor = Math.max(Number(cr.start_rate) * (contagion ? C.contagionFloorFrac : C.floorFrac), 1e-6);
     const d = clamp(baseDecline * Math.pow(growth, n), baseDecline, maxDecline) * clamp(1 - 0.3 * score, 0.3, 1);
     const newRate = Math.max(Number(cur.rate) * (1 - d / 100), floor);
     if (newRate < Number(cur.rate)) {
@@ -106,8 +112,8 @@ async function step(cr) {
 
 // เรียกทุกรอบของ bubblewatch.tick (15 นาที): ก้าวใหม่เมื่อครบ stepHours
 export async function tickCrises() {
-  // ซ่อมผลกระทบย้อนหลังจากทุกเหตุการณ์ฟองสบู่แตกของระบบ (ทำซ้ำได้โดยไม่ลงผลซ้ำ)
-  try { await backfillHistoricalBubbles(); } catch (e) { console.error("bubble-crisis.backfill:", e.message); }
+  // v5.0.6: ไม่ย้อนตรวจ/แพร่กระจายเหตุการณ์ฟองสบู่เก่าอีกต่อไป (เดิมทำทุกรอบ 15 นาที ทำให้ทุกประเทศถูกตัดมูลค่าซ้ำๆ จนเหลือเกือบ 0)
+  // แต่ละเหตุการณ์ส่งผลครั้งเดียวตอนเกิดเหตุ (spreadBubble กันซ้ำด้วย bubble_contagion_log)
   const due = await q("select * from bubble_crisis where status='active' and coalesce(last_step_at, started_at) <= datetime('now', ?) order by code", [`-${C.stepHours} hour`]);
   for (const cr of due) { try { await step(cr); } catch (e) { console.error("bubble-crisis:", cr.code, e.message); } }
   return due.length;
@@ -141,7 +147,7 @@ export async function spreadBubble(origin, eventId = null) {
   if (!eventId) return [];
   const rows = await q("select code,rate,locked from currencies where coalesce(kind,'rp')='rp' and upper(code)!='USD' and upper(code)!=? order by code", [origin]);
   let near = new Set(); try { near = new Set(region.peersOf(origin).map(x => String(x).toUpperCase())); } catch { /* ไม่มีข้อมูลภูมิภาค ใช้แรงกระทบทั่วโลก */ }
-  const reason = sq(`ผลกระทบแพร่จากฟองสบู่แตกของ ${origin} (ทบทวนผลกระทบทั่วโลก)`);
+  const reason = `ผลกระทบแพร่จากฟองสบู่แตกของ ${origin} (ทบทวนผลกระทบทั่วโลก)`;   // v5.0.6: เดิมห่อด้วย sq() ทำให้ข้อความมีเครื่องหมาย ' ติดในกราฟ
   const touched = [];
   for (const r of rows) {
     const code = String(r.code).toUpperCase();
@@ -158,7 +164,7 @@ export async function spreadBubble(origin, eventId = null) {
       await q("insert into rate_history (code,rate,forecast,reason,detail) select code,rate,rate,?,? from currencies where code=?", [reason, JSON.stringify({bubble:true,spread_from:origin,event_id:eventId,near:near.has(code)}), code]);
     }
     // หากมีมาตรการแก้ไขที่ทำงานอยู่แล้ว จะไม่เปิดแรงกดดันซ้ำ
-    if (!(await isActive(code)) && !(await policyAlreadyInPlace(code))) {
+    if ((!C.contagionPeersOnly || near.has(code)) && !(await isActive(code)) && !(await policyAlreadyInPlace(code))) {
       await startCrisis(code, `contagion:${origin}`, { startRate: Number(r.rate) || 0 });
     }
     await q("insert or ignore into bubble_contagion_log(event_id,origin_code,target_code) values(?,?,?)", [eventId, origin, code]);
@@ -168,30 +174,55 @@ export async function spreadBubble(origin, eventId = null) {
   return touched;
 }
 
-// ย้อนตรวจเหตุการณ์แตกเดิมทั้งหมดที่ยังไม่ได้กระจายไปยังประเทศเป้าหมาย
-export async function backfillHistoricalBubbles() {
-  await ensureContagionLog();
-  const events = await q(`select e.id,e.code,e.trigger_type,e.evidence from currency_bubble_events e
-    where e.trigger_type in ('fragile','signs','forced','natural')
-      and (not exists (select 1 from bubble_contagion_log l where l.event_id=e.id and l.target_code=upper(e.code))
-        or exists (select 1 from currencies c where coalesce(c.kind,'rp')='rp' and upper(c.code)!='USD' and upper(c.code)!=upper(e.code)
-          and not exists (select 1 from bubble_contagion_log l where l.event_id=e.id and l.target_code=upper(c.code))))
-    order by e.id asc limit 100`);
-  let repaired = 0;
-  for (const ev of events) {
-    const origin = String(ev.code || "").toUpperCase();
-    const originMarked = await q("select 1 as x from bubble_contagion_log where event_id=? and target_code=?", [Number(ev.id), origin]);
-    if (!originMarked.length) {
-      if (origin && !(await isActive(origin)) && !(await policyAlreadyInPlace(origin))) {
-        const cur = (await q("select rate from currencies where code=? and coalesce(kind,'rp')='rp'", [origin]))[0];
-        let startRate = Number(cur?.rate) || 0;
-        try { const evidence = JSON.parse(ev.evidence || "{}"); startRate = Number(evidence.oldRate) || startRate; } catch { /* ใช้อัตราปัจจุบันหากไม่มีหลักฐานเดิม */ }
-        if (startRate > 0) await startCrisis(origin, `historical:${ev.id}`, { startRate });
-      }
-      await q("insert or ignore into bubble_contagion_log(event_id,origin_code,target_code) values(?,?,?)", [Number(ev.id), origin, origin]);
+// ================= กู้คืน/ล้างมรดกจากระบบฟองสบู่เวอร์ชันเก่า (ผู้ดูแลระบบ) =================
+// ระบบเก่าย้อนกระจายเหตุการณ์เก่าทุกรอบ และดิ่งต่อเนื่องจนเกือบ 0 ฟังก์ชันนี้ถอดเฉพาะ "ก้าวที่ระบบฟองสบู่ทำเพิ่ม" (วิกฤตต่อเนื่อง/ผลแพร่) ออกจากอัตราปัจจุบัน
+// โดยไม่แตะการเปลี่ยนแปลงอื่น (การวิเคราะห์ เหตุการณ์ สงคราม ผู้ดูแลตั้งอัตรา) และไม่แตะการแตกครั้งแรกของต้นเหตุ จึงยังมีผลจริงตามเหตุการณ์
+export async function recoverLegacyDamage({ apply = false, by = "admin" } = {}) {
+  const cs = await q("select code,rate,locked from currencies where coalesce(kind,'rp') in ('rp','union') and upper(code)!='USD' order by code");
+  const plan = [];
+  for (const c of cs) {
+    const hs = await q("select id,rate,reason,lag(rate) over (order by id) as prev from rate_history where code=? order by id", [c.code]);
+    let mult = 1, n = 0, pre = null;
+    const dmg = new RegExp("^'?(วิกฤตฟองสบู่ต่อเนื่อง|ผลกระทบแพร่จากฟองสบู่แตก)");
+    for (const h of hs) {
+      if (!dmg.test(String(h.reason || ""))) continue;
+      const a = Number(h.prev), b = Number(h.rate);
+      if (!(a > 0) || !(b > 0)) continue;
+      if (pre == null) pre = a;
+      mult *= b / a; n++;
     }
-    const touched = await spreadBubble(origin, Number(ev.id));
-    repaired += touched.length;
+    if (!n) continue;
+    const cur = Number(c.rate) || 0;
+    let target = cur > 0 && mult > 0 ? cur / mult : pre;
+    target = Math.min(target, pre * 1.2);                 // กันเพี้ยน: ไม่เกิน 120% ของค่าก่อนความเสียหายครั้งแรก
+    target = Math.max(target, cur);                        // ไม่ทำให้ต่ำลง
+    if (!(target > cur * 1.0001)) continue;
+    plan.push({ code: c.code, locked: Number(c.locked) !== 0, from: cur, to: +target.toPrecision(8), steps: n });
   }
-  return { events: events.length, repaired };
+  const result = { plan, applied: [], skipped: plan.filter(p => p.locked).map(p => p.code), crisesResolved: 0, econFixed: 0 };
+  if (!apply) return result;
+  for (const p of plan) {
+    if (p.locked) continue;
+    await q("update currencies set rate=? where code=? and locked=0", [p.to, p.code]);
+    await q("insert into rate_history (code,rate,forecast,reason,detail) values (?,?,?,?,?)",
+      [p.code, p.to, p.to, "ผู้ดูแลระบบกู้คืนมูลค่าที่เสียหายจากระบบฟองสบู่เวอร์ชันเก่า", JSON.stringify({ bubble: true, recovered: true, by, from: p.from, steps: p.steps })]);
+    result.applied.push(p.code);
+    await sleep(40);
+  }
+  const act = await q("select code from bubble_crisis where status='active'");
+  for (const r of act) { await resolve(r.code, by, "กู้คืนจากระบบฟองสบู่เวอร์ชันเก่า", "ผู้ดูแลระบบยุติวิกฤตฟองสบู่เก่า ค่าเงินหยุดร่วง"); result.crisesResolved++; }
+  // เศรษฐกิจที่ถูกดันผิดปกติ: ลดเงินเฟ้อสุดโต่ง คืนความมั่นคงขั้นต่ำ ล้างแรงกระแทกสะสม (ไม่แตะประเทศที่ไม่ผิดปกติ)
+  const fx = await q("update economies set infl=min(infl,?), stab=max(stab,?), shock=case when shock<-3 then -3 else shock end where (infl>? or stab<? or shock<-3) returning code", [C.recoverInflCap ?? 12, C.recoverStabFloor ?? 40, C.recoverInflCap ?? 12, C.recoverStabFloor ?? 40]).catch(() => []);
+  result.econFixed = fx.length;
+  return result;
 }
+
+// ล้างสถานะฟองสบู่ทั้งหมด (ใช้กับ /resetall: ไม่ให้เหตุการณ์/วิกฤตเก่าย้อนกลับมากระทบหลังรีเซ็ต)
+export const BUBBLE_RESET_SQL = [
+  "delete from bubble_crisis;",
+  "delete from bubble_contagion_log;",
+  "delete from currency_bubble_events;",
+  "delete from bubble_watch;",
+  "delete from bubble_trims;",
+  "update economies set shock=0;",
+];

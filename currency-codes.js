@@ -1,12 +1,5 @@
 // Helpers shared by every path that reserves or registers currency codes.
 // Currency codes are a single global namespace (RP, unions, real currencies and gold).
-import { GATED } from "./contract.js";
-
-// Union creation is onboarding: it must be reachable so the creator can receive and
-// accept the contract that activates the currency. Membership and other interactions
-// still enforce the signed-contract requirement in union.js.
-GATED.delete("union");
-
 export const normalizeCurrencyCode = value => String(value ?? "").trim().toUpperCase();
 export const isValidCurrencyCode = value => /^[A-Z]{3}$/.test(normalizeCurrencyCode(value));
 export const normalizeCurrencyKind = kind => kind || "rp";

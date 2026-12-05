@@ -7,6 +7,7 @@ import { queueSync, deleteCurrencyRoles } from "./roles.js";
 import * as contractMod from "./contract.js";
 import * as region from "./region.js";
 import * as phases from "./phases.js";
+import { BUBBLE_RESET_SQL } from "./bubble-crisis.js";
 import { roleBlock } from "./trade.js";
 import { normalizeCurrencyCode, isValidCurrencyCode } from "./currency-codes.js";
 
@@ -439,7 +440,7 @@ export async function handle(i, say, deps) {
       restored++;
     }
     st.push("delete from rate_phases;", "delete from world_events;", "delete from analysis_log;", "delete from event_remedy_log;", "delete from analysis_runs;", "delete from awb_events;", "delete from gold_log;", "update gold_state set premium=0;",
-      "delete from union_proposals;", "delete from snapshots;",
+      "delete from union_proposals;", "delete from snapshots;", ...BUBBLE_RESET_SQL,   // v5.0.6: ล้างเหตุการณ์/วิกฤตฟองสบู่เก่า ไม่ให้ย้อนกลับมากระทบหลังรีเซ็ต
       "delete from meta where k in ('world','issues_ongoing','test_mode') or k like 'union\\_%\\_seen:%' escape '\\';");
     if (!i.options.getBoolean("keep_chat")) st.push("delete from events;", "delete from reactions;", "delete from meta where k='ev_floor';");
     else st.push("update events set analyzed=1;", "update reactions set analyzed=1;");      // เก็บไว้แต่ไม่ให้นำกลับมาวิเคราะห์
@@ -447,7 +448,7 @@ export async function handle(i, say, deps) {
     st.push(`insert or ignore into analysis_runs (key,kind,to_id,status) values (${sq("d:" + slotKey())},'daily',0,'done');`);
     await chunk(st);
     return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("รีเซ็ตทั้งระบบเรียบร้อยแล้ว")
-      .setDescription(`คืนอัตรา ${restored} สกุลเงิน เป็นค่าเริ่มต้นเมื่อสร้างสกุลเงิน และลบประวัติอัตราหลังจุดเริ่มต้น\nลบรอบวิเคราะห์ บันทึกการวิเคราะห์ สรุปสถานการณ์โลก ประเด็นค้าง เหตุการณ์ AWB ข้อเสนอสหภาพ และบันทึกราคาทองคำท้องถิ่น (ส่วนต่างราคาทองกลับเป็น 0)\n${i.options.getBoolean("keep_chat") ? "เก็บประวัติข้อความไว้ แต่ทำเครื่องหมายว่าวิเคราะห์แล้ว จะไม่ถูกนำมาคำนวณ" : "ลบประวัติข้อความและปฏิกิริยาทั้งหมด"}\n\nสิ่งที่ยังอยู่: สกุลเงิน เจ้าของ ผู้แทน สัญญา สมาชิกสหภาพ การแจ้งเตือนราคา ช่องที่ติดตาม และสกุลเงินจริง/ราคาทองโลก`).setFooter(foot())] });
+      .setDescription(`คืนอัตรา ${restored} สกุลเงิน เป็นค่าเริ่มต้นเมื่อสร้างสกุลเงิน และลบประวัติอัตราหลังจุดเริ่มต้น\nลบรอบวิเคราะห์ บันทึกการวิเคราะห์ สรุปสถานการณ์โลก ประเด็นค้าง เหตุการณ์ AWB ข้อเสนอสหภาพ ประวัติ/วิกฤตฟองสบู่ และบันทึกราคาทองคำท้องถิ่น (ส่วนต่างราคาทองกลับเป็น 0)\n${i.options.getBoolean("keep_chat") ? "เก็บประวัติข้อความไว้ แต่ทำเครื่องหมายว่าวิเคราะห์แล้ว จะไม่ถูกนำมาคำนวณ" : "ลบประวัติข้อความและปฏิกิริยาทั้งหมด"}\n\nสิ่งที่ยังอยู่: สกุลเงิน เจ้าของ ผู้แทน สัญญา สมาชิกสหภาพ การแจ้งเตือนราคา ช่องที่ติดตาม และสกุลเงินจริง/ราคาทองโลก`).setFooter(foot())] });
   }
 
   if (n === "test") {

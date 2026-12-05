@@ -160,24 +160,27 @@ export const RULES = Object.freeze({
     popShrinkLo: 0.30, popShrinkHi: 0.45,     // ช่วงหดค่าเงินตอนฟองสบู่แตกตามธรรมชาติ
     forcedShrinkLo: 0.45, forcedShrinkHi: 0.60, // ช่วงหดตอนบังคับแตก (≥60)
     cautionBaseChance: 0.00005,     // แบบเปราะบาง: โอกาสแตกต่อรอบ (15 นาที) ในช่วง 40–50 (คูณด้วยคะแนนเปราะบาง)
-    peerShockLo: -4, peerShockHi: -2.2,       // แรงกระทบแพร่กระจายถึงประเทศคู่ภูมิภาค
-    peerRateCut: 0.06,           // คู่ภูมิภาคถูกปรับลด rate ไม่เกิน 6% ตอนแพร่กระจาย
+    peerShockLo: -1.6, peerShockHi: -0.8,     // แรงกระทบแพร่กระจายถึงประเทศคู่ภูมิภาค (v5.0.6 ลดจาก -4…-2.2: เดิมแรงจนทุกประเทศร่วงเกือบศูนย์)
+    peerRateCut: 0.06,
     maxPeers: 6,
-    worldFactor: 0.4,            // ฟองสบู่แตกส่งผลทุกสกุลเงินทุกประเทศ: ประเทศในภูมิภาคเดียวกันโดนเต็มแรง ประเทศอื่นโดนตามสัดส่วนนี้ (maxPeers ไม่ใช้แล้ว)
+    worldFactor: 0.35,           // ฟองสบู่แตกส่งผลทุกสกุลเงิน: ประเทศในภูมิภาคเดียวกันโดนเต็มแรง ประเทศอื่นโดนตามสัดส่วนนี้
     naturalCooldownDays: 30,      // สกุลที่เพิ่งแตกตามธรรมชาติ (เปราะบาง/มีแวว) ห้ามแตกซ้ำภายในกี่วัน (≥60 แตกทันทีไม่ติดพัก)
-    crisis: {                     // วิกฤตฟองสบู่: หลังแตก ค่าเงินดิ่งต่อเนื่องจนกว่ารัฐจะมีนโยบายแก้ไข (ผ่านคำสั่ง /economy ของระบบเศรษฐกิจ)
-      stepHours: 24,              // ดิ่งหนึ่งก้าวทุกกี่ชั่วโมง (ตรงกับรอบเศรษฐกิจ 1 วัน)
-      baseDeclinePct: 8, growth: 1.15, maxDeclinePct: 25,     // ประเทศต้นเหตุ: เริ่มร่วงแรง 8%/วัน เร่งขึ้นจนไม่เกิน 25%/วัน
-      contagionBaseDeclinePct: 2.5, contagionGrowth: 1.12, contagionMaxDeclinePct: 12, // ประเทศที่รับผลกระทบ: แรงกดดันต่อเนื่องแต่เบากว่าต้นเหตุ
-      contagionInflAddBase: 2.5, contagionInflAddPerDay: 0.6, contagionShockImpact: -5,
-      contagionRateCutLo: 0.025, contagionRateCutHi: 0.08,
-      floorFrac: 0.002,           // ดิ่งได้ต่ำสุดเหลือ 0.2% ของค่าก่อนแตก (เกือบศูนย์)
-      inflAddBase: 5, inflAddPerDay: 1.2, inflCap: 1000, stabDrop: 1.5, shockImpact: -10,   // เงินเฟ้อพุ่ง ความมั่นคงลด ทุกก้าว
+    crisis: {                     // วิกฤตฟองสบู่ (v5.0.6 ปรับให้มีแรงกดดันจริงแต่ไม่ทำลายเศรษฐกิจทั้งโลก)
+      stepHours: 24,              // ก้าวละกี่ชั่วโมง
+      baseDeclinePct: 1.5, growth: 1.06, maxDeclinePct: 5,    // ประเทศต้นเหตุ: ร่วง 1.5%/วัน เร่งขึ้นช้าๆ ไม่เกิน 5%/วัน
+      contagionBaseDeclinePct: 0.4, contagionGrowth: 1.03, contagionMaxDeclinePct: 1.5, // ประเทศที่รับผลกระทบ: เบามาก
+      contagionInflAddBase: 0.25, contagionInflAddPerDay: 0.05, contagionShockImpact: -1.5,
+      contagionRateCutLo: 0.004, contagionRateCutHi: 0.015,     // ตัดมูลค่าครั้งเดียวตอนแพร่ (0.4–1.5%)
+      floorFrac: 0.45,            // ต้นเหตุ: ดิ่งได้ต่ำสุดเหลือ 45% ของค่าก่อนแตก
+      contagionFloorFrac: 0.8,    // ประเทศที่รับผลกระทบ: ต่ำสุด 80% ของค่า ณ วันที่เริ่มรับผล
+      maxDays: 12, contagionMaxDays: 4,   // ไม่มีนโยบายก็คลี่คลายเองตามกาลเวลา (ไม่ดิ่งไม่สิ้นสุด)
+      contagionPeersOnly: true,   // เปิดแรงกดดันต่อเนื่องเฉพาะประเทศภูมิภาคเดียวกัน ประเทศอื่นรับแรงกระแทกครั้งเดียว
+      inflAddBase: 0.8, inflAddPerDay: 0.15, inflCap: 25, stabDrop: 0.6, shockImpact: -3,
       policyNeed: 2, streakNeed: 2,                // ต้องลงมือจริงอย่างน้อยกี่ข้อ (จาก ดอกเบี้ย/รัดเข็มขัดงบ/กู้ฟื้นฟู) และรักษาไว้กี่รอบ
-      rateMargin: 3, rateInflShare: 0.4,           // ดอกเบี้ยนโยบายต้อง ≥ ค่าตอนเริ่มวิกฤต+3 หรือ ≥ 40% ของเงินเฟ้อ (ไม่เกินเพดาน)
-      fiscalImprove: 2,                            // รัดเข็มขัด: ขาดดุล (รายจ่าย−ภาษี) ดีขึ้นอย่างน้อยกี่จุด % GDP จากตอนเริ่มวิกฤต
-      printLookbackH: 48,                          // ถ้าพิมพ์เงินในช่วงกี่ชั่วโมงล่าสุด ถือว่านโยบายใช้ไม่ได้ผลและนับไม่ครบ
-      noProfileMaxDays: 7,                         // ประเทศที่ไม่มีข้อมูลเศรษฐกิจ (ตั้งนโยบายไม่ได้) คลี่คลายเองหลังกี่วัน
+      rateMargin: 3, rateInflShare: 0.4,
+      fiscalImprove: 2,
+      printLookbackH: 48,
+      noProfileMaxDays: 7,
     },
     announceAfter: true,          // ฟองสบู่แตกเป็นข่าว "แจ้งหลังเกิดเหตุแล้ว" (ฟีด events + DM เจ้าของสกุลที่แตก) เพื่อให้โรลเพลย์แก้ไข · ไม่แจ้งระหว่างกระบวนการ · false = เงียบสนิท
     // กันแอดมินรังแก: การจิ้มสกุลเงินด้วยมือ (/bubblecheck pop, trim) ต้องเบากว่าระบบเสมอ

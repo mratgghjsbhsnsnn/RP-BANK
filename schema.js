@@ -409,6 +409,10 @@ export const SCHEMA = [
    );`,
   `create unique index if not exists ix_tp_ref on treasury_pending(ref);`,
   `create index if not exists ix_tp_status on treasury_pending(status, expires_at);`,
+  `create table if not exists bubble_contagion_log (
+     event_id integer not null, origin_code text not null, target_code text not null,
+     created_at text default (datetime('now')), primary key(event_id,target_code)
+   );`,
   // v5.3 วิกฤตฟองสบู่: ดิ่งต่อเนื่องจนกว่ารัฐจะมีนโยบายแก้ไข
   `create table if not exists bubble_crisis (
      code text primary key,

@@ -176,7 +176,8 @@ export async function pairBlock(aCode, bCode) {
 export const SIGNED_SQL = (alias = "c") => `exists (select 1 from contracts k where k.user_id=${alias}.owner_id and k.code=${alias}.code and k.status='accepted' and k.version='${CONTRACT_VERSION}')`;
 
 // คำสั่งที่ต้องยอมรับสัญญาฉบับปัจจุบันก่อนใช้
-export const GATED = new Set(["attack", "coop", "trade", "union", "editcurrency", "transfer", "situation", "dispute"]);   // /economy ตรวจสัญญาเองเฉพาะคำสั่งที่เปลี่ยนข้อมูล (ดูภาพรวม/อันดับเปิดสาธารณะ)
+// "union" ไม่อยู่ในรายการนี้: /union create คือขั้นเริ่มต้น ต้องเรียกได้ก่อนยอมรับสัญญา (คำสั่งจัดการสมาชิกตรวจสัญญาใน union.js เอง)
+export const GATED = new Set(["attack", "coop", "trade", "editcurrency", "transfer", "situation", "dispute"]);   // /economy ตรวจสัญญาเองเฉพาะคำสั่งที่เปลี่ยนข้อมูล (ดูภาพรวม/อันดับเปิดสาธารณะ)
 export const gateText = `ท่านยังไม่ได้ยอมรับสัญญาฉบับที่ ${CONTRACT_VERSION} จึงใช้คำสั่งนี้ไม่ได้ อ่านสัญญาด้วย /terms แล้วกดยอมรับในข้อความส่วนตัว (หรือใน /terms)`;
 
 // ---------- ส่งสัญญาฉบับใหม่ให้ทุกคนย้อนหลัง ----------

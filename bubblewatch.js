@@ -336,6 +336,8 @@ export const commands = [
     .addSubcommand(s => s.setName("resolve").setDescription("ยุติวิกฤตฟองสบู่ของสกุลเงิน (ตัดสินว่านโยบายโรลเพลย์แก้ไขแล้ว)")
       .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน").setRequired(true))
       .addStringOption(o => o.setName("reason").setDescription("เหตุผล (บันทึกตรวจสอบ)").setRequired(true).setMinLength(B.adminMinReasonLen).setMaxLength(300)))
+    .addSubcommand(s => s.setName("recover").setDescription("กู้คืนมูลค่าที่ระบบฟองสบู่เก่าทำเสียหายเกินจริง และยุติวิกฤตค้าง (ไม่ระบุ confirm = ดูตัวอย่างก่อน)")
+      .addBooleanOption(o => o.setName("confirm").setDescription("true = ลงมือกู้คืนจริง")))
     .addSubcommand(s => s.setName("log").setDescription("ดูประวัติฟองสบู่แตกลับล่าสุด"))
     .addSubcommand(s => s.setName("list").setDescription("ดูสถานะเฝ้าระวังลับทุกสกุลเงิน")),
 ];
@@ -396,6 +398,14 @@ export async function handle(i, say) {
     const code = i.options.getString("code").toUpperCase();
     const ok = await crisis.resolveCrisis(code, i.user?.id, i.options.getString("reason"));
     return say(ok ? `ยุติวิกฤตฟองสบู่ของ ${code} แล้ว ค่าเงินหยุดร่วงและบันทึกลงกราฟ` : `${code} ไม่มีวิกฤตที่กำลังดำเนินอยู่`);
+  }
+  if (sub === "recover") {
+    const apply = i.options.getBoolean("confirm") === true;
+    const r = await crisis.recoverLegacyDamage({ apply, by: i.user?.id });
+    const lines = r.plan.map(p => `**${p.code}** ${usd(p.from)} → ${usd(p.to)}${p.locked ? " (ล็อก ข้าม)" : ""} · ถอด ${p.steps} ก้าว`).join("\n") || "ไม่พบความเสียหายจากระบบฟองสบู่เก่าที่ต้องกู้คืน";
+    return say({ embeds: [new EmbedBuilder().setColor(apply ? COL.up : COL.gold).setTitle(apply ? "กู้คืนจากระบบฟองสบู่เก่าแล้ว" : "ตัวอย่างการกู้คืน (ยังไม่ได้ทำจริง)")
+      .setDescription(lines.slice(0, 3600) + (apply ? `\n\nกู้คืน ${r.applied.length} สกุล · ยุติวิกฤตค้าง ${r.crisesResolved} รายการ · ปรับเศรษฐกิจที่ผิดปกติ ${r.econFixed} ประเทศ` : "\n\nใช้ `/bubblecheck recover confirm:true` เพื่อลงมือจริง (ถอดเฉพาะก้าวที่ระบบฟองสบู่ทำเพิ่ม ไม่แตะการแตกครั้งแรกและเหตุการณ์อื่น)"))
+      .setFooter(foot()).setTimestamp()] });
   }
   if (sub === "log") {
     const rows = await q("select code,trigger_type,risk_score,impact_pct,created_at from currency_bubble_events where status='secret' order by id desc limit 15");

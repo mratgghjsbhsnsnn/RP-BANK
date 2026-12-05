@@ -248,9 +248,10 @@ const thinArr = a => (a.length <= 6 ? a : a.filter((_, k) => k % 2 === 0 || k ==
 function chartURL(cfg, w = 640, h = 300) {
   let c = cfg, url = buildChart(c, w, h);
   for (let k = 0; k < 8 && url.length > URL_MAX; k++) {
-    if (!Array.isArray(c.data?.datasets) || c.type !== "line") break;
+    if (!Array.isArray(c.data?.datasets) || !["line", "bar", "doughnut", "pie"].includes(c.type)) break;   // v5.0.6: ลดจุดของกราฟแท่ง/โดนัทด้วย (เดิมลดเฉพาะกราฟเส้น ทำให้ได้ URL ว่าง)
     const labels = Array.isArray(c.data.labels) ? thinArr(c.data.labels) : c.data.labels;
-    c = { ...c, data: { ...c.data, labels, datasets: c.data.datasets.map(d => ({ ...d, data: Array.isArray(d.data) ? thinArr(d.data) : d.data })) } };
+    const thin = v => (Array.isArray(v) ? thinArr(v) : v);   // ข้อมูลและสีรายแท่งต้องลดพร้อมกัน ไม่เช่นนั้นสีเพี้ยน
+    c = { ...c, data: { ...c.data, labels, datasets: c.data.datasets.map(d => ({ ...d, data: thin(d.data), ...(Array.isArray(d.backgroundColor) ? { backgroundColor: thin(d.backgroundColor) } : {}) })) } };
     url = buildChart(c, w, h);
   }
   if (url.length > URL_MAX) {                                        // ยังยาวเกิน: ตัดชื่อกราฟและตำนานออกอีกชั้น
