@@ -1215,6 +1215,12 @@ async function onCommand(i) {
       const path = [n, group, sub].filter(Boolean).join(" ");
       return await say(`ไม่พบคำสั่งย่อย /${path} ในรุ่นปัจจุบัน คำสั่งนี้ยังไม่ได้ดำเนินการ (CMD_SUBCOMMAND_NOT_REGISTERED) กรุณาแจ้งผู้ดูแลให้ซิงก์คำสั่งกับ Discord ใหม่`);
     }
+    // ทุกบัญชีรวมถึงผู้ดูแลต้องผ่านหลักสูตรฉบับปัจจุบันก่อนใช้คำสั่งอื่น ยกเว้น /learn
+    if (await training.isAccessBlocked(n, i.user.id)) {
+      return say({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("ต้องผ่านการอบรมก่อนใช้งาน")
+        .setDescription("บัญชีของท่านยังไม่ผ่านหลักสูตร RP-BANK จึงยังใช้คำสั่งอื่นไม่ได้\n\nเริ่มต้นด้วย **/learn** ระบบจะสร้างห้องเรียนส่วนตัวให้ ฝึกตัดสินใจจากสถานการณ์ GDP หนี้ เงินเฟ้อ งบประมาณ และคลังสหภาพ พร้อมฝึกเขียนแผนรัฐบาล ก่อนทำแบบทดสอบประยุกต์ใช้ เมื่อผ่านแล้วระบบจะปลดล็อกคำสั่งทั้งหมดและมอบยศผู้ผ่านการอบรม")
+        .setFooter(foot())] });
+    }
     if (n === "serveradmin") {
       const result = await serverAccess.handle(i, say, CMD_JSON);
       const outcome = commandHandlerOutcome(result, responseIssued);
@@ -1224,13 +1230,6 @@ async function onCommand(i) {
       }
       if (lastReplyPromise) await lastReplyPromise;
       return;
-    }
-    // ผู้ใช้ทั่วไปต้องผ่านหลักสูตรก่อนใช้คำสั่งทุกคำสั่ง ยกเว้น /learn
-    // ผู้ดูแลที่ระบุ Discord ID ใน Render (ADMIN_USER_IDS / TRAINING_BYPASS_USER_IDS) และ BOT_OWNER_ID ข้ามได้
-    if (await training.isAccessBlocked(n, i.user.id)) {
-      return say({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("ต้องผ่านการอบรมก่อนใช้งาน")
-        .setDescription("บัญชีของท่านยังไม่ผ่านหลักสูตร RP-BANK จึงยังใช้คำสั่งอื่นไม่ได้\n\nเริ่มต้นด้วย **/learn** ระบบจะสร้างห้องเรียนส่วนตัวให้ เรียนทีละบท ทดลองส่งข้อความและดูการจำลองวิเคราะห์ จากนั้นทำแบบทดสอบท้ายหลักสูตร เมื่อผ่านแล้วระบบจะปลดล็อกคำสั่งทั้งหมดและมอบยศผู้ผ่านการอบรม")
-        .setFooter(foot())] });
     }
     const deps = { sendContract, noteMember, flush, rateEmbed, createOffer: events.createOffer,
       resendPendingEvents: events.resendPendingOwnerOffers, resendPendingCoop: coop.resendPendingOwnerOffers };
@@ -1243,7 +1242,7 @@ async function onCommand(i) {
     // v5.0: คำสั่งใหม่ภายใต้สัญญาฉบับ 5.0 ใช้ได้เฉพาะผู้ยอมรับ /dealterms แล้ว (คำสั่งเดิมไม่กระทบ)
     if (featc.GATED.has(n) && !hasAdmin(i) && !(await featc.isFeatSigned(i.user.id))) return say(featc.gateText);
     // v5.0.6: /union create (และคำสั่งอ่านอย่างเดียว) ต้องใช้ได้ก่อนมีภูมิภาค/ข้อมูลเศรษฐกิจ ไม่เช่นนั้นผู้ใช้สร้างสกุลเงินรวมไม่ได้
-    const unionOpen = n === "union" && ["create", "info", "list", "votes", "cohesion"].includes(sub);
+    const unionOpen = n === "union" && (group === "treasury" || ["create", "info", "list", "votes", "cohesion"].includes(sub));
     if (REGION.on && ["attack", "coop", "trade", "union"].includes(n) && sub !== "toggle" && !unionOpen && !coopMaintenance && !hasAdmin(i)) {
       const miss = await region.missingRegion(i.user.id);
       if (miss) return say(region.blockText(miss));
@@ -1667,7 +1666,7 @@ const buildHelpEmbed = (includeAdmin = false) => new EmbedBuilder().setColor(COL
             { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ทั่วไป · `/event bubble` วิเคราะห์และเสนอเหตุการณ์ฟองสบู่แตกจากการแข็งค่าต่อเนื่อง\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว · `/roles member role:@สมาชิก` ตั้งยศส่วนกลางอัตโนมัติให้เจ้าของสกุลเงินและสมาชิกสหภาพ · `/roles status|auto|clear|member-clear`\n`/บัญชี ตรวจสอบ|รายการ` ดูบัญชีและเจ้าของ · `/บัญชี ประวัติ` ดูประวัติการโอน · `/บัญชี โอนย้าย` บังคับโอนเจ้าของพร้อมบันทึกเหตุผล · `/บัญชี แจ้งเตือน` ตั้งค่า DM แทนผู้ใช้\n`/bubblecheck` ระบบลับ (ตอบเฉพาะผู้สั่ง ไม่แจ้งผู้เล่น): `review` `pop` `trim` ลดค่าเงินแบบเนียน · `trims` `untrim` `crisis` `resolve` `recover` (กู้คืนจากระบบฟองสบู่เก่า) `log` `list`" },
           ] : []),
           { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟ\nราคาโลกเป็นข้อมูลจริง ส่วนต่างราคาท้องถิ่นระบบสุ่มตามสกุลเงินและสถานการณ์โลก" },
-          { name: "สกุลเงินรวม (สหภาพ/ทวีป/ใช้ร่วมหลายประเทศ)", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` ลงทะเบียนประเทศสมาชิกด้วย Discord ID\n`/union propose` `/union votes` `/union cohesion`\nปฏิกิริยา ✅ เพิ่มน้ำหนัก ❌ ลดน้ำหนัก สมาชิกที่ผู้สร้างรับรองมีน้ำหนักเท่ากัน บุคคลภายนอกมีน้ำหนักต่ำมาก" },
+          { name: "สกุลเงินรวมและคลังสหภาพ", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` จัดการประเทศสมาชิก · `/union propose` `/union votes` `/union cohesion`\nคลังกลาง: `/union treasury info|ledger` ดูยอดและบัญชี · `source-add|source-list|income` กำหนด/บันทึกรายได้ · `donate` สมาชิกบริจาคจากคลังประเทศ · `fee-set|fee-consent|fee-status|fee-off` ค่าธรรมเนียมที่ต้องยินยอม · `policy` หลักเกณฑ์ใช้เงิน · `spend` ใช้เงินโครงการร่วม · `grant` สนับสนุนคลังประเทศสมาชิก\nคลังสหภาพแยกจากคลังประเทศ และจะแจ้งสมาชิกเมื่อมีการตั้งแหล่งเงิน รับเงิน หรือใช้จ่าย" },
           { name: "จัดการข้อมูลของท่าน", value: "`/editcurrency` แก้ชื่อ รหัส หรือประเทศ · `/editlog` ประวัติการแก้ไข\nยศสกุลเงินมอบอัตโนมัติ (สกุลเงินรวมมียศ \"สมาชิก ชื่อสกุลเงิน\" ด้วย)\n`/transfer` โอนเจ้าของ · `/alert add|list|remove` แจ้งเตือนเมื่อราคาถึงเป้าหมาย" },
           { name: "เลือกหลายสกุลเงิน", value: "`/rate` `/events` `/gold price` รองรับหลายสกุล เช่น `THB,JPY` หรือ `ALL` `RP` `UNION` `MINE` และ `ALL -THB` เพื่อยกเว้น พิมพ์แล้วบอทจะแนะนำรหัสให้" })
         .setFooter(foot());
@@ -1862,8 +1861,8 @@ bot.on(Events.InteractionCreate, async i => {
         return await i.reply(payload).catch(() => {});
       }
     }
-    // ป้องกันการใช้ปุ่ม/เมนู/Modal ของระบบอื่นเพื่อข้ามการอบรม
-    // ปุ่มและแบบฟอร์มของ /learn เป็นข้อยกเว้นเพื่อให้เรียนต่อได้
+    // ตรวจให้ปุ่ม เมนู และแบบฟอร์มอื่นใช้ได้ต่อเมื่อผ่านหลักสูตรแล้ว
+    // ปุ่มและแบบฟอร์มของ /learn ใช้สำหรับเรียนต่อ
     const isInteractive = i.isButton?.() || i.isStringSelectMenu?.() || i.isModalSubmit?.();
     const isLearningAction = String(i.customId || "").startsWith("learn:");
     if (isInteractive && !isLearningAction && await training.isAccessBlocked("interaction", i.user?.id)) {
@@ -1891,6 +1890,7 @@ bot.on(Events.InteractionCreate, async i => {
       if (kind === "fc" && (i.guildId === E.GUILD_ID || !i.guildId)) return await featc.onButton(i, act);
       if (kind === "cm" && (i.guildId === E.GUILD_ID || !i.guildId)) return await commerce.onButton(i, act, arg);
       if (kind === "learn") return await training.onButton(i, act, arg);
+      if (kind === "ut") return await union.onTreasuryButton(i, act, arg);
       return;
     }
     if (i.isModalSubmit?.() && i.customId.startsWith("learn:")) return await training.onModal(i);
@@ -1929,6 +1929,7 @@ bot.on(Events.InteractionCreate, async i => {
 cron.schedule("0 * * * *", G(ensureDaily), { timezone: TZN });           // วิเคราะห์ทุกต้นชั่วโมง
 setInterval(G(events.tick), 10 * 60e3);                                   // สุ่มเหตุการณ์ตามแผน (รัฐ/หลายประเทศ/ทุกประเทศ) ตรวจทุก 10 นาที
 setInterval(G(phases.tick), 60e3);
+setInterval(G(union.tickTreasury), 60e3);                           // เรียกเก็บค่าธรรมเนียมสหภาพตามรอบปีอนิจิน (ต้องได้รับความยินยอมก่อน)
 setInterval(G(treasury.sweepPending), 60e3);
 setTimeout(G(() => cleanupInboxes()), 20e3);                                // ลบช่องส่วนตัวที่บอทเคยสร้างเกินจำเป็น (ครั้งแรกหลังอัปเดต)
 setInterval(G(() => cleanupInboxes()), 10 * 60e3);                               // แล้วลบช่องที่หมดอายุทุก 10 นาที

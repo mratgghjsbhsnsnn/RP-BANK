@@ -13,6 +13,7 @@ import { E, q, sq, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, MAX_R
   askGemini, rowSQL, announce, histPts, lineURL, donutURL, hasAdmin } from "./lib.js";
 import { RULES as BANK_RULES } from "./rules.js";
 import { normalizeCurrencyCode, isValidCurrencyCode } from "./currency-codes.js";
+import * as unionTreasury from "./union-treasury.js";
 
 const MEMBER_MAX = Number(E.UNION_MEMBER_MAX) || 30;
 const PASS = 0.35;                     // สัดส่วนที่การเคลื่อนไหวของสกุลเงินสมาชิกส่งผ่านถึงสกุลเงินรวม
@@ -317,14 +318,18 @@ export const commands = [
       .addSubcommand(s => memOpts(s.setName("add").setDescription("ลงทะเบียนสมาชิก"), true))
       .addSubcommand(s => memOpts(s.setName("edit").setDescription("แก้ไขประเทศ สกุลเงิน หรือน้ำหนักของสมาชิก"), false))
       .addSubcommand(s => s.setName("remove").setDescription("ถอดสมาชิกออกจากสกุลเงินรวม").addStringOption(codeOpt).addUserOption(o => o.setName("user").setDescription("สมาชิก").setRequired(true)))
-      .addSubcommand(s => s.setName("list").setDescription("รายชื่อสมาชิกและน้ำหนัก").addStringOption(codeOpt))),
+      .addSubcommand(s => s.setName("list").setDescription("รายชื่อสมาชิกและน้ำหนัก").addStringOption(codeOpt)))
+    .addSubcommandGroup(unionTreasury.treasuryGroup),
 ];
 
-export const isEph = i => i.options.getSubcommandGroup(false) === "member" || ["create", "settings", "leave"].includes(i.options.getSubcommand(false));
+export const isEph = i => ["member", "treasury"].includes(i.options.getSubcommandGroup(false)) || ["create", "settings", "leave"].includes(i.options.getSubcommand(false));
+export const onTreasuryButton = (i, action, code) => unionTreasury.onButton(i, action, code);
+export const tickTreasury = () => unionTreasury.tickTreasury();
 const memberLine = m => `${m.status === "left" ? "~~" : ""}**${m.country}**${m.member_code ? ` (${m.member_code})` : ""} · น้ำหนัก ${m.weight} · <@${m.user_id}>${m.status === "left" ? "~~ (ถอนตัวแล้ว)" : ""}`;
 
 export async function handle(i, say, deps) {
   if (i.commandName !== "union") return false;
+  if (i.options.getSubcommandGroup(false) === "treasury") return unionTreasury.handle(i, say);
   const grp = i.options.getSubcommandGroup(false), sub = i.options.getSubcommand(), uid = i.user.id;
   const validRoute = grp === "member"
     ? ["add", "edit", "remove", "list"].includes(sub)
@@ -376,6 +381,7 @@ export async function handle(i, say, deps) {
       deps.noteMember(user, i.options.getMember("user")?.displayName); await deps.flush();
       await q("insert into union_members (union_code,user_id,country,member_code,weight,added_by) values (?,?,?,?,?,?)", [code, user.id, country, ccy || null, w ?? 1, uid]);
       queueSync(code);
+      await unionTreasury.memberAdded(code, user.id).catch(err => console.error("union treasury memberAdded:", err.message));
       return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("ลงทะเบียนสมาชิกเรียบร้อยแล้ว")
         .setDescription(`<@${user.id}> เป็นตัวแทนของ **${country}** ใน ${u.name} (${code})${ccy ? `\nสกุลเงินประเทศ: ${ccy}` : ""}\nน้ำหนัก ${w ?? 1}\nมีน้ำหนักเท่ากับสมาชิกทุกคน ไม่ว่าปฏิกิริยา/การตอบโต้จะเกิดก่อนหรือหลังลงทะเบียน`).setFooter(foot())] });
     }

@@ -20,6 +20,67 @@ export const SCHEMA = [
      created_at text default (datetime('now')),
      updated_at text
    );`,
+  // คลังกลางของสหภาพ แยกจากคลังประเทศสมาชิกอย่างเด็ดขาด
+  `create table if not exists union_treasury_accounts (
+     union_code text primary key,
+     balance real not null default 0 check(balance >= 0),
+     fee_enabled integer not null default 0,
+     fee_amount real not null default 0,
+     fee_revision integer not null default 0,
+     next_fee_at text,
+     spending_policy text default 'owner_report',
+     spending_rules text,
+     updated_at text default (datetime('now'))
+   );`,
+  `create table if not exists union_treasury_sources (
+     id integer primary key autoincrement,
+     union_code text not null,
+     source_type text not null,
+     name text not null,
+     description text,
+     active integer not null default 1,
+     created_by text,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_uts_union on union_treasury_sources(union_code, active, id);`,
+  `create table if not exists union_treasury_members (
+     union_code text not null,
+     user_id text not null,
+     fee_consent integer not null default 0,
+     fee_amount real not null default 0,
+     consented_at text,
+     updated_at text default (datetime('now')),
+     primary key (union_code,user_id)
+   );`,
+  `create table if not exists union_treasury_ledger (
+     id integer primary key autoincrement,
+     union_code text not null,
+     kind text not null,
+     amount real not null,
+     signed real not null,
+     balance_after real not null,
+     source_type text,
+     source_name text,
+     purpose text,
+     counter text,
+     by_id text,
+     ref text,
+     created_at text default (datetime('now'))
+   );`,
+  `create unique index if not exists ix_utl_ref on union_treasury_ledger(ref) where ref is not null;`,
+  `create index if not exists ix_utl_union on union_treasury_ledger(union_code,id);`,
+  `create table if not exists union_treasury_fee_runs (
+     id integer primary key autoincrement,
+     union_code text not null,
+     user_id text not null,
+     period_key text not null,
+     amount real not null,
+     national_code text,
+     status text not null,
+     note text,
+     created_at text default (datetime('now')),
+     unique(union_code,user_id,period_key)
+   );`,
   // สมาชิกที่ลงทะเบียนด้วย Discord ID (เฉพาะคนกลุ่มนี้ที่ปฏิกิริยา/การตอบโต้มีน้ำหนัก)
   `create table if not exists union_members (
      id integer primary key autoincrement,
@@ -256,7 +317,8 @@ export const SCHEMA = [
   `create table if not exists training_sessions (
      user_id text not null, guild_id text not null, thread_id text not null, message_id text,
      phase text not null default 'lesson', step integer not null default 0,
-     sim_stage integer not null default 0, sample_text text,
+     sim_stage integer not null default 0, sample_text text, feedback_text text,
+     course_type text not null default 'full', training_version text,
      exam_index integer not null default 0, exam_score integer not null default 0,
      status text not null default 'active', started_at text default (datetime('now')),
      updated_at text default (datetime('now')), primary key (user_id,guild_id)
@@ -264,7 +326,7 @@ export const SCHEMA = [
   `create index if not exists ix_training_thread on training_sessions(thread_id,status);`,
   `create table if not exists training_completions (
      user_id text primary key, guild_id text not null, score integer not null,
-     total integer not null, thread_id text, completed_at text default (datetime('now'))
+     total integer not null, thread_id text, training_version text default '', completed_at text default (datetime('now'))
    );`,
   // ยศสมาชิกส่วนกลาง: ถอนเฉพาะยศที่บอทเป็นผู้มอบเท่านั้น
   `create table if not exists shared_role_grants (
@@ -718,6 +780,11 @@ const ALTERS = [
   "alter table economies add column spend_year real default 0",
   "alter table economies add column interest_year real default 0",
   "alter table treasury_ledger add column circulation real not null default 0",
+  "alter table training_sessions add column feedback_text text",
+  "alter table training_sessions add column course_type text not null default 'full'",
+  "alter table training_sessions add column training_version text",
+  "alter table training_completions add column training_version text default ''",
+  "alter table union_treasury_accounts add column fee_revision integer not null default 0",
   "alter table events add column channel_id text", // ใช้เรียกคืนข้อความ Discord เพื่อทำเครื่องหมายเมื่อวิเคราะห์เสร็จ
 ];
 
