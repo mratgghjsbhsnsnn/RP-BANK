@@ -6,6 +6,7 @@ import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType,
 import { applyUnverifiedBudget, unverifiedUsage, REAL_MULT, stricterReal, promptPanel, explainFields, fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce, hasAdmin, addBotOwners, permConfig, cleanupInboxes, qBatch } from "./lib.js";
 import { ensureSchema } from "./schema.js";
 import { normalizeCurrencyCode, isValidCurrencyCode, isSameCurrencyRegistration, currencyCodeConflictText } from "./currency-codes.js";
+import { classifyCurrencyUniqueFailure, classifyCurrencyRegistrationState, ownerCurrencyLimit, effectiveOwnerCurrencyLimit } from "./currency-registration.js";
 import { filterInput, rebuild } from "./chatfilter.js";
 import { assessRemedies, applyRemedies } from "./remedy.js";
 import * as gold from "./gold.js";
@@ -738,7 +739,13 @@ const btn = (id, label, style) => new ButtonBuilder().setCustomId(id).setLabel(l
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (ส่งทาง DM ต้องกดยอมรับเอง) =================
 function contractDbFailureHint(error) {
   const details = `${error?.code || ""} ${error?.message || ""} ${typeof error?.details === "string" ? error.details : JSON.stringify(error?.details || "")}`;
-  if (/CURRENCY_CODE_ALREADY|CURRENCY_CODE_RESERVED|UNIQUE constraint failed.*currencies|ux_currencies_code/i.test(details)) return "รหัสสกุลเงินนี้ถูกใช้งานหรือถูกจองโดยคำขออื่นแล้ว";
+  if (/OWNER_UNION_QUOTA_REACHED/i.test(details)) return "เจ้าของมีสกุลเงินสหภาพครบ 2 สกุลแล้ว";
+  if (/OWNER_RP_QUOTA_REACHED/i.test(details)) return "เจ้าของมีสกุลเงินประเทศครบ 1 สกุลแล้ว";
+  if (/CURRENCY_CODE_ALREADY|CURRENCY_CODE_RESERVED|ux_currencies_code|UNIQUE constraint failed: currencies\.code/i.test(details)) return "รหัสสกุลเงินนี้ถูกใช้งานในทะเบียนแล้ว";
+  if (/ux_contract_pending_currency_code|UNIQUE constraint failed: contracts\.code/i.test(details)) return "รหัสสกุลเงินนี้ถูกจองโดยคำขอที่ยังรอการยอมรับ";
+  if (/ux_currencies_owner_rp|UNIQUE constraint failed: currencies\.owner_id/i.test(details)) return "เจ้าของมีสกุลเงินประเทศอยู่แล้ว หรือฐานข้อมูลยังมีข้อจำกัด owner_id แบบเก่า";
+  if (/ux_contract_pending_owner|UNIQUE constraint failed: contracts\.user_id/i.test(details)) return "เจ้าของมีคำขอเปิดสกุลเงินอื่นที่ยังรอการยอมรับอยู่";
+  if (/UNIQUE constraint failed|SQLITE_CONSTRAINT_UNIQUE|constraint_unique/i.test(details)) return "ฐานข้อมูลปฏิเสธรายการซ้ำ แต่รายละเอียดที่ได้รับยังระบุไม่ได้ว่าชนข้อกำหนด UNIQUE ของตารางหรือคอลัมน์ใด กรุณาตรวจ log D1 ฉบับเต็ม";
   if (/no such column|no such table|schema/i.test(details)) return "โครงสร้างฐานข้อมูลยังไม่ครบหรือยังไม่ได้อัปเดต";
   if (/CHECK constraint failed/i.test(details) && /\bkind\b/i.test(details)) return "ข้อกำหนด currencies.kind ใน D1 ยังไม่รองรับชนิดสกุลเงินรวม โปรดตรวจ log การ migration schema ตอนเริ่มบอท";
   if (/CHECK constraint failed/i.test(details)) return "ข้อมูลไม่ผ่านข้อกำหนด CHECK ของตาราง currencies โปรดตรวจรายละเอียด D1 ใน log ของบอท";
@@ -754,8 +761,15 @@ function contractDbFailureHint(error) {
 function contractDbFailureCode(error) {
   const detailText = typeof error?.details === "string" ? error.details : JSON.stringify(error?.details || "");
   const raw = `${error?.code || ""} ${error?.message || ""} ${detailText}`;
+  if (/OWNER_UNION_QUOTA_REACHED/i.test(raw)) return "SQLITE_CONSTRAINT_OWNER_UNION_LIMIT";
+  if (/OWNER_RP_QUOTA_REACHED/i.test(raw)) return "SQLITE_CONSTRAINT_OWNER_RP_LIMIT";
   if (/CURRENCY_CODE_ALREADY_REGISTERED|CURRENCY_CODE_ALREADY_RESERVED|CURRENCY_CODE_RESERVED_BY_PENDING_REQUEST/i.test(raw)) return "CURRENCY_CODE_RESERVED_OR_REGISTERED";
-  if (/UNIQUE constraint failed/i.test(raw)) return "SQLITE_CONSTRAINT_UNIQUE";
+  const uniqueKind = classifyCurrencyUniqueFailure(error);
+  if (uniqueKind === "currency_code") return "SQLITE_CONSTRAINT_CURRENCY_CODE";
+  if (uniqueKind === "owner_currency") return "SQLITE_CONSTRAINT_OWNER_CURRENCY";
+  if (uniqueKind === "pending_owner") return "SQLITE_CONSTRAINT_PENDING_OWNER";
+  if (uniqueKind === "pending_code") return "SQLITE_CONSTRAINT_PENDING_CODE";
+  if (/UNIQUE constraint failed/i.test(raw)) return "SQLITE_CONSTRAINT_UNIQUE_OTHER";
   if (/CHECK constraint failed/i.test(raw) && /\bkind\b/i.test(raw)) return "SQLITE_CONSTRAINT_CURRENCY_KIND";
   if (/CHECK constraint failed/i.test(raw)) return "SQLITE_CONSTRAINT_CHECK";
   if (/NOT NULL constraint failed/i.test(raw)) return "SQLITE_CONSTRAINT_NOTNULL";
@@ -769,8 +783,42 @@ function contractDbFailureCode(error) {
   return code || "D1_INSERT_FAILED";
 }
 
+const activeContractActions = new Set();
 async function onContract(i, act, id) {
   await i.deferUpdate();
+  const key = String(id);
+  if (activeContractActions.has(key)) {
+    return i.followUp({ content: "คำขอนี้กำลังดำเนินการอยู่ ระบบป้องกันการกดซ้ำแล้ว กรุณารอสถานะจากข้อความสัญญาเดิม", ...eph });
+  }
+  activeContractActions.add(key);
+  const lockToken = crypto.randomUUID();
+  let lockAcquired = false;
+  try {
+    // ล็อกที่ D1 ไม่ใช่แค่ Set ในหน่วยความจำ เพราะอาจมีบอทหลาย instance
+    // ทำงานกับ D1 เดียวกัน การ batch ทำให้ cleanup/claim/read เป็นชุดเดียวกัน
+    const [, , lockRows] = await qBatch([
+      { sql: "delete from currency_action_locks where lock_key='global' and locked_at<=datetime('now','-5 minutes')" },
+      { sql: "insert or ignore into currency_action_locks (lock_key,lock_token,locked_at) values ('global',?,datetime('now'))", params: [lockToken] },
+      { sql: "select lock_token from currency_action_locks where lock_key='global'" },
+    ]);
+    lockAcquired = lockRows?.[0]?.lock_token === lockToken;
+    if (!lockAcquired) {
+      return i.followUp({ content: "ขณะนี้มีการยืนยันสกุลเงินรายการอื่นกำลังทำงานอยู่ ระบบจึงพักคำขอนี้ไว้เพื่อป้องกันการบันทึกซ้อน กรุณากดปุ่มยอมรับอีกครั้งเมื่อรายการก่อนหน้าเสร็จ", ...eph });
+    }
+    return await onContractUnlocked(i, act, id);
+  } catch (error) {
+    console.error(`[contract-lock] ไม่สามารถรับล็อกการลงทะเบียน id=${id}:`, error?.stack || error);
+    return i.followUp({ content: "ระบบยังไม่สามารถตรวจสอบคิวการเปิดใช้งานสกุลเงินได้ จึงยังไม่ได้ดำเนินการรายการนี้ กรุณาลองใหม่ภายหลัง หากเกิดซ้ำให้แจ้งผู้ดูแลระบบ", ...eph });
+  } finally {
+    if (lockAcquired) {
+      await q("delete from currency_action_locks where lock_key='global' and lock_token=?", [lockToken])
+        .catch(error => console.error(`[contract-lock] ปลดล็อก id=${id} ไม่สำเร็จ; จะหมดอายุอัตโนมัติ:`, error?.message || error));
+    }
+    activeContractActions.delete(key);
+  }
+}
+
+async function onContractUnlocked(i, act, id) {
   const [ct] = await q("select *, (expires_at is not null and expires_at < datetime('now')) as late from contracts where id=?", [id]);
   if (!ct) return i.followUp({ content: "ไม่พบสัญญาที่ระบุ", ...eph });
   if (i.user.id !== ct.user_id) return i.followUp({ content: "สัญญานี้ไม่ใช่ของท่าน", ...eph });
@@ -811,6 +859,16 @@ async function onContract(i, act, id) {
     }
 
     if (!existing) {
+      // ตรวจโควตาซ้ำ ณ จุดกดยอมรับ เพราะข้อมูลอาจเปลี่ยนหลังออกสัญญา;
+      // D1 triggers ด้านล่างเป็นด่านสุดท้ายสำหรับทุกเส้นทาง INSERT/UPDATE
+      const ownerKind = kind === "union" ? "union" : "rp";
+      const [owned] = await q("select count(*) as n from currencies where owner_id=? and coalesce(kind,'rp')=?", [ct.user_id, ownerKind]);
+      const limit = ownerCurrencyLimitForRuntime(ownerKind);
+      if (Number(owned?.n || 0) >= limit) {
+        await q("update contracts set status='failed' where id=? and status='pending'", [id]);
+        const label = ownerKind === "union" ? "สกุลเงินสหภาพ" : "สกุลเงินประเทศ";
+        return i.editReply({ content: `ไม่สามารถเปิดใช้งาน ${code} ได้ เพราะท่านมี${label}ครบโควตาแล้ว (สูงสุด ${limit} สกุล) ระบบเก็บประวัติคำขอไว้และไม่ได้สร้างสกุลเงินซ้ำ`, embeds: [], components: [] });
+      }
       try {
         await q("insert into currencies (code,name,country,rate,initial_rate,owner_id,kind) values (?,?,?,?,?,?,?)",
           [code, payload.name, payload.country, Number(payload.usd), Number(payload.usd), ct.user_id, kind === "union" ? "union" : null]);
@@ -819,31 +877,39 @@ async function onContract(i, act, id) {
         const traceId = crypto.randomUUID().slice(0, 8);
         console.error(`[contract:${traceId}] insert currency failed id=${id} code=${code} user=${ct.user_id} kind=${kind} code=${insertError?.code || "UNKNOWN"} outcomeUnknown=${!!insertError?.outcomeUnknown}:`, insertError?.stack || insertError);
         // ตรวจสถานะจริงก่อนแสดงผล เพราะ network timeout อาจเกิดหลัง D1 commit สำเร็จแล้ว
-        let raced = null, pendingOther = null, verifyError = null;
-        try { [raced] = await q("select code,name,country,owner_id,kind,rate from currencies where upper(code)=? limit 1", [code]); }
-        catch (lookupError) { verifyError = lookupError; console.error(`[contract:${traceId}] ตรวจทะเบียนหลัง INSERT ล้มเหลว:`, lookupError?.stack || lookupError); }
+        let raced = null, ownerRp = null, pendingOther = null, verifyError = null;
+        try {
+          const [byCode, byOwner, byPendingCode] = await qBatch([
+            { sql: "select code,name,country,owner_id,kind,rate from currencies where upper(code)=? limit 1", params: [code] },
+            { sql: "select code,name,country,owner_id,kind from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", params: [ct.user_id] },
+            { sql: `select id,user_id,code,payload from contracts where upper(code)=? and id<>?
+              and status='pending' and payload is not null
+              and (expires_at is null or expires_at>datetime('now')) order by id limit 1`, params: [code, id] },
+          ]);
+          raced = byCode[0] || null;
+          ownerRp = byOwner[0] || null;
+          pendingOther = byPendingCode[0] || null;
+        } catch (lookupError) { verifyError = lookupError; console.error(`[contract:${traceId}] ตรวจทะเบียนหลัง INSERT ล้มเหลว:`, lookupError?.stack || lookupError); }
         if (raced) {
           if (!isSameCurrencyRegistration(raced, ct.user_id, kind, payload)) {
             await q("update contracts set status='failed' where id=? and status='pending'", [id]);
             return i.editReply({ content: currencyCodeConflictText(code, raced), embeds: [], components: [] });
           }
-          existing = raced; // INSERT สำเร็จไปแล้ว หรือมี instance อื่นทำรายการเดียวกันสำเร็จ
+          existing = raced; // อีก instance บันทึกแถวเดียวกันสำเร็จแล้ว ใช้แถวเดิมต่อ
         } else if (verifyError) {
           return i.editReply({ content: `ยังตรวจสอบผลการบันทึก ${code} ไม่ได้ เนื่องจาก${contractDbFailureHint(verifyError)} คำขอยังคงอยู่และระบบไม่ได้สร้างรายการซ้ำโดยอัตโนมัติ รหัสตรวจสอบ ${traceId} กรุณาแจ้งผู้ดูแลระบบก่อนลองใหม่`, embeds: [], components: retryButtons });
+        } else if (ownerRp && kind !== "union" && ownerRp.code !== code) {
+          await q("update contracts set status='failed' where id=? and status='pending'", [id]);
+          return i.editReply({ content: `ไม่สามารถเปิด ${code} ได้ เพราะบัญชีนี้มีสกุลเงินประเทศ ${ownerRp.code} อยู่แล้ว ระบบยกเลิกคำขอซ้ำให้โดยไม่สร้างสกุลเงินเพิ่ม`, embeds: [], components: [] });
+        } else if (pendingOther) {
+          await q("update contracts set status='failed' where id=? and status='pending'", [id]);
+          return i.editReply({ content: `มีผู้ยื่นคำขอรหัส ${code} ไว้ก่อนแล้ว (คำขอที่ ${pendingOther.id}) กรุณาใช้รหัสอื่น`, embeds: [], components: [] });
         } else {
-          try {
-            [pendingOther] = await q(`select id,user_id from contracts
-              where upper(code)=? and id<>? and status='pending' and payload is not null
-                and (expires_at is null or expires_at>datetime('now')) order by id limit 1`, [code, id]);
-          } catch (lookupError) {
-            console.error(`[contract:${traceId}] ตรวจคำขอรหัสซ้ำล้มเหลว:`, lookupError?.stack || lookupError);
-            return i.editReply({ content: `ยังตรวจสอบสถานะคำขอ ${code} ไม่ได้ เนื่องจาก${contractDbFailureHint(lookupError)} คำขอยังคงอยู่ รหัสตรวจสอบ ${traceId} กรุณาแจ้งผู้ดูแลระบบ`, embeds: [], components: retryButtons });
-          }
-          if (pendingOther) {
-            await q("update contracts set status='failed' where id=? and status='pending'", [id]);
-            return i.editReply({ content: `มีผู้ยื่นคำขอรหัส ${code} ไว้ก่อนแล้ว (คำขอที่ ${pendingOther.id}) กรุณายื่นคำขอใหม่ด้วยรหัสอื่น`, embeds: [], components: [] });
-          }
-          return i.editReply({ content: `ระบบยังเปิดใช้งาน ${code} ไม่สำเร็จ เนื่องจาก${contractDbFailureHint(insertError)} (${contractDbFailureCode(insertError)}) ยังไม่พบสกุลเงินที่บันทึกสำเร็จ คำขอยังคงอยู่และสามารถกู้คืนได้ รหัสตรวจสอบ ${traceId} กรุณาแจ้งผู้ดูแลระบบหากเกิดซ้ำ`, embeds: [], components: retryButtons });
+          const uniqueKind = classifyCurrencyUniqueFailure(insertError);
+          const hint = uniqueKind === "owner_currency" && kind === "union"
+            ? "พบข้อจำกัด UNIQUE ของ owner_id ในตาราง currencies ซึ่งขัดกับการอนุญาตให้เจ้าของมีสกุลเงินรวมหลายสกุล ต้องตรวจและปรับดัชนีเดิม"
+            : contractDbFailureHint(insertError);
+          return i.editReply({ content: `ระบบยังเปิดใช้งาน ${code} ไม่สำเร็จ เนื่องจาก${hint} (${contractDbFailureCode(insertError)}) ยังไม่พบสกุลเงินที่บันทึกสำเร็จ คำขอยังคงอยู่และสามารถกู้คืนได้ รหัสตรวจสอบ ${traceId} กรุณาแจ้งผู้ดูแลระบบหากเกิดซ้ำ`, embeds: [], components: retryButtons });
         }
       }
     }
@@ -999,30 +1065,72 @@ const commandDefinitions = new Map(commands.map(command => {
 }));
 
 const ADMIN_CMDS = new Set(ADMIN_ONLY_COMMANDS);
+const ownerCurrencyLimitForRuntime = kind => effectiveOwnerCurrencyLimit(kind, E.UNION_MAX);
 const EPH = new Set(["treasury", "permcheck", "anijintime", "serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี", "bubblecheck"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
   code = normalizeCurrencyCode(code);
-  if (payload) {
-    // เคลียร์คำขอหมดอายุและตรวจรหัสที่ใช้งาน/ถูกจองใน D1 batch เดียว
-    // ลด latency และลดช่วงเวลาที่คำขอซ้ำแทรกเข้ามาระหว่าง SELECT หลายรอบ
-    const [_, currencyRows, pendingRows] = await qBatch([
-      { sql: `update contracts set status='expired'
-        where status='pending' and payload is not null and expires_at is not null and expires_at<=datetime('now')
-          and not exists (select 1 from currencies c where upper(c.code)=upper(contracts.code) and c.owner_id=contracts.user_id)` },
-      { sql: "select code,name,country,owner_id,kind from currencies where upper(code)=? limit 1", params: [code] },
-      { sql: `select id from contracts where upper(code)=? and status='pending' and payload is not null
-        and (expires_at is null or expires_at>datetime('now')) order by id limit 1`, params: [code] },
-    ]);
-    const existing = currencyRows[0];
-    if (existing) return { id: null, sent: false, msg: { content: currencyCodeConflictText(code, existing) } };
-    const reserved = pendingRows[0];
-    if (reserved) return { id: null, sent: false, msg: { content: `รหัส ${code} มีผู้ยื่นคำขอไว้แล้ว (คำขอที่ ${reserved.id}) กรุณาใช้รหัสอื่น` } };
-  }
-
   let ct;
   const payloadText = payload ? JSON.stringify(payload) : null;
+  if (payload) {
+    // ปลดคำขอหมดอายุของเจ้าของก่อนจองใหม่; ดัชนี UNIQUE ใน D1 เป็นตัวตัดสิน
+    // ไม่ใช้ SELECT ก่อน INSERT เป็นกลไกป้องกันหลัก เพราะคำขอสองชุดอาจผ่าน SELECT พร้อมกันได้
+    await q(`update contracts set status='expired'
+      where user_id=? and status='pending' and payload is not null
+        and expires_at is not null and expires_at<=datetime('now')
+        and not exists (select 1 from currencies c
+          where upper(c.code)=upper(contracts.code) and c.owner_id=contracts.user_id)`, [uid]);
+
+    const kind = payload.kind === "union" ? "union" : "rp";
+    if (kind === "rp") {
+      const [mine] = await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", [uid]);
+      if (mine) return { id: null, sent: false, msg: { content: `ท่านมีสกุลเงินประเทศ ${mine.code} อยู่แล้ว (หนึ่งบัญชีต่อหนึ่งสกุลเงินประเทศ)` } };
+    } else {
+      const [owned] = await q("select count(*) as n from currencies where owner_id=? and kind='union'", [uid]);
+      const unionMax = ownerCurrencyLimitForRuntime("union");
+      if (Number(owned?.n || 0) >= unionMax) return { id: null, sent: false, msg: { content: `ท่านสร้างสกุลเงินรวมครบ ${unionMax} สกุลแล้ว` } };
+    }
+
+    // อ่านสถานะปัจจุบันเพื่อจัดการคำขอเดิมก่อนสร้างใหม่; unique indexes/triggers
+    // ด้านล่างยังเป็นตัวตัดสินสุดท้ายสำหรับกรณีที่มีคำขอชนกันหลัง preflight
+    const [byCode, byPendingCode, byPendingOwner] = await qBatch([
+      { sql: "select code,name,country,owner_id,kind from currencies where upper(code)=? limit 1", params: [code] },
+      { sql: `select id,user_id,code,payload from contracts where upper(code)=? and status='pending'
+        and payload is not null and (expires_at is null or expires_at>datetime('now')) order by id desc limit 1`, params: [code] },
+      { sql: `select id,user_id,code,payload from contracts where user_id=? and status='pending'
+        and payload is not null and (expires_at is null or expires_at>datetime('now')) order by id desc limit 1`, params: [uid] },
+    ]);
+    const registered = byCode?.[0] || null;
+    if (registered) {
+      if (isSameCurrencyRegistration(registered, uid, kind, payload)) {
+        return { id: null, sent: false, msg: { content: `สกุลเงิน ${code} ของท่านเปิดใช้งานอยู่แล้ว ระบบไม่สร้างทะเบียนหรือคำขอซ้ำ` } };
+      }
+      return { id: null, sent: false, msg: { content: currencyCodeConflictText(code, registered) } };
+    }
+    const pendingCode = byPendingCode?.[0] || null;
+    const pendingOwner = byPendingOwner?.[0] || null;
+    if (pendingCode && String(pendingCode.user_id) === String(uid)
+        && String(pendingCode.code).toUpperCase() === code
+        && pendingCode.payload === payloadText) {
+      // การกดซ้ำ/DM ล้มเหลวไม่ควรสร้าง contract แถวใหม่ ส่งสัญญาเดิมซ้ำแทน
+      const msgs = contractMod.contractMessages(pendingCode.id, payload, code);
+      const sent = await contractMod.sendMessages(uid, msgs);
+      return { id: pendingCode.id, sent, msg: { content: `พบคำขอ ${code} เดิม (คำขอที่ ${pendingCode.id}) ระบบส่งสัญญาฉบับเดิมซ้ำโดยไม่สร้างรายการใหม่`, embeds: msgs[0]?.embeds } };
+    }
+    if (pendingCode) {
+      return { id: null, sent: false, msg: { content: `รหัส ${code} ถูกจองโดยคำขอที่ ${pendingCode.id} ซึ่งยังรอการยอมรับ กรุณาใช้รหัสอื่น` } };
+    }
+    if (pendingOwner) {
+      if (String(pendingOwner.code).toUpperCase() === code && pendingOwner.payload === payloadText) {
+        const msgs = contractMod.contractMessages(pendingOwner.id, payload, code);
+        const sent = await contractMod.sendMessages(uid, msgs);
+        return { id: pendingOwner.id, sent, msg: { content: `พบคำขอ ${code} เดิม (คำขอที่ ${pendingOwner.id}) ระบบส่งสัญญาฉบับเดิมซ้ำโดยไม่สร้างรายการใหม่`, embeds: msgs[0]?.embeds } };
+      }
+      return { id: null, sent: false, msg: { content: `ท่านมีคำขอเปิดสกุลเงิน ${pendingOwner.code} ที่ยังรอการยอมรับอยู่ กรุณาดำเนินการคำขอเดิมก่อน` } };
+    }
+  }
+
   try {
     [ct] = await q("insert into contracts (user_id,code,version,status,payload,expires_at,signed_at,created_at) values (?,?,?,?,?,?,NULL,datetime('now')) returning id",
       [uid, code, CONTRACT_VERSION, "pending", payloadText, payload ? sqlTime(Date.now() + CONTRACT_HOURS * 3600e3) : null]);
@@ -1030,30 +1138,52 @@ async function sendContract(uid, code, payload) {
     const traceId = crypto.randomUUID().slice(0, 8);
     console.error(`[contract:${traceId}] create contract failed code=${code} user=${uid} error=${error?.code || "UNKNOWN"} outcomeUnknown=${!!error?.outcomeUnknown}:`, error?.stack || error);
     if (payload) {
-      // ตรวจสถานะหลัง error ก่อนสร้างซ้ำ: timeout/connection drop อาจเกิดหลัง INSERT commit แล้ว
-      const [existing] = await q("select code,name,country,owner_id,kind from currencies where upper(code)=? limit 1", [code]);
-      if (existing) return { id: null, sent: false, msg: { content: currencyCodeConflictText(code, existing) } };
-      const [reserved] = await q(`select id,user_id,payload from contracts
-        where upper(code)=? and status='pending' and payload is not null and id is not null
-        order by id limit 1`, [code]);
-      if (reserved) {
-        if (reserved.user_id === uid && reserved.payload === payloadText) {
-          ct = reserved; // รายการเดียวกันถูกบันทึกแล้ว: ใช้ ID เดิมส่ง DM ต่อ ไม่เปิดคำขอซ้ำ
-          console.warn(`[contract:${traceId}] พบคำขอที่บันทึกสำเร็จแล้ว id=${ct.id}; resume DM delivery`);
-        } else {
-          return { id: null, sent: false, msg: { content: `รหัส ${code} มีผู้ยื่นคำขอไว้แล้ว (คำขอที่ ${reserved.id}) กรุณาใช้รหัสอื่น` } };
-        }
+      // อ่านสถานะจริงหลัง INSERT ล้มเหลว/timeout เพื่อแยกชนรหัสออกจากคำขอเจ้าของซ้อนกัน
+      const [byCode, byOwnerRp, byPendingCode, byPendingOwner] = await qBatch([
+        { sql: "select code,name,country,owner_id,kind from currencies where upper(code)=? limit 1", params: [code] },
+        { sql: "select code from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", params: [uid] },
+        { sql: `select id,user_id,code,payload from contracts where upper(code)=? and status='pending'
+          and payload is not null and (expires_at is null or expires_at>datetime('now')) order by id limit 1`, params: [code] },
+        { sql: `select id,user_id,code,payload from contracts where user_id=? and status='pending'
+          and payload is not null and (expires_at is null or expires_at>datetime('now')) order by id desc limit 1`, params: [uid] },
+      ]);
+      const state = classifyCurrencyRegistrationState({
+        codeRow: byCode[0] || null,
+        ownerRpRow: byOwnerRp[0] || null,
+        pendingCodeRow: byPendingCode[0] || null,
+        pendingOwnerRow: byPendingOwner[0] || null,
+        userId: uid, code, kind, payloadText,
+      });
+      if (state === "resume_same_request") {
+        return { id: byPendingOwner[0].id, sent: false, msg: { content: `พบคำขอ ${code} เดิมอยู่แล้ว (คำขอที่ ${byPendingOwner[0].id}) ระบบไม่สร้างคำขอหรือส่งสัญญาซ้ำ กรุณาตรวจสอบ DM หรือใช้ /terms เพื่อเปิดคำขอเดิม` } };
+      } else if (state === "already_registered_same") {
+        return { id: null, sent: false, msg: { content: `สกุลเงิน ${code} ของท่านเปิดใช้งานอยู่แล้ว ไม่สร้างคำขอหรือทะเบียนซ้ำ` } };
       } else {
-        throw error;
+        const pending = byPendingOwner[0];
+        const message = state === "owner_has_rp_currency"
+          ? `ท่านมีสกุลเงินประเทศ ${byOwnerRp[0]?.code} อยู่แล้ว ไม่สามารถเปิด ${code} เพิ่มได้`
+          : state === "owner_has_pending_request"
+            ? `ท่านมีคำขอเปิดสกุลเงิน ${pending?.code || "เดิม"} ที่ยังรอการยอมรับอยู่ กรุณาดำเนินการคำขอเดิมก่อน`
+            : state === "code_registered"
+              ? currencyCodeConflictText(code, byCode[0])
+              : state === "code_reserved"
+                ? `รหัส ${code} ถูกจองโดยคำขออื่น${byPendingCode[0]?.id ? ` (คำขอที่ ${byPendingCode[0].id})` : ""} กรุณาใช้รหัสอื่น`
+                : null;
+        if (message) return { id: null, sent: false, msg: { content: message } };
+        // D1 อาจตอบ timeout หลัง commit หรือเกิด UNIQUE ที่ไม่ใช่ owner/code;
+        // ห้ามสร้างรายการซ้ำหรือเดาสาเหตุ ให้ผู้ดูแลมี trace id และคงคำขอเดิมไว้
+        if (error?.outcomeUnknown) {
+          const [samePending] = await q("select id,user_id,code,payload from contracts where user_id=? and code=? and status='pending' and payload=? order by id desc limit 1", [uid, code, payloadText]);
+          if (samePending) ct = samePending;
+          else throw error;
+        } else throw error;
       }
-    } else {
-      throw error;
-    }
+    } else throw error;
   }
   if (!ct?.id) throw new Error(`D1 did not return the new contract id for ${code}`);
   const msgs = contractMod.contractMessages(ct.id, payload, code);
   const sent = await contractMod.sendMessages(uid, msgs);
-  return { id: ct.id, sent, msg: { content: `ระบบส่งข้อความส่วนตัวถึงท่านไม่ได้ กรุณาเปิดรับ DM จากสมาชิกเซิร์ฟเวอร์ แล้วใช้ /terms เพื่ออ่านสัญญาและยอมรับ` , embeds: msgs[0].embeds } };
+  return { id: ct.id, sent, msg: { content: `ระบบส่งข้อความส่วนตัวถึงท่านไม่ได้ กรุณาเปิดรับ DM จากสมาชิกเซิร์ฟเวอร์ แล้วใช้ /terms เพื่ออ่านสัญญาและยอมรับ`, embeds: msgs[0].embeds } };
 }
 
 async function onCommand(i) {
@@ -1171,16 +1301,6 @@ async function onCommand(i) {
     if (n === "createcurrency") {
       const code = normalizeCurrencyCode(i.options.getString("code")), uid = i.user.id;
       if (!isValidCurrencyCode(code) || ["USD", "XAU"].includes(code)) return say("รหัสสกุลเงินต้องเป็นอักษรภาษาอังกฤษ 3 ตัว และไม่สามารถใช้รหัส USD หรือ XAU ได้");
-      const [mine] = await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp'", [uid]);
-      if (mine) return say(`ท่านมีสกุลเงิน ${mine.code} อยู่แล้ว (1 บัญชีต่อ 1 สกุลเงิน)`);
-      const [pend] = await q(`select code from contracts where user_id=? and status='pending' and payload is not null
-        and (expires_at is null or expires_at>datetime('now')) order by id desc limit 1`, [uid]);
-      if (pend) return say(`ท่านมีคำขอเปิดสกุลเงิน ${pend.code} ที่ยังรอการยอมรับอยู่ กรุณาตรวจสอบข้อความส่วนตัว หรือใช้ /terms`);
-      const [dup] = await q("select code,name,country,owner_id,kind from currencies where upper(code)=? limit 1", [code]);
-      if (dup) return say(currencyCodeConflictText(code, dup));
-      const [dup2] = await q(`select id from contracts where upper(code)=? and status='pending' and payload is not null
-        and (expires_at is null or expires_at>datetime('now')) order by id limit 1`, [code]);
-      if (dup2) return say(`รหัส ${code} มีผู้ยื่นคำขอไว้แล้ว (คำขอที่ ${dup2.id}) กรุณาใช้รหัสอื่น`);
       const p = { name: i.options.getString("name"), country: i.options.getString("country"), usd: i.options.getNumber("usd") };
       noteMember(i.user, i.member?.displayName);
       const r = await sendContract(uid, code, p);

@@ -1,9 +1,15 @@
 // ตารางใหม่ของระบบเงินรวม ทองคำ โหมดทดสอบ การแจ้งเตือนราคา และบันทึกการแก้ไข
 // บอทสร้างให้อัตโนมัติเมื่อเริ่มทำงาน (create table if not exists) ไม่กระทบตารางเดิม
 import { q, qBatch } from "./lib.js";
-import { expandCurrencyKindCheck, renameCurrenciesCreateSql, quoteSqlIdentifier } from "./currency-schema-compat.js";
+import { expandCurrencyKindCheck, removeOwnerUniqueConstraint, renameCurrenciesCreateSql, quoteSqlIdentifier, isCorrectCountryOwnerUniqueIndex } from "./currency-schema-compat.js";
 
 export const SCHEMA = [
+  // ล็อกการยอมรับสัญญาเปิดสกุลเงินแบบกระจายศูนย์ ป้องกันบอทหลาย instance ทำงานพร้อมกัน
+  `create table if not exists currency_action_locks (
+     lock_key text primary key,
+     lock_token text not null,
+     locked_at text not null
+   );`,
   // ข้อมูลเฉพาะของสกุลเงินรวม (ตัวสกุลเงินอยู่ในตาราง currencies โดย kind = 'union')
   `create table if not exists unions (
      code text primary key,
@@ -771,23 +777,24 @@ async function ensureUnionCurrencyKindCompatibility() {
   const [table] = await q("select sql from sqlite_master where type='table' and name='currencies'");
   if (!table?.sql) throw new Error("ไม่พบตาราง currencies ใน D1");
   const expanded = expandCurrencyKindCheck(table.sql);
-  if (expanded.unsupported) {
-    console.warn("[schema] ตรวจพบ CHECK ของ currencies.kind รูปแบบที่ยังแก้ให้อัตโนมัติไม่ได้; ข้าม migration เพื่อไม่เสี่ยงทำลายข้อกำหนดเดิม โปรดตรวจ CREATE TABLE currencies ใน D1");
+  const ownerCompat = removeOwnerUniqueConstraint(expanded.sql);
+  if (expanded.unsupported || ownerCompat.unsupported) {
+    console.warn("[schema] ตรวจพบข้อกำหนด currencies.kind/owner_id รูปแบบที่ยังแก้ให้อัตโนมัติไม่ได้; ข้าม migration เพื่อไม่เสี่ยงทำลายข้อกำหนดเดิม");
     return { migrated: false, unsupported: true };
   }
-  if (!expanded.changed) return { migrated: false, unsupported: false };
+  if (!expanded.changed && !ownerCompat.changed) return { migrated: false, unsupported: false };
 
   // การ rebuild ตารางที่มีตารางอื่นอ้าง FK อยู่ไม่ปลอดภัยใน D1 จึงตรวจและหยุดก่อน
   const references = await q(`select name from sqlite_master
     where type='table' and sql is not null and lower(sql) like '%references%currencies%'`);
   if (references.length) {
-    console.warn(`[schema] ข้าม currencies.kind migration เพราะพบ foreign key อ้างอิงจาก: ${references.map(row => row.name).join(", ")}`);
+    console.warn(`[schema] ข้าม currencies migration เพราะพบ foreign key อ้างอิงจาก: ${references.map(row => row.name).join(", ")}`);
     return { migrated: false, blockedByForeignKeys: references.map(row => row.name) };
   }
 
-  const createSql = renameCurrenciesCreateSql(expanded.sql);
+  const createSql = renameCurrenciesCreateSql(ownerCompat.sql);
   if (!createSql) {
-    console.warn("[schema] ข้าม currencies.kind migration เพราะไม่สามารถปรับชื่อ CREATE TABLE ได้อย่างปลอดภัย");
+    console.warn("[schema] ข้าม currencies migration เพราะไม่สามารถปรับชื่อ CREATE TABLE ได้อย่างปลอดภัย");
     return { migrated: false, unsupported: true };
   }
   const columns = await q("pragma table_info(currencies)");
@@ -796,7 +803,7 @@ async function ensureUnionCurrencyKindCompatibility() {
   const columnList = names.map(quoteSqlIdentifier).join(",");
   const dependents = await q(`select type,sql from sqlite_master
     where tbl_name='currencies' and type in ('index','trigger') and sql is not null order by type,name`);
-  const temp = "currencies_union_migration";
+  const temp = "currencies_compat_migration";
   const statements = [
     `drop table if exists ${quoteSqlIdentifier(temp)}`,
     createSql,
@@ -806,27 +813,52 @@ async function ensureUnionCurrencyKindCompatibility() {
     ...dependents.map(row => row.sql),
   ];
   try {
-    // D1 batch transaction: เก็บทุกแถวและสร้างดัชนี/trigger คืนก่อน commit
+    // D1 batch transaction: คัดลอกทุกแถวและคืน index/trigger ก่อน commit
     await qBatch(statements);
   } catch (error) {
-    // รองรับหลาย instance เริ่มพร้อมกัน: หากอีก instance ทำ migration เสร็จ ให้ถือว่าผ่าน
     const [current] = await q("select sql from sqlite_master where type='table' and name='currencies'").catch(() => []);
     const check = expandCurrencyKindCheck(current?.sql || "");
-    if (!check.changed && !check.unsupported) {
-      console.warn("[schema] currencies.kind รองรับ union แล้วจาก migration ของ instance อื่น");
+    const ownerCheck = removeOwnerUniqueConstraint(check.sql);
+    if (!check.changed && !check.unsupported && !ownerCheck.changed && !ownerCheck.unsupported) {
+      console.warn("[schema] currencies migration เสร็จแล้วจาก instance อื่น");
       return { migrated: false, concurrent: true };
     }
-    throw new Error(`ขยายข้อจำกัด currencies.kind ให้รองรับสกุลเงินรวมไม่สำเร็จ: ${error.message}`, { cause: error });
+    throw new Error(`ปรับข้อกำหนด currencies.kind/owner_id ไม่สำเร็จ: ${error.message}`, { cause: error });
   }
   const [count] = await q("select count(*) as n from currencies");
-  console.log(`[schema] ปรับ CHECK currencies.kind ให้รองรับ union แล้ว · คงข้อมูล ${Number(count?.n || 0)} แถวและคืนดัชนี/trigger เดิม`);
+  console.log(`[schema] ปรับโครงสร้าง currencies แล้ว · รองรับ union และไม่บังคับ owner_id ให้ unique ทั่วทั้งตาราง · คงข้อมูล ${Number(count?.n || 0)} แถว`);
   return { migrated: true, rows: Number(count?.n || 0) };
+}
+
+async function ensureCurrencyOwnerIndexes() {
+  // ตรวจนิยามของ index ชื่อมาตรฐานด้วย ไม่เชื่อชื่ออย่างเดียว:
+  // ฐานข้อมูลเก่าบางชุดอาจใช้ชื่อ ux_currencies_owner_rp กับ UNIQUE(owner_id) แบบ global
+  // ซึ่งทำให้เจ้าของสร้าง Union ไม่ได้ แม้โค้ดปัจจุบันจะตั้งใจใช้ partial index เฉพาะ RP
+  const [namedOwnerIndex] = await q("select sql from sqlite_master where type='index' and name='ux_currencies_owner_rp'");
+  if (namedOwnerIndex && !isCorrectCountryOwnerUniqueIndex(namedOwnerIndex.sql)) {
+    await q("drop index if exists ux_currencies_owner_rp");
+    console.warn("[schema] พบ ux_currencies_owner_rp เป็น global UNIQUE(owner_id) หรือมีเงื่อนไขไม่ถูกต้อง; ถอดและสร้างใหม่เป็น partial index เฉพาะสกุลเงินประเทศ");
+  }
+  // รองรับฐานข้อมูลที่เคยสร้าง UNIQUE(owner_id) เป็น index แยกต่างหาก
+  // ความเป็นเจ้าของ RP คุมด้วย partial unique index ส่วนเจ้าของ union มีได้ไม่เกินสองสกุล
+  const indexes = await q("pragma index_list(currencies)");
+  for (const index of indexes.filter(x => Number(x.unique) === 1 && x.name !== "ux_currencies_owner_rp")) {
+    const columns = await q(`pragma index_info(${quoteSqlIdentifier(index.name)})`);
+    const names = columns.map(x => String(x.name || "").toLowerCase());
+    if (names.length !== 1 || names[0] !== "owner_id") continue;
+    if (index.origin === "c") {
+      await q(`drop index if exists ${quoteSqlIdentifier(index.name)}`);
+      console.warn(`[schema] ถอด unique index เดิม ${index.name} บน currencies.owner_id แล้ว; ใช้ข้อจำกัดเฉพาะสกุล RP แทน`);
+    } else {
+      throw new Error(`พบข้อกำหนด UNIQUE(owner_id) แบบฝังใน CREATE TABLE currencies (${index.name}) ซึ่งต้อง migration ตารางก่อนเปิดใช้งานสกุลเงินรวม`);
+    }
+  }
 }
 
 async function ensureCurrencyCodeGuards() {
   // ปิดคำขอที่หมดอายุแต่ไม่มีสกุลเงินถูกสร้างค้างอยู่ก่อน แล้วตรวจข้อมูลซ้ำ
   // ใน batch เดียวเพื่อลด round trips ระหว่างเริ่มระบบ
-  const [_, currencyDuplicates, pendingDuplicates] = await qBatch([
+  const [_, __, currencyDuplicates, pendingDuplicates, pendingOwnerDuplicates, rpOwnerDuplicates] = await qBatch([
     { sql: `update contracts set status='expired'
       where status='pending' and payload is not null
         and expires_at is not null and expires_at<=datetime('now')
@@ -834,11 +866,26 @@ async function ensureCurrencyCodeGuards() {
           select 1 from currencies c
           where upper(c.code)=upper(contracts.code) and c.owner_id=contracts.user_id
         )` },
+    // คำขอเปิดสกุลเงินของเจ้าของเดียวกันควรมีได้ครั้งละหนึ่งคำขอเท่านั้น
+    // เก็บคำขอล่าสุดไว้ ส่วนรายการเก่าที่ซ้อนกันให้จบสถานะเป็น superseded โดยไม่ลบประวัติ
+    { sql: `update contracts set status='superseded'
+      where status='pending' and payload is not null
+        and id <> coalesce((select k.id from contracts k
+          where k.user_id=contracts.user_id and k.status='pending' and k.payload is not null
+          order by case when exists (select 1 from currencies c
+            where upper(c.code)=upper(k.code) and c.owner_id=k.user_id) then 1 else 0 end desc, k.id desc
+          limit 1),-1)` },
     { sql: `select upper(code) as code, count(*) as n from currencies
       group by upper(code) having count(*)>1 limit 1` },
     { sql: `select upper(code) as code, count(*) as n from contracts
       where status='pending' and payload is not null
       group by upper(code) having count(*)>1 limit 1` },
+    { sql: `select user_id, count(*) as n from contracts
+      where status='pending' and payload is not null
+      group by user_id having count(*)>1 limit 1` },
+    { sql: `select owner_id, count(*) as n from currencies
+      where owner_id is not null and coalesce(kind,'rp')='rp'
+      group by owner_id having count(*)>1 limit 1` },
   ]);
   const statements = [];
   if (!currencyDuplicates[0]) statements.push("create unique index if not exists ux_currencies_code_ci on currencies(upper(code))");
@@ -846,6 +893,12 @@ async function ensureCurrencyCodeGuards() {
   if (!pendingDuplicates[0]) statements.push(`create unique index if not exists ux_contract_pending_currency_code
     on contracts(upper(code)) where status='pending' and payload is not null`);
   else console.warn(`[schema] พบคำขอรหัสสกุลเงินซ้ำที่ยังรออยู่: ${pendingDuplicates[0].code} (${pendingDuplicates[0].n} คำขอ) — ข้าม unique index เพื่อรักษาคำขอเดิม`);
+  if (!pendingOwnerDuplicates[0]) statements.push(`create unique index if not exists ux_contract_pending_owner
+    on contracts(user_id) where status='pending' and payload is not null`);
+  else console.warn(`[schema] ยังมีคำขอเปิดสกุลเงินซ้อนกันของผู้ใช้ ${pendingOwnerDuplicates[0].user_id} (${pendingOwnerDuplicates[0].n} คำขอ) — ไม่สร้างดัชนีเจ้าของคำขอ`);
+  if (!rpOwnerDuplicates[0]) statements.push(`create unique index if not exists ux_currencies_owner_rp
+    on currencies(owner_id) where owner_id is not null and coalesce(kind,'rp')='rp'`);
+  else console.warn(`[schema] พบเจ้าของที่มีสกุลเงิน RP ซ้ำ ${rpOwnerDuplicates[0].owner_id} (${rpOwnerDuplicates[0].n} สกุล) — ข้าม unique index เพื่อไม่แก้ข้อมูลเดิมอัตโนมัติ`);
 
   statements.push(
     `create trigger if not exists trg_contract_currency_code_guard
@@ -882,8 +935,43 @@ async function ensureCurrencyCodeGuards() {
          where k.status='pending' and k.payload is not null and upper(k.code)=upper(new.code)
        )
       begin select raise(abort, 'CURRENCY_CODE_RESERVED_BY_PENDING_REQUEST'); end`,
+    `create trigger if not exists trg_currency_owner_union_limit
+      before insert on currencies
+      when new.owner_id is not null and coalesce(new.kind,'rp')='union'
+       and (select count(*) from currencies c where c.owner_id=new.owner_id and coalesce(c.kind,'rp')='union') >= 2
+      begin select raise(abort, 'OWNER_UNION_QUOTA_REACHED'); end`,
+    `create trigger if not exists trg_currency_owner_rp_limit
+      before insert on currencies
+      when new.owner_id is not null and coalesce(new.kind,'rp')='rp'
+       and exists (select 1 from currencies c where c.owner_id=new.owner_id and coalesce(c.kind,'rp')='rp')
+      begin select raise(abort, 'OWNER_RP_QUOTA_REACHED'); end`,
+    `create trigger if not exists trg_currency_update_owner_union_limit
+      before update of owner_id,kind,code on currencies
+      when new.owner_id is not null and coalesce(new.kind,'rp')='union'
+       and (new.owner_id is not old.owner_id or coalesce(new.kind,'rp')<>coalesce(old.kind,'rp') or new.code<>old.code)
+       and (select count(*) from currencies c where c.owner_id=new.owner_id
+         and coalesce(c.kind,'rp')='union' and c.code<>old.code) >= 2
+      begin select raise(abort, 'OWNER_UNION_QUOTA_REACHED'); end`,
+    `create trigger if not exists trg_currency_update_owner_rp_limit
+      before update of owner_id,kind,code on currencies
+      when new.owner_id is not null and coalesce(new.kind,'rp')='rp'
+       and (new.owner_id is not old.owner_id or coalesce(new.kind,'rp')<>coalesce(old.kind,'rp') or new.code<>old.code)
+       and exists (select 1 from currencies c where c.owner_id=new.owner_id
+         and coalesce(c.kind,'rp')='rp' and c.code<>old.code)
+      begin select raise(abort, 'OWNER_RP_QUOTA_REACHED'); end`,
   );
   await qBatch(statements);
+  const [rpIndex] = await q("select sql from sqlite_master where type='index' and name='ux_currencies_owner_rp'");
+  if (!rpIndex || !isCorrectCountryOwnerUniqueIndex(rpIndex.sql)) throw new Error("ไม่สามารถติดตั้ง partial index คุมโควตาสกุลเงินประเทศ 1 สกุลต่อเจ้าของได้");
+  // ปฏิเสธการเริ่มระบบหากยังมี UNIQUE(owner_id) แบบ global เพราะจะบล็อก Union ทุกสกุลหลังรายการแรก
+  const finalIndexes = await q("pragma index_list(currencies)");
+  for (const index of finalIndexes.filter(item => Number(item.unique) === 1 && item.name !== "ux_currencies_owner_rp")) {
+    const cols = await q(`pragma index_info(${quoteSqlIdentifier(index.name)})`);
+    const names = cols.map(item => String(item.name || "").toLowerCase());
+    if (names.length === 1 && names[0] === "owner_id") {
+      throw new Error(`ยังพบ UNIQUE(owner_id) ที่ขัดกับโควตาสกุลเงินประเทศ 1 + สหภาพ 2 (${index.name}); ระบบหยุดรับคำสั่งเพื่อป้องกันการบันทึกผิดพลาด`);
+    }
+  }
 }
 
 async function readColumnMaps(tables) {
@@ -933,6 +1021,7 @@ async function verifyCriticalSchema() {
     economies: ["treasury", "tax_year", "tariff_year", "export_year", "import_year", "spend_year", "interest_year"],
     treasury_ledger: ["circulation", "ref", "signed", "balance_after"],
     events: ["msg_id", "channel_id"],
+    currency_action_locks: ["lock_key", "lock_token", "locked_at"],
   };
   const columns = await readColumnMaps(Object.keys(required));
   const missing = [];
@@ -948,12 +1037,18 @@ async function verifyCriticalSchema() {
     "trg_currency_update_unique_guard",
     "trg_currency_pending_code_guard",
     "trg_currency_update_pending_code_guard",
+    "trg_currency_owner_union_limit",
+    "trg_currency_owner_rp_limit",
+    "trg_currency_update_owner_union_limit",
+    "trg_currency_update_owner_rp_limit",
     "trg_events_msg_id_dedupe",
   ];
   const guards = await q(`select name from sqlite_master where type='trigger' and name in (${guardNames.map(() => "?").join(",")})`, guardNames);
   const installed = new Set(guards.map(item => item.name));
   const missingGuards = guardNames.filter(name => !installed.has(name));
   if (missingGuards.length) throw new Error(`ติดตั้งตัวป้องกันรหัสสกุลเงินไม่ครบ: ${missingGuards.join(", ")}`);
+  const [pendingOwnerIndex] = await q("select name from sqlite_master where type='index' and name='ux_contract_pending_owner'");
+  if (!pendingOwnerIndex) throw new Error("ยังไม่ได้ติดตั้งดัชนีป้องกันคำขอเปิดสกุลเงินซ้อนกันของเจ้าของ (ux_contract_pending_owner)");
 }
 
 export async function ensureSchema() {
@@ -976,6 +1071,7 @@ export async function ensureSchema() {
 
   await ensureAlterColumns();
   await ensureUnionCurrencyKindCompatibility();
+  await ensureCurrencyOwnerIndexes();
   // Backfill ค่าเริ่มต้นต้องสำเร็จก่อนเปิดรับการสร้างสกุลเงิน เพราะ onContract ใช้คอลัมน์นี้
   await q(`update currencies set initial_rate = coalesce(
     (select rate from rate_history rh where rh.code=currencies.code order by rh.id asc limit 1),
@@ -983,6 +1079,7 @@ export async function ensureSchema() {
   ) where initial_rate is null or initial_rate <= 0`);
   await q("update contracts set created_at = coalesce(signed_at, datetime('now')) where created_at is null");
   await ensureCurrencyCodeGuards();
+  await q("delete from currency_action_locks where locked_at <= datetime('now','-5 minutes')");
   // บันทึกข้อความ Discord แบบ idempotent: ถ้า request timeout หลัง D1 commit แล้ว
   // การส่ง batch เดิมซ้ำต้องไม่สร้าง event ซ้ำจาก msg_id เดิม
   await q(`create trigger if not exists trg_events_msg_id_dedupe

@@ -12,9 +12,9 @@ import { queueSync } from "./roles.js";
 import { E, q, sq, getMeta, setMeta, fmt, pct, sgn, dir, COL, foot, ADMIN, MAX_REACT_MSGS, SUP, OPP, norm, unix, clamp, sleep,
   askGemini, rowSQL, announce, histPts, lineURL, donutURL, hasAdmin } from "./lib.js";
 import { RULES as BANK_RULES } from "./rules.js";
-import { normalizeCurrencyCode, isValidCurrencyCode, currencyCodeConflictText } from "./currency-codes.js";
+import { normalizeCurrencyCode, isValidCurrencyCode } from "./currency-codes.js";
 
-const UNION_MAX = Number(E.UNION_MAX) || 3, MEMBER_MAX = Number(E.UNION_MEMBER_MAX) || 30;
+const MEMBER_MAX = Number(E.UNION_MEMBER_MAX) || 30;
 const PASS = 0.35;                     // สัดส่วนที่การเคลื่อนไหวของสกุลเงินสมาชิกส่งผ่านถึงสกุลเงินรวม
 const UNION_MOVE_MAX = BANK_RULES.valuation.maxAbsPct;
 const UP = { none: 0.5, minor: 1.5, moderate: 3, major: 4.5, severe: UNION_MOVE_MAX, collapse: 0 };
@@ -334,15 +334,8 @@ export async function handle(i, say, deps) {
   if (sub === "create") {
     const code = normalizeCurrencyCode(i.options.getString("code"));
     if (!isValidCurrencyCode(code) || ["USD", "XAU"].includes(code)) return say("รหัสสกุลเงินต้องเป็นอักษรภาษาอังกฤษ 3 ตัว และไม่สามารถใช้รหัส USD หรือ XAU ได้");
-    // สองเงื่อนไขเฉพาะเจ้าของตรวจพร้อมกัน ส่วนการชนรหัส/คำขอซ้ำ
-    // ให้ sendContract ตรวจจากแหล่งกลางเพียงจุดเดียว เพื่อไม่ยิง D1 ซ้ำโดยไม่จำเป็น
-    const [[cnt], [pend]] = await Promise.all([
-      q("select count(*) as n from currencies where owner_id=? and kind='union'", [uid]),
-      q(`select code from contracts where user_id=? and status='pending' and payload is not null
-        and (expires_at is null or expires_at>datetime('now')) order by id desc limit 1`, [uid]),
-    ]);
-    if ((cnt?.n || 0) >= UNION_MAX) return say(`ท่านสร้างสกุลเงินรวมครบ ${UNION_MAX} สกุลแล้ว`);
-    if (pend) return say(`ท่านมีคำขอเปิดสกุลเงิน ${pend.code} ที่ยังรอการยอมรับอยู่ กรุณาตรวจสอบข้อความส่วนตัว หรือใช้ /terms`);
+    // ส่งการตรวจเพดาน/คำขอเดิมไปยัง sendContract จุดเดียว เพื่อตัดปัญหา
+    // Promise.all preflight ซ้ำกับคำสั่งกลาง และปล่อยให้ D1 unique guard เป็นตัวตัดสินการแข่งขัน
     const p = { name: i.options.getString("name"), country: i.options.getString("region"), usd: i.options.getNumber("usd"), kind: "union", utype: i.options.getString("type") || "union" };
     deps.noteMember(i.user, i.member?.displayName);
     const r = await deps.sendContract(uid, code, p);

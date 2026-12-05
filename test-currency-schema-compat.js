@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { expandCurrencyKindCheck, renameCurrenciesCreateSql, quoteSqlIdentifier } from "./currency-schema-compat.js";
+import { expandCurrencyKindCheck, renameCurrenciesCreateSql, quoteSqlIdentifier, removeOwnerUniqueConstraint, isCorrectCountryOwnerUniqueIndex } from "./currency-schema-compat.js";
 
 test("adds union to a legacy kind IN check without removing other constraints", () => {
   const source = `CREATE TABLE currencies (code TEXT PRIMARY KEY, kind TEXT CHECK (kind IN ('rp','real','gold')), rate REAL CHECK(rate >= 0))`;
@@ -45,3 +45,29 @@ test("removes a trailing comma before appending union", () => {
   assert.equal(result.unsupported, false);
   assert.match(result.sql, /kind IN \('rp','real','union'\)/i);
 });
+
+const ownerColumnUnique = removeOwnerUniqueConstraint(`CREATE TABLE currencies (code TEXT PRIMARY KEY, owner_id TEXT UNIQUE, kind TEXT)`);
+assert.equal(ownerColumnUnique.changed, true);
+assert.doesNotMatch(ownerColumnUnique.sql, /owner_id TEXT UNIQUE/i);
+const ownerTableUnique = removeOwnerUniqueConstraint(`CREATE TABLE currencies (code TEXT PRIMARY KEY, owner_id TEXT, kind TEXT, UNIQUE(owner_id))`);
+assert.equal(ownerTableUnique.changed, true);
+assert.doesNotMatch(ownerTableUnique.sql, /UNIQUE\s*\(owner_id\)/i);
+const compoundOwnerUnique = removeOwnerUniqueConstraint(`CREATE TABLE currencies (owner_id TEXT, kind TEXT, UNIQUE(owner_id, kind))`);
+assert.equal(compoundOwnerUnique.changed, false);
+console.log("PASS currency owner UNIQUE migration helper");
+
+const quotedOwnerUnique = removeOwnerUniqueConstraint(`CREATE TABLE currencies (code TEXT PRIMARY KEY, "owner_id" TEXT UNIQUE, kind TEXT)`);
+assert.equal(quotedOwnerUnique.changed, true);
+assert.doesNotMatch(quotedOwnerUnique.sql, /"owner_id"\s+TEXT\s+UNIQUE/i);
+
+
+assert.equal(isCorrectCountryOwnerUniqueIndex("CREATE UNIQUE INDEX ux_currencies_owner_rp ON currencies(owner_id) WHERE owner_id IS NOT NULL AND COALESCE(kind,'rp')='rp'"), true);
+assert.equal(isCorrectCountryOwnerUniqueIndex("CREATE UNIQUE INDEX ux_currencies_owner_rp ON currencies(owner_id)"), false);
+assert.equal(isCorrectCountryOwnerUniqueIndex("CREATE UNIQUE INDEX ux_currencies_owner_rp ON currencies(owner_id) WHERE kind='union'"), false);
+console.log("PASS country owner index must be partial for RP only, never global");
+
+
+const namedColumnUnique = removeOwnerUniqueConstraint(`CREATE TABLE currencies (owner_id TEXT NOT NULL CONSTRAINT uq_owner UNIQUE ON CONFLICT ABORT, kind TEXT)`);
+assert.equal(namedColumnUnique.changed, true);
+assert.doesNotMatch(namedColumnUnique.sql, /CONSTRAINT\s+uq_owner\s+UNIQUE/i);
+console.log("PASS named column-level owner UNIQUE migration");

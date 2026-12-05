@@ -1,5 +1,13 @@
 # RP-BANK Discord Bot v3.3.0 — Policy-Aware Analysis, Clean Channels, Private Tickets
 
+
+### RP-BANK 5.0.15 — โควตาเจ้าของสกุลเงิน
+- กติกาคงที่: เจ้าของ 1 คนมีสกุลเงินประเทศ (`rp`) ได้ 1 สกุล และสกุลเงินสหภาพ (`union`) ได้ไม่เกิน 2 สกุล (รวมสูงสุด 3 หากมีทั้งสองประเภท)
+- ตรวจ log ตอนเริ่มระบบว่ามี `trg_currency_owner_union_limit`, `trg_currency_owner_rp_limit` และ `ux_currencies_owner_rp` ครบ
+- หากยังพบ `UNIQUE(owner_id)` แบบ global ระบบจะไม่เปิดรับคำสั่งและแสดงชื่อ index ที่ต้องแก้ ไม่ปล่อยให้เกิด `SQLITE_CONSTRAINT_UNIQUE` ตอนกดยอมรับ
+- หลัง Deploy ทดสอบเจ้าของเดียวกัน: สร้าง RP 1 รายการ, Union 2 รายการให้สำเร็จ; Union รายการที่ 3 และ RP รายการที่ 2 ต้องถูกปฏิเสธด้วยข้อความครบโควตา
+
+
 โปรเจกต์นี้มีเฉพาะ Discord Bot สำหรับรันบน Node.js host (Node.js 20+) เท่านั้น ไม่ใช่ Cloudflare Worker และไม่ต้องนำไฟล์เว็บไซต์มารวมในโฟลเดอร์นี้
 
 ## อัปเดต v3.3.0 (ดู CHANGELOG-3.3.0.md)
@@ -179,3 +187,27 @@ v2.8.9 เพิ่ม `OPENROUTER_API_KEY` และ `GEMINI_API_KEY` สำห
 - ไม่สแกนกระดาน Auto ทั้งหมดตอนเริ่มโปรเซสหรือหลัง Deploy
 - Event hook ภายในบอตและคำสั่ง `/auto run` ยังคงทำงานทันที; ตาราง 4 เวลาใช้สำหรับตรวจจับการเปลี่ยนแปลงที่เกิดจากโปรเซส/เครื่องมือภายนอก
 - รัน `npm run test:d1` เพื่อตรวจนโยบายเวลาและการลด polling
+
+
+## RP-BANK 5.0.13 — Currency registration concurrency migration
+
+ก่อน Deploy ให้สำรอง D1 ก่อนหนึ่งครั้ง เนื่องจากรุ่นนี้ตรวจและปรับ legacy constraint ของ `currencies.owner_id` โดยคงแถวข้อมูลเดิมทั้งหมด และย้ายข้อจำกัดเป็น partial unique index เฉพาะสกุลเงิน RP
+
+หลัง Restart ให้ตรวจ Log ว่า:
+- `ux_contract_pending_owner` ถูกสร้างสำเร็จ เพื่อป้องกันคำขอเปิดสกุลเงินซ้อนกันของเจ้าของคนเดียว
+- `ux_currencies_owner_rp` ถูกสร้างสำเร็จ เพื่อคุมหนึ่งสกุลเงินประเทศต่อเจ้าของ
+- หากพบ `FOREIGN KEY` อ้างอิง `currencies` ระบบจะไม่ rebuild แบบเสี่ยงและจะระงับการเปิดรับคำสั่งจนกว่าจะตรวจ schema ให้ปลอดภัย
+- ถอด index เดิมบน `currencies.owner_id` ได้เฉพาะเมื่อเป็น explicit index หรือ migration ลบ table/column constraint ได้โดยไม่มี foreign-key reference
+
+ทดสอบหลัง Deploy: ส่งคำขอเปิดสกุลเงินหนึ่งรายการ แล้วลองส่งคำขอที่สองจากบัญชีเดียวกันก่อนยอมรับรายการแรก ระบบควรปฏิเสธคำขอที่สองและยังคงมี contract pending เพียงรายการเดียว; จากนั้นยอมรับคำขอแรกและตรวจว่ามี currency, rate_history และข้อมูล union (ถ้าเป็นสหภาพ) อย่างละชุดเดียว
+
+
+## RP-BANK 5.0.14 — Distributed currency registration lock
+
+- สำรอง Cloudflare D1 ก่อน Deploy ตามปกติ
+- อัปโหลดไฟล์รุ่น 5.0.14 ทั้งชุด แล้วติดตั้ง Dependencies และ Restart bot
+- ตรวจ log ว่า `[schema] D1 schema, migrations, currency guards และตารางสำคัญพร้อมใช้งาน` และตรวจว่าตาราง `currency_action_locks` ถูกสร้างแล้ว
+- เมื่อกดยอมรับสัญญา การยืนยันสกุลเงินจะผ่าน D1 lock กลางทีละรายการ หากมีการยืนยันอีกคำขออยู่ ระบบจะแจ้งให้กดใหม่ภายหลังแทนการทำรายการซ้อน
+- ลองส่ง `/createcurrency` หรือ `/union create` ด้วยคำขอเดิมซ้ำ: ระบบควรนำสัญญาเดิมกลับมาใช้ ไม่สร้าง contract ใหม่
+- ตรวจ D1 ด้วยคำสั่ง `SELECT lock_key, locked_at FROM currency_action_locks;` ควรว่างหลังจบงาน; หากบอทหยุดกลางคัน lock จะหมดอายุและถูกล้างเมื่อมีการเริ่ม/ดำเนินการครั้งถัดไป
+- หากพบ `SQLITE_CONSTRAINT_UNIQUE` อีก ให้เก็บบรรทัด `[contract:<trace>]` เต็มบรรทัดจาก log ด้วย เพราะข้อความ error ของ SQLite จะระบุชื่อ index/คอลัมน์ที่ชนได้ ส่วนรหัส trace เพียงอย่างเดียวไม่พอระบุสาเหตุ
