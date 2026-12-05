@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   isRegisteredSubcommand,
   commandHandlerOutcome,
@@ -40,4 +41,14 @@ test("distinguishes unhandled, handled, and missing-response modules", () => {
 
 test("finds missing top-level command routes", () => {
   assert.deepEqual(findUnroutedCommands(["help", "rate", "web", "web"], new Set(["help", "rate"])), ["web"]);
+});
+
+
+test("qBatch named import is wired into the main command module", () => {
+  const indexSource = readFileSync(new URL("./index.js", import.meta.url), "utf8");
+  const libSource = readFileSync(new URL("./lib.js", import.meta.url), "utf8");
+  const imports = [...indexSource.matchAll(/import\s*\{([^}]+)\}\s*from\s*["']\.\/lib\.js["']/g)];
+  assert.match(libSource, /export\s+async\s+function\s+qBatch\b/);
+  assert.ok(imports.some((match) => match[1].split(",").some((name) => name.trim() === "qBatch")),
+    "index.js must import qBatch from lib.js before calling it");
 });
