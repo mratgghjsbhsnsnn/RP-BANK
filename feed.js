@@ -12,6 +12,7 @@ import * as phases from "./phases.js";
 import { stressIndex } from "./gold.js";
 import * as tickets from "./tickets.js";
 import * as docs from "./docchannels.js";
+import * as registries from "./registrychannels.js";
 import { RULES } from "./rules.js";
 
 export const TOPICS = {
@@ -33,6 +34,7 @@ export const TOPICS = {
   ticket_access_role: { th: "Role ที่เข้า Ticket ได้", about: "Role เพิ่มเติมที่มองเห็นและตอบในทุก Ticket ได้ (ไม่ตั้งก็ได้)" },
   ticket_access_user: { th: "ผู้ใช้ที่เข้า Ticket ได้", about: "ผู้ใช้เพิ่มเติมที่มองเห็นและตอบในทุก Ticket ได้ (ไม่ตั้งก็ได้)" },
   ...docs.DOC_TOPICS,          // guide · commands · rules · faq (ช่องเอกสาร: บอทโพสต์และแก้ไขข้อความให้ตรงกับระบบเสมอ)
+  ...registries.REGISTRY_TOPICS, // ทะเบียนคำร้อง/ข้อเสนอ, สหภาพ/สมาชิก และสกุลเงินทั้งหมด
 };
 const LEGACY_TOPICS = new Set(["market", "events"]);        // หัวข้อที่ระบบเดิม (/announce) เคยรับ
 
@@ -271,7 +273,7 @@ export const commands = [
       .addUserOption(o => o.setName("user").setDescription("ผู้ใช้ที่จะกำหนด (ใช้กับหัวข้อ Ticket แบบผู้ใช้)")) )
     .addSubcommand(s => s.setName("clear").setDescription("ยกเลิกช่องของหัวข้อ").addStringOption(o => o.setName("topic").setDescription("หัวข้อ").setRequired(true).addChoices(...topicChoices)))
     .addSubcommand(s => s.setName("list").setDescription("แสดงช่องที่ตั้งไว้ทั้งหมด"))
-    .addSubcommand(s => s.setName("refresh").setDescription("สร้าง/อัปเดตกระดานอัตราแลกเปลี่ยนและช่องคู่มือ คำสั่ง กฎ คำถามที่พบบ่อยทันที")),
+    .addSubcommand(s => s.setName("refresh").setDescription("อัปเดตกระดาน เอกสาร และทะเบียนอัตโนมัติทั้งหมดทันที")),
   new SlashCommandBuilder().setName("currencies").setDescription("ดูรายชื่อสกุลเงินทั้งหมดพร้อมประเทศ")
     .addStringOption(o => o.setName("search").setDescription("ค้นหาจากรหัส ชื่อสกุลเงิน หรือประเทศ (เว้นว่าง = ทั้งหมด)").setMaxLength(40))
     .addIntegerOption(o => o.setName("page").setDescription("หน้าที่ (หน้าละ 25 สกุล)").setMinValue(1)),
@@ -305,12 +307,14 @@ export async function handle(i, say) {
     const lines = [];
     if (await channelOf("rates")) { const r = await refreshBoardNow().catch(e => ({ err: e.message })); lines.push(r.err ? `กระดานอัตรา: ไม่สำเร็จ ${r.err}` : `กระดานอัตรา: อัปเดตแล้ว (${r.n} ข้อความ)`); }
     lines.push(...(await docs.syncAll(true)).map(l => `ช่องเอกสาร ${l}`));
-    return say(lines.length ? lines.join("\n") : "ยังไม่ได้ตั้งช่อง rates, guide, commands, rules หรือ faq (ใช้ /autochannel set)");
+    lines.push(...(await registries.syncAll()).map(l => `ทะเบียน ${l}`));
+    return say(lines.length ? lines.join("\n") : "ยังไม่ได้ตั้งช่องอัตโนมัติ (ใช้ /autochannel set)");
   }
   const topic = i.options.getString("topic");
   if (sub === "clear") {
     if (topic === "tickets") await tickets.removePanel().catch(e => console.error("ticket.removePanel:", e.message));
     if (docs.DOC_TOPICS[topic]) await docs.removeDoc(topic).catch(e => console.error("docs.remove:", e.message));
+    if (registries.REGISTRY_TOPICS[topic]) await registries.clearTopic(topic).catch(e => console.error("registry.clear:", e.message));
     await q("delete from meta where k=?", ["ch:" + topic]);
     if (topic === "rates") await q("delete from meta where k='board:rates'");
     return say(`ล้างการตั้งค่า${TOPICS[topic].th}เรียบร้อยแล้ว`);
@@ -337,6 +341,18 @@ export async function handle(i, say) {
   }
   if (![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(ch.type)) {
     return say(topic === "tickets" ? "หัวข้อ tickets ต้องเลือก Text Channel หรือ Announcement Channel สำหรับแสดงแผงปุ่ม" : "หัวข้อนี้ต้องเลือก Text Channel หรือ Announcement Channel เท่านั้น");
+  }
+  if (registries.REGISTRY_TOPICS[topic]) {
+    try {
+      const old = await channelOf(topic);
+      if (old && old !== ch.id) await registries.clearTopic(topic);
+      await setMeta("ch:" + topic, ch.id);
+      const r = await registries.syncTopic(topic, { force: true });
+      return say(`กำหนดช่อง${TOPICS[topic].th}เป็น <#${ch.id}> แล้ว · แสดง ${r.records || 0} รายการ\nบอทจะแก้ไขทะเบียนเดิมให้อัตโนมัติ ไม่สร้างข้อความซ้ำ`);
+    } catch (e) {
+      console.error(`registry.set(${topic}):`, e.message);
+      return say(`ตั้งช่องทะเบียนไม่สำเร็จ: ${String(e.message).slice(0,160)} ตรวจสิทธิ์ View Channel, Send Messages, Embed Links และ Read Message History`);
+    }
   }
   if (docs.DOC_TOPICS[topic]) {
     try {

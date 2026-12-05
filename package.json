@@ -1,6 +1,6 @@
 {
   "name": "rp-bank-bot",
-  "version": "5.0.15",
+  "version": "5.0.18",
   "type": "module",
   "scripts": {
     "start": "node index.js",

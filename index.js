@@ -11,9 +11,11 @@ import { filterInput, rebuild } from "./chatfilter.js";
 import { assessRemedies, applyRemedies } from "./remedy.js";
 import * as gold from "./gold.js";
 import * as union from "./union.js";
+import * as registries from "./registrychannels.js";
 import * as admin from "./admin.js";
 import * as multi from "./multi.js";
 import * as roles from "./roles.js";
+import * as training from "./training.js";
 import * as events from "./events.js";
 import * as feed from "./feed.js";
 import * as phases from "./phases.js";
@@ -677,6 +679,7 @@ async function ensureDaily() {
     roles.autoSyncAll();
     const title = `รายชั่วโมง (รอบ ${half}:00 น.)`;
     await feed.afterRun(r, title, reportEmbed(r, title));        // โพสต์แยกตามหัวข้อ (ไม่ได้ตั้งช่องหัวข้อเลย = รายงานรวมแบบเดิม)
+    registries.syncAll().catch(e => console.error("registry after analysis:", e.message));
     notifyChanges(r.changes);
   } catch (e) { console.error("ensureDaily:", e.message); }
 }
@@ -948,8 +951,10 @@ async function onContractUnlocked(i, act, id) {
   await q("update contracts set status='superseded' where user_id=? and upper(code)=? and status='accepted' and id!=?", [ct.user_id, code, id]); // ฉบับเดิมสิ้นสุดเมื่อฉบับใหม่มีผล
   await q("insert or replace into contract_acks (contract_id,user_id,version) values (?,?,?)", [id, ct.user_id, ct.version || CONTRACT_VERSION]).catch(() => {});
   contractMod.invalidate();
+  registries.syncAll().catch(e => console.error("registry refresh after contract:", e.message));
   const [c] = await q("select * from currencies where upper(code)=? and owner_id=?", [code, ct.user_id]);
   if (!c) return i.editReply({ content: "สัญญาได้รับการยอมรับแล้ว แต่ไม่พบข้อมูลสกุลเงินในทะเบียน กรุณาติดต่อผู้ดูแลระบบ", embeds: [], components: [] });
+  roles.queueSync(code); // มอบยศสกุลเงินและยศสมาชิกส่วนกลางหลังเปิดใช้งานสำเร็จ
   await i.editReply({ content: "", components: [], embeds: [new EmbedBuilder().setColor(COL.up).setTitle(`สัญญามีผลใช้บังคับ · ${c.code}`)
     .setDescription(`**${c.name}** · ${c.country}
 **อัตราแลกเปลี่ยนปัจจุบัน**
@@ -1020,6 +1025,7 @@ const commands = [
   new SlashCommandBuilder().setName("contract").setDescription("จัดการสัญญารับรองอัตราแลกเปลี่ยน (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
     .addSubcommand(s => s.setName("pending").setDescription("แสดงสัญญาที่รอการยอมรับ"))
     .addSubcommand(s => s.setName("resend").setDescription("ส่งสัญญาให้เจ้าของสกุลเงินอีกครั้ง").addStringOption(codeOpt))
+    .addSubcommand(s => s.setName("cancel").setDescription("ยกเลิกสัญญาที่ยังรอการยอมรับตามรหัสสกุลเงิน").addStringOption(codeOpt))
     .addSubcommand(s => s.setName("sendall").setDescription("ส่งสัญญาฉบับปัจจุบันให้เจ้าของสกุลเงินที่ยังไม่ได้ยอมรับ")),
   new SlashCommandBuilder().setName("announce").setDescription("กำหนดช่องประกาศรวมแบบเดิม (ผู้ดูแลระบบ) · แนะนำให้ใช้ /autochannel แยกตามหัวข้อ").setDefaultMemberPermissions(ADMIN)
     .addChannelOption(o => o.setName("channel").setDescription("ช่องประกาศ (เว้นว่าง = ยกเลิก)").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)),
@@ -1032,12 +1038,12 @@ const commands = [
   serverAccess.command,
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
   ...attack.commands, ...region.commands, ...economy.commands, ...treasury.commands, ...perms.commands, ...anitime.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
-  ...featc.commands, ...commerce.commands, ...bw.commands,
+  ...featc.commands, ...commerce.commands, ...bw.commands, ...training.commands,
 ];
 const COMMANDS_WITH_VISIBILITY = applyCommandVisibility(commands, ADMIN);
 
 // รายการตัวจัดการต้องตรงกับลำดับ dispatch ด้านล่างเสมอ เพื่อให้ตรวจเส้นทางคำสั่งได้จากจุดเดียว
-const COMMAND_HANDLERS = [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, perms, anitime, ra, aimodels, recheck, featc, commerce, bw];
+const COMMAND_HANDLERS = [events, feed, logger, extras, trade, webacct, coop, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, perms, anitime, ra, aimodels, recheck, featc, commerce, bw, training];
 const DIRECT_COMMAND_ROUTES = new Set([
   "help", "helpadmin", "market", "convert", "createcurrency", "situation", "notify", "audit",
   "analyze", "delcurrency", "addreal", "rep", "contract", "announce", "watch", "dbusage",
@@ -1066,7 +1072,7 @@ const commandDefinitions = new Map(commands.map(command => {
 
 const ADMIN_CMDS = new Set(ADMIN_ONLY_COMMANDS);
 const ownerCurrencyLimitForRuntime = kind => effectiveOwnerCurrencyLimit(kind, E.UNION_MAX);
-const EPH = new Set(["treasury", "permcheck", "anijintime", "serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี", "bubblecheck"]);
+const EPH = new Set(["treasury", "permcheck", "anijintime", "serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "learn", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "pressure", "logs", "บัญชี", "bubblecheck"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -1219,10 +1225,18 @@ async function onCommand(i) {
       if (lastReplyPromise) await lastReplyPromise;
       return;
     }
+    // ผู้ใช้ทั่วไปต้องผ่านหลักสูตรก่อนใช้คำสั่งทุกคำสั่ง ยกเว้น /learn
+    // ผู้ดูแลที่ระบุ Discord ID ใน Render (ADMIN_USER_IDS / TRAINING_BYPASS_USER_IDS) และ BOT_OWNER_ID ข้ามได้
+    if (await training.isAccessBlocked(n, i.user.id)) {
+      return say({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("ต้องผ่านการอบรมก่อนใช้งาน")
+        .setDescription("บัญชีของท่านยังไม่ผ่านหลักสูตร RP-BANK จึงยังใช้คำสั่งอื่นไม่ได้\n\nเริ่มต้นด้วย **/learn** ระบบจะสร้างห้องเรียนส่วนตัวให้ เรียนทีละบท ทดลองส่งข้อความและดูการจำลองวิเคราะห์ จากนั้นทำแบบทดสอบท้ายหลักสูตร เมื่อผ่านแล้วระบบจะปลดล็อกคำสั่งทั้งหมดและมอบยศผู้ผ่านการอบรม")
+        .setFooter(foot())] });
+    }
     const deps = { sendContract, noteMember, flush, rateEmbed, createOffer: events.createOffer,
       resendPendingEvents: events.resendPendingOwnerOffers, resendPendingCoop: coop.resendPendingOwnerOffers };
     // บล็อกเจ้าของสกุลเงินที่ยังไม่ยอมรับสัญญาฉบับปัจจุบัน (คำสั่งปฏิสัมพันธ์/แก้ไขข้อมูล) และผู้ที่ยังไม่เลือกภูมิภาค (ปฏิบัติการ/ความร่วมมือ/เทรด/สหภาพ)
-    if (contractMod.GATED.has(n) && !hasAdmin(i) && !(await contractMod.isSigned(i.user.id))) {
+    const coopMaintenance = n === "coop" && ["list", "cancel"].includes(sub); // ดู/ยกเลิกข้อเสนอเดิมได้ แม้โปรไฟล์หรือสัญญาจะไม่พร้อม
+    if (contractMod.GATED.has(n) && !coopMaintenance && !hasAdmin(i) && !(await contractMod.isSigned(i.user.id))) {
       const [own] = await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", [i.user.id]);
       if (own) return say(contractMod.gateText);
     }
@@ -1230,11 +1244,11 @@ async function onCommand(i) {
     if (featc.GATED.has(n) && !hasAdmin(i) && !(await featc.isFeatSigned(i.user.id))) return say(featc.gateText);
     // v5.0.6: /union create (และคำสั่งอ่านอย่างเดียว) ต้องใช้ได้ก่อนมีภูมิภาค/ข้อมูลเศรษฐกิจ ไม่เช่นนั้นผู้ใช้สร้างสกุลเงินรวมไม่ได้
     const unionOpen = n === "union" && ["create", "info", "list", "votes", "cohesion"].includes(sub);
-    if (REGION.on && ["attack", "coop", "trade", "union"].includes(n) && sub !== "toggle" && !unionOpen && !hasAdmin(i)) {
+    if (REGION.on && ["attack", "coop", "trade", "union"].includes(n) && sub !== "toggle" && !unionOpen && !coopMaintenance && !hasAdmin(i)) {
       const miss = await region.missingRegion(i.user.id);
       if (miss) return say(region.blockText(miss));
     }
-    if (["attack", "coop", "trade", "union"].includes(n) && sub !== "toggle" && !unionOpen && !hasAdmin(i)) {
+    if (["attack", "coop", "trade", "union"].includes(n) && sub !== "toggle" && !unionOpen && !coopMaintenance && !hasAdmin(i)) {
       const miss = await economy.missingProfile(i.user.id);                      // ต้องแจกแจงข้อมูลประเทศ (ประชากร GDP ฯลฯ) ก่อนใช้ระบบปฏิสัมพันธ์
       if (miss) return say(economy.profileBlockText(miss));
     }
@@ -1248,6 +1262,12 @@ async function onCommand(i) {
     for (const m of COMMAND_HANDLERS) {
       const result = await m.handle(i, say, deps);
       const outcome = commandHandlerOutcome(result, responseIssued);
+      const registryMutation = n === "coop" ? ["propose", "cancel"].includes(sub)
+         : n === "union" ? (group === "member" ? ["add", "edit", "remove"].includes(sub) : ["create", "settings", "leave", "propose"].includes(sub))
+        : n === "editcurrency";
+      if (outcome !== "unhandled" && registryMutation) {
+        registries.syncAll().catch(e => console.error("registry refresh:", e.message));
+      }
       if (outcome === "unhandled") continue;
       if (outcome === "missing-response") {
         console.error(`[cmd-route] /${n}${sub ? " " + sub : ""} ถูกส่งให้ตัวจัดการแล้ว แต่ไม่มีการส่งคำตอบ`);
@@ -1426,14 +1446,29 @@ async function onCommand(i) {
       await q([`update rate_phases set status='cancelled' where code=${sq(code)} and status in ('pending','applying');`,
         `update currencies set rate=${usd}, locked=${lock} where code=${sq(code)};`,
         `insert into rate_history (code,rate,forecast,reason,detail) values (${sq(code)},${usd},${usd},${sq(`ผู้ดูแลระบบกำหนดอัตรา${usd === 0 ? " (สูญเสียมูลค่าทั้งหมด)" : ""}`)},${sq(JSON.stringify({ sev: "admin", factors: [{ src: "system", label: "ผู้ดูแลระบบกำหนดอัตรา", effect_pct: +pct(usd, c.rate).toFixed(2), weight: 1 }] }))});`].join("\n"));
+      registries.syncAll().catch(e => console.error("registry refresh after setrate:", e.message));
       return say({ embeds: [await rateEmbed({ ...c, rate: usd, locked: lock })] });
     }
     if (n === "delcurrency") {
       const code = i.options.getString("code").toUpperCase();
       if (code === "USD") return say("ไม่สามารถยกเลิกสกุลเงิน USD ได้");
       if (code === "XAU") return say("XAU เป็นราคาทองคำตลาดโลก ไม่สามารถยกเลิกได้ (ปิดการสุ่มราคาท้องถิ่นได้ด้วย /goldadmin toggle)");
-      await admin.purgeCurrency(code);
-      return say(`ยกเลิกสกุลเงิน ${code} เรียบร้อยแล้ว (สัญญาที่เกี่ยวข้องถูกบันทึกว่าสิ้นสุด)`);
+      const [exists] = await q("select code from currencies where code=?", [code]);
+      if (!exists) return say(`ไม่พบสกุลเงิน ${code} ในทะเบียน จึงไม่มีรายการให้ลบ`);
+      try {
+        const result = await admin.purgeCurrency(code);
+        const [stillThere] = await q("select code from currencies where code=?", [code]);
+        if (stillThere) return say(`ระบบดำเนินการลบ ${code} แล้ว แต่ยังพบข้อมูลสกุลเงินอยู่ จึงยังไม่ยืนยันว่าลบสำเร็จ กรุณาตรวจ Log [delcurrency:${code}]`);
+        await registries.syncAll().catch(e => console.error("registry refresh after delete:", e.message));
+        await feed.refreshBoardNow().catch(e => console.error("currency board after delete:", e.message));
+        return say(`ลบสกุลเงิน ${code} และข้อมูลที่เกี่ยวข้องเรียบร้อยแล้ว${result?.rolesWarning ? `
+หมายเหตุ: ลบข้อมูลในฐานข้อมูลแล้ว แต่ลบยศ Discord บางรายการไม่สำเร็จ: ${result.rolesWarning}` : ""}`);
+      } catch (error) {
+        console.error(`[delcurrency:${code}]`, error?.stack || error);
+        return say(`ลบสกุลเงิน ${code} ไม่สำเร็จ ฐานข้อมูลยกเลิกชุดคำสั่งลบเพื่อป้องกันข้อมูลค้าง
+สาเหตุ: ${String(error?.message || error).slice(0, 220)}
+กรุณาส่งข้อความนี้ให้ผู้ดูแลระบบตรวจ Log [delcurrency:${code}]`);
+      }
     }
     if (n === "addreal") {
       const code = normalizeCurrencyCode(i.options.getString("code"));
@@ -1455,6 +1490,7 @@ async function onCommand(i) {
         if (vals.length) await q(`insert into rate_history (code,rate,forecast,reason,created_at) values ${vals.join(",")}`);
       } catch (e) { console.error("backfill:", e.message); }
       await q("insert into rate_history (code,rate,forecast,reason) values (?,?,?,?)", [code, usd, usd, "ข้อมูลจริงจาก Frankfurter"]);
+      registries.syncAll().catch(e => console.error("registry refresh after addreal:", e.message));
       return say({ embeds: [await rateEmbed({ code, name, country, rate: usd, locked: 1 })] });
     }
     if (n === "rep") {
@@ -1484,15 +1520,21 @@ async function onCommand(i) {
         .setDescription(`<@${u.id}> (${u.username}) เป็นผู้แทนของสกุลเงิน **${code}**\nบทบาท: ${ROLE_TH[role]} · น้ำหนัก ${ROLE_W[role]}\nยืนยันโดย <@${i.user.id}>`).setFooter(foot())] });
     }
     if (n === "contract") {
-      if (!["pending", "resend", "sendall"].includes(sub)) return await say("ไม่รู้จักคำสั่งย่อยของ /contract กรุณาเลือก pending, resend หรือ sendall");
+      if (!["pending", "resend", "cancel", "sendall"].includes(sub)) return await say("ไม่รู้จักคำสั่งย่อยของ /contract กรุณาเลือก pending, resend, cancel หรือ sendall");
       if (sub === "pending") {
         const rs = await q("select user_id,code,payload,expires_at from contracts where status='pending' order by id limit 20");
         const st = await q("select status,count(*) as n from contracts group by status");
         const g = s => st.find(x => x.status === s)?.n || 0;
         return say({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`สัญญาที่รอการยอมรับ${rs.length ? ` (${rs.length} รายการ)` : ""}`)
           .setDescription(rs.map(r => `<@${r.user_id}> · ${r.code} · ${r.payload ? "คำขอเปิดสกุลเงินใหม่" : "ยืนยันสกุลเงินเดิม"}${r.expires_at ? ` · กำหนดตอบรับ <t:${unix(r.expires_at)}:R>` : ""}`).join("\n") || "ไม่มีสัญญาที่รอการยอมรับ")
-          .setImage(donutURL(["Accepted", "Pending", "Other"], [g("accepted"), g("pending"), g("declined") + g("expired") + g("terminated") + g("superseded") + g("failed")], ["#137333", "#f9ab00", "#9aa0a6"]))
+          .setImage(donutURL(["Accepted", "Pending", "Other"], [g("accepted"), g("pending"), g("declined") + g("cancelled") + g("expired") + g("terminated") + g("superseded") + g("failed")], ["#137333", "#f9ab00", "#9aa0a6"]))
           .setFooter(foot())] });
+      }
+      if (sub === "cancel") {
+        const code = i.options.getString("code").toUpperCase();
+        const rows = await q("update contracts set status='cancelled' where upper(code)=? and status='pending' returning id,user_id", [code]);
+        if (!rows.length) return say(`ไม่พบสัญญาของ ${code} ที่ยังรอการยอมรับ`);
+        return say(`ยกเลิกสัญญาที่รอการยอมรับของ ${code} แล้ว ${rows.length} รายการ ปุ่มยอมรับเดิมจะใช้งานไม่ได้\nหากเปิดใช้งานสกุลเงินไปแล้ว ให้ใช้ /delcurrency เพื่อลบสกุลเงินและข้อมูลที่เกี่ยวข้อง`);
       }
       if (sub === "resend") {
         const code = i.options.getString("code").toUpperCase();
@@ -1606,12 +1648,12 @@ const G_ALWAYS = fn => (...a) => (!databaseReady ? undefined : invokeScheduled(f
 
 // คู่มือการใช้งานระบบ (ใช้ทั้ง /help และช่องอัตโนมัติหัวข้อ guide)
 const buildHelpEmbed = (includeAdmin = false) => new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
-        .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ")
+        .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ\nผู้ใช้ทั่วไปต้องผ่านหลักสูตร /learn ก่อนจึงใช้คำสั่งอื่นได้")
         .addFields(
           { name: "คำสั่งสำหรับผู้ใช้งาน", value: "`/createcurrency` ยื่นคำขอเปิดสกุลเงิน\n`/mycurrency` ข้อมูลสกุลเงิน สถิติ และสถานะสัญญา\n`/rate` อัตราแลกเปลี่ยนและแนวโน้ม\n`/convert` แปลงสกุลเงิน\n`/market` ภาวะตลาด\n`/situation` บันทึกสถานการณ์หรือประกาศ\n`/audit code` ตรวจสอบเหตุผลของการเปลี่ยนแปลง\n`/events` เหตุการณ์ล่าสุด · `/notify` การแจ้งเตือน" },
           { name: "ข้อมูลตลาดเชิงลึกและบริการผู้ใช้", value: "`/currencies` รายชื่อสกุลเงินพร้อมประเทศ · `/top` อันดับแข็งค่า/อ่อนค่า\n`/history` ประวัติและกราฟ · `/compare` เปรียบเทียบหลายสกุล · `/export` ไฟล์ CSV\n`/watchlist` รายการโปรด · `/alert` แจ้งเตือนราคา · `/whatif` จำลองมูลค่า\n`/phases` เฟสที่กำลังปรับ · `/news` ข่าวที่ใช้วิเคราะห์ · `/status` สถานะระบบ\n`/audit why` เหตุผลและที่มาของการเปลี่ยนแปลง · `/dispute submit` ยื่นข้อสงสัยหรืออุทธรณ์" },
           { name: "ธนาคารโลก", value: "`/worldbank score` คะแนนพื้นฐานเศรษฐกิจ · `/worldbank report` คำแนะนำการลงทุนล่าสุด\n`/history` ใส่ all เป็น true เพื่อดูกราฟตลอดกาล" },
-          { name: "ความร่วมมือระหว่างประเทศ", value: "`/coop propose` เสนอความร่วมมือ · `/coop list` ดูข้อเสนอ\nความร่วมมือมีผลต่อค่าเงินเมื่ออีกฝ่ายกดยอมรับเท่านั้น การประกาศสนับสนุนฝ่ายเดียวไม่ทำให้ค่าเงินเปลี่ยน" },
+          { name: "ความร่วมมือระหว่างประเทศ", value: "`/coop propose` เสนอความร่วมมือ · `/coop list` ดูข้อเสนอ · `/coop cancel` ยกเลิกข้อเสนอที่ตนเองส่งและยังรอตอบรับ\nความร่วมมือมีผลต่อค่าเงินเมื่ออีกฝ่ายกดยอมรับเท่านั้น การประกาศสนับสนุนฝ่ายเดียวไม่ทำให้ค่าเงินเปลี่ยน" },
           { name: "สงครามค่าเงิน (เกมวางกลยุทธ์ RP · เดิมพันด้วยมูลค่าค่าเงินจริง)", value: `\`/attack plan\` วางแผนทีละขั้น (กลยุทธ์ → เดิมพัน → แนวทาง → ยืนยัน) · \`/attack preview\` ดูโอกาสโดยไม่เสียอะไร · \`/attack defend\` เสี่ยงเปิดเกราะ · \`/attack status\` \`history\` \`stats\`\nเดิมพัน ${RULES.war.stakes.join("/")}% ของมูลค่าค่าเงินท่านเอง · ศึก ${RULES.war.rounds} ยก ชนะกี่ยกกำหนดผลต่อทั้งสองฝ่าย · พัก ${RULES.war.cooldownHours} ชม. · เดิมพันรวมไม่เกิน ${RULES.war.dailyStakeCap}% ต่อวัน\nเกราะ ${RULES.shield.hours} ชม. สำเร็จ ${RULES.shield.chance}% / ล้มเหลว ${100 - RULES.shield.chance}% เสียมูลค่า ${RULES.shield.costPct}% ทุกครั้งที่ลอง คูลดาวน์ ${RULES.shield.cooldownHours} ชม.` },
           { name: "ภูมิภาคและสัญญา", value: "`/region pick` เลือกภูมิภาค (ต้องเลือก) · `/terms` อ่านสัญญาฉบับปัจจุบันและกดยอมรับ · ผู้ที่ยังไม่ยอมรับฉบับปัจจุบันใช้ปฏิบัติการ ความร่วมมือ เทรด สหภาพ และรับเหตุการณ์ไม่ได้" },
           { name: "เศรษฐกิจประเทศ (ไม่ใช้ AI)", value: "`/economy setup` ตั้งค่าประเทศ (ต้องทำ: เลือกพรีเซ็ตคลิกเดียว) · `overview` ภาพรวม GDP/ประชากร/รายได้ต่อหัว/หนี้ · `budget` ภาษีและงบ · `rate` ดอกเบี้ย · `borrow` กู้ (ต้องระบุแหล่งเงินและวัตถุประสงค์) · `repay` · `print` พิมพ์เงิน (เงินเฟ้อ) · `loans` · `top` · `compare` · `history`\n1 วัน = 1 ไตรมาส เศรษฐกิจเดินเอง ผลต่อค่าเงินทยอยเป็นเฟส" },
@@ -1622,7 +1664,7 @@ const buildHelpEmbed = (includeAdmin = false) => new EmbedBuilder().setColor(COL
           { name: "เหตุการณ์", value: `ข้อเสนอเหตุการณ์ส่งทางข้อความส่วนตัว ต้องกดยอมรับเป็นรายเหตุการณ์ หากปฏิเสธหรือไม่ตอบรับภายใน ${OFFER_HOURS} ชั่วโมง เหตุการณ์จะไม่มีผลใดๆ` },
           ...(includeAdmin ? [
             { name: "แอดมิน", value: "`/region ...` · `/economy admin ...` · `/dbusage` · `/reanalyze schedule` วิเคราะห์ใหม่ทั้งระบบ (ล็อกพิมพ์ ปิดทุกคำสั่ง ย้อนอ่านตั้งแต่ข้อความแรก) · `/reanalyze status` ใครก็ดูได้" },
-            { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ทั่วไป · `/event bubble` วิเคราะห์และเสนอเหตุการณ์ฟองสบู่แตกจากการแข็งค่าต่อเนื่อง\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว (ไม่ต้องระบุ) · `/roles status|auto|clear`\n`/บัญชี ตรวจสอบ|รายการ` ดูบัญชีและเจ้าของ · `/บัญชี ประวัติ` ดูประวัติการโอน · `/บัญชี โอนย้าย` บังคับโอนเจ้าของพร้อมบันทึกเหตุผล · `/บัญชี แจ้งเตือน` ตั้งค่า DM แทนผู้ใช้\n`/bubblecheck` ระบบลับ (ตอบเฉพาะผู้สั่ง ไม่แจ้งผู้เล่น): `review` `pop` `trim` ลดค่าเงินแบบเนียน · `trims` `untrim` `crisis` `resolve` `recover` (กู้คืนจากระบบฟองสบู่เก่า) `log` `list`" },
+            { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ทั่วไป · `/event bubble` วิเคราะห์และเสนอเหตุการณ์ฟองสบู่แตกจากการแข็งค่าต่อเนื่อง\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว · `/roles member role:@สมาชิก` ตั้งยศส่วนกลางอัตโนมัติให้เจ้าของสกุลเงินและสมาชิกสหภาพ · `/roles status|auto|clear|member-clear`\n`/บัญชี ตรวจสอบ|รายการ` ดูบัญชีและเจ้าของ · `/บัญชี ประวัติ` ดูประวัติการโอน · `/บัญชี โอนย้าย` บังคับโอนเจ้าของพร้อมบันทึกเหตุผล · `/บัญชี แจ้งเตือน` ตั้งค่า DM แทนผู้ใช้\n`/bubblecheck` ระบบลับ (ตอบเฉพาะผู้สั่ง ไม่แจ้งผู้เล่น): `review` `pop` `trim` ลดค่าเงินแบบเนียน · `trims` `untrim` `crisis` `resolve` `recover` (กู้คืนจากระบบฟองสบู่เก่า) `log` `list`" },
           ] : []),
           { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟ\nราคาโลกเป็นข้อมูลจริง ส่วนต่างราคาท้องถิ่นระบบสุ่มตามสกุลเงินและสถานการณ์โลก" },
           { name: "สกุลเงินรวม (สหภาพ/ทวีป/ใช้ร่วมหลายประเทศ)", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` ลงทะเบียนประเทศสมาชิกด้วย Discord ID\n`/union propose` `/union votes` `/union cohesion`\nปฏิกิริยา ✅ เพิ่มน้ำหนัก ❌ ลดน้ำหนัก สมาชิกที่ผู้สร้างรับรองมีน้ำหนักเท่ากัน บุคคลภายนอกมีน้ำหนักต่ำมาก" },
@@ -1692,6 +1734,7 @@ bot.once(Events.ClientReady, async () => {
     await sitepages.publish(CMD_JSON).catch(e => console.error("sitepages:", e.message));   // เผยแพร่กฎ/รายการคำสั่งให้เว็บไซต์
     docs.setSources({ commandsJson: CMD_JSON, helpEmbed: buildHelpEmbed });
     docs.syncAll().then(r => { if (r.length) console.log("[docs] " + r.join(" · ")); }).catch(e => console.error("docs:", e.message));   // อัปเดตช่องคู่มือ/คำสั่ง/กฎ ถ้าเนื้อหาเปลี่ยน
+    registries.syncAll().then(r => { if (r.length) console.log("[registry] " + r.join(" · ")); }).catch(e => console.error("registry:", e.message));
     await region.loadRegions();
     await economy.loadProfiled(true);
     await ra.ready();
@@ -1819,6 +1862,16 @@ bot.on(Events.InteractionCreate, async i => {
         return await i.reply(payload).catch(() => {});
       }
     }
+    // ป้องกันการใช้ปุ่ม/เมนู/Modal ของระบบอื่นเพื่อข้ามการอบรม
+    // ปุ่มและแบบฟอร์มของ /learn เป็นข้อยกเว้นเพื่อให้เรียนต่อได้
+    const isInteractive = i.isButton?.() || i.isStringSelectMenu?.() || i.isModalSubmit?.();
+    const isLearningAction = String(i.customId || "").startsWith("learn:");
+    if (isInteractive && !isLearningAction && await training.isAccessBlocked("interaction", i.user?.id)) {
+      const payload = { content: "ต้องผ่านหลักสูตร `/learn` ก่อนจึงจะใช้ปุ่ม เมนู หรือแบบฟอร์มของระบบได้ กรุณาเริ่มอบรมให้ครบก่อน", ...eph };
+      if (i.deferred || i.replied) return await i.followUp(payload).catch(() => {});
+      return await i.reply(payload).catch(() => {});
+    }
+
     // ระหว่างวิเคราะห์ใหม่ทั้งระบบ: ทุกคำสั่ง ปุ่ม เมนู ปิดหมด (เหลือเฉพาะ /reanalyze)
     if (ra.isBusy() && !(i.isChatInputCommand?.() && ["reanalyze", "serveradmin"].includes(i.commandName))) {
       if (i.deferred && i.isChatInputCommand?.()) return await i.editReply({ content: ra.maintenanceText() }).catch(() => {});
@@ -1837,8 +1890,10 @@ bot.on(Events.InteractionCreate, async i => {
       if (kind === "ct" && (i.guildId === E.GUILD_ID || !i.guildId)) return await onContract(i, act, arg);
       if (kind === "fc" && (i.guildId === E.GUILD_ID || !i.guildId)) return await featc.onButton(i, act);
       if (kind === "cm" && (i.guildId === E.GUILD_ID || !i.guildId)) return await commerce.onButton(i, act, arg);
+      if (kind === "learn") return await training.onButton(i, act, arg);
       return;
     }
+    if (i.isModalSubmit?.() && i.customId.startsWith("learn:")) return await training.onModal(i);
     if (i.isModalSubmit?.() && i.customId.startsWith("trm:")) return await treasury.onModal(i);
     if (i.isStringSelectMenu?.() && i.customId.startsWith("rg:")) return await region.onSelect(i);
     if (i.isStringSelectMenu?.() && i.customId.startsWith("ec:")) return await economy.onSelect(i);

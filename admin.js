@@ -4,13 +4,14 @@ import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { randomUUID } from "node:crypto";
 import { resolveTargets, problems, multiOpt } from "./targets.js";
 import { q, qBatch, sq, getMeta, setMeta, fmt, p8, pct, sgn, dir, COL, foot, ADMIN, announce, dm, unix, slotKey, hasAdmin } from "./lib.js";
-import { queueSync, deleteCurrencyRoles } from "./roles.js";
+import { queueSync, deleteCurrencyRoles, syncMembershipRole } from "./roles.js";
 import * as contractMod from "./contract.js";
 import * as region from "./region.js";
 import * as phases from "./phases.js";
 import { BUBBLE_RESET_SQL } from "./bubble-crisis.js";
 import { roleBlock } from "./trade.js";
 import { normalizeCurrencyCode, isValidCurrencyCode } from "./currency-codes.js";
+import { buildCurrencyPurgeStatements } from "./currency-purge-plan.js";
 
 const RESERVED = new Set(["USD", "XAU"]);
 const EDITABLE = new Set(["rp", "union"]);
@@ -19,21 +20,24 @@ const chunk = async (st, n = 40) => { for (let k = 0; k < st.length; k += n) awa
 
 // ---------- ลบสกุลเงินพร้อมข้อมูลที่เกี่ยวข้องทั้งหมด ----------
 export async function purgeCurrency(code) {
-  await deleteCurrencyRoles(code);                         // ลบยศใน Discord และบันทึกยศก่อน
-  const C = sq(code);
-  await q([
-    `delete from currencies where code=${C};`, `delete from rate_history where code=${C};`, `delete from analysis_log where code=${C};`, `delete from event_remedy_log where code=${C};`, `delete from rate_phases where code=${C};`,
-    `delete from representatives where code=${C};`, `delete from unions where code=${C};`, `delete from union_members where union_code=${C};`,
-    `update union_members set member_code=null where member_code=${C};`, `delete from union_proposals where union_code=${C};`,
-    `delete from gold_state where code=${C};`, `delete from gold_log where code=${C};`, `delete from alerts where code=${C};`,
-    `update awb_events set status='expired' where code=${C} and status='pending';`,
-    `update contracts set status='terminated' where code=${C} and status in ('pending','accepted');`,
-    // v5.0 ตลาดการค้าโลก: ลบรายการและดีลของประเทศที่ถูกยกเลิก (ระเบียนดีลที่ส่งมอบแล้วคงไว้ผ่าน trade_events)
-    `delete from trade_chat where deal_id in (select id from trade_deals where seller_code=${C} or buyer_code=${C});`,
-    `delete from trade_deals where seller_code=${C} or buyer_code=${C};`,
-    `delete from trade_listings where seller_code=${C};`,
-    `delete from trade_events where actor_code=${C};`,
-  ].join("\n"));
+  // ลบยศใน Discord แบบ best-effort แต่ไม่แตะตาราง role_grants/currency_roles ก่อน
+  // เพื่อให้การลบข้อมูลใน D1 ทั้งหมดอยู่ใน batch เดียวและไม่หยุดกลางทาง
+  let rolesWarning = "";
+  try { rolesWarning = (await deleteCurrencyRoles(code, { database: false })).join("; ").slice(0, 160); }
+  catch (error) { rolesWarning = String(error?.message || error).slice(0, 160); }
+  // D1 q() รับ statement เดียว ใช้ qBatch เพื่อให้ลำดับการลบทั้งหมดเป็น transaction เดียว
+  // ฟังก์ชัน plan รวมตารางที่เกี่ยวข้องและลบ currencies เป็นรายการสุดท้าย
+  await qBatch(buildCurrencyPurgeStatements(code));
+  const [remaining] = await q("select count(*) as n from currencies where code=?", [code]);
+  if (Number(remaining?.n || 0) !== 0) throw new Error(`D1 ยังพบสกุลเงิน ${code} หลังจบชุดคำสั่งลบ`);
+  // อัปเดตยศสมาชิกส่วนกลางหลังลบเจ้าของออกจากทะเบียน; หากยังเป็นเจ้าของ/สมาชิกที่อื่นจะคงยศไว้
+  try {
+    const sync = await syncMembershipRole();
+    if (sync.errors.length) rolesWarning = [rolesWarning, ...sync.errors].filter(Boolean).join("; ").slice(0, 300);
+  } catch (error) {
+    rolesWarning = [rolesWarning, String(error?.message || error)].filter(Boolean).join("; ").slice(0, 300);
+  }
+  return { deleted: true, rolesWarning };
 }
 
 // ---------- ลบผลของรอบวิเคราะห์เฉพาะรอบ (กรณีรอบทดสอบ) ----------

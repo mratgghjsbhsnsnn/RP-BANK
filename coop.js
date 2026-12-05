@@ -7,6 +7,8 @@ import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, But
 import { ctx, q, sq, getMeta, dm, COL, foot, fmt, sgn, dir, unix, sqlTime, OFFER_HOURS, clamp } from "./lib.js";
 import * as phases from "./phases.js";
 import * as feed from "./feed.js";
+import * as registries from "./registrychannels.js";
+import { coopCancellationDecision } from "./coop-cancel-guard.js";
 import { pairBlock } from "./contract.js";
 import { regionFactor } from "./lib.js";
 
@@ -106,6 +108,7 @@ export async function onButton(i, act, id) {
   console.log(`[coop] ${i.user.tag || i.user.id} ${act === "a" ? "ยอมรับ" : "ปฏิเสธ"}ข้อเสนอ #${id} ${p.proposer_code} -> ${p.target_code}`);
   if (act === "d") {
     await q("update coop_proposals set status='declined', decided_at=datetime('now') where id=?", [id]);
+    registries.syncTopic("cooperation").catch(e => console.error("registry cooperation:", e.message));
     const [pr] = await q("select owner_id from currencies where code=?", [p.proposer_code]);
     if (pr?.owner_id) dm(pr.owner_id, { content: `ประเทศ ${p.target_code} ปฏิเสธข้อเสนอความร่วมมือ "${p.title}" จึงไม่มีผลต่อค่าเงินของทั้งสองฝ่าย` }).catch(() => {});
     return i.editReply({ content: "ท่านได้ปฏิเสธข้อเสนอนี้ ไม่มีผลต่ออัตราแลกเปลี่ยน", embeds: old, components: [] });
@@ -119,6 +122,7 @@ export async function onButton(i, act, id) {
   await q(`insert into events (channel,author,content,analyzed) values ('AWB','AWB EVENT',${sq(`[AWB EVENT] ความร่วมมือระหว่าง ${p.proposer_code} และ ${p.target_code}: ${p.title} (ทั้งสองฝ่ายตกลงแล้ว ปรับค่าเงินให้แล้ว ใช้เป็นบริบท ไม่ต้องปรับซ้ำ)`)},0);`);
   await phases.tick();
   if (pr?.owner_id) dm(pr.owner_id, { content: `ประเทศ ${p.target_code} ยอมรับข้อเสนอความร่วมมือ "${p.title}" ของท่านแล้ว ค่าเงินของทั้งสองฝ่ายจะทยอยปรับ` }).catch(() => {});
+  registries.syncTopic("cooperation").catch(e => console.error("registry cooperation:", e.message));
   await i.editReply({ content: "", components: [], embeds: [new EmbedBuilder().setColor(COL.up).setTitle(`ยอมรับความร่วมมือ · ${p.title}`)
     .setDescription(`ความร่วมมือกับ ${p.proposer_code} มีผลแล้ว\nค่าเงินของท่านเป้าหมาย ${dir(p.impact_target)} ${sgn(p.impact_target)} ทยอยปรับ **${nT || 1} เฟส**`).setFooter(foot())] });
   await feed.post("events", { embeds: [new EmbedBuilder().setColor(COL.up).setTitle(`ความร่วมมือระหว่างประเทศสำเร็จ · ${p.title}`)
@@ -128,11 +132,14 @@ export async function onButton(i, act, id) {
 // ============ ตัวตั้งเวลา: หมดอายุและเตือน ============
 export async function tick() {
   try {
+    let expiredCount = 0;
     for (const p of await q("select * from coop_proposals where status='pending' and expires_at < datetime('now')")) {
+      expiredCount++;
       await q("update coop_proposals set status='expired', decided_at=datetime('now') where id=? and status='pending'", [p.id]);
       const [pr] = await q("select owner_id from currencies where code=?", [p.proposer_code]);
       if (pr?.owner_id) dm(pr.owner_id, { content: `ข้อเสนอความร่วมมือ "${p.title}" ถึง ${p.target_code} หมดเวลาโดยไม่มีการตอบรับ จึงไม่มีผลต่อค่าเงิน` }).catch(() => {});
     }
+    if (expiredCount) registries.syncTopic("cooperation").catch(e => console.error("registry cooperation:", e.message));
     for (const p of await q("select * from coop_proposals where status='pending' and reminded=0 and expires_at < datetime('now','+8 hour')")) {
       await q("update coop_proposals set reminded=1 where id=?", [p.id]);
       dm(p.target_owner, { content: `ข้อเสนอความร่วมมือ "${p.title}" ของสกุลเงิน **${p.target_code}** จะสิ้นสุดภายใน 8 ชั่วโมง หากไม่ตอบรับจะไม่มีผลใดๆ` }).catch(() => {});
@@ -148,19 +155,38 @@ export const commands = [
       .addStringOption(o => o.setName("kind").setDescription("ประเภท").setRequired(true).addChoices(...Object.entries(KIND_CHOICES).map(([v, k]) => ({ name: k[0], value: v }))))
       .addStringOption(o => o.setName("detail").setDescription("รายละเอียดข้อเสนอ").setRequired(true).setMaxLength(500))
       .addStringOption(o => o.setName("size").setDescription("ขนาดของความร่วมมือ").addChoices({ name: "เล็ก", value: "minor" }, { name: "ปานกลาง", value: "moderate" }, { name: "ใหญ่", value: "major" })))
-    .addSubcommand(s => s.setName("list").setDescription("ดูข้อเสนอความร่วมมือที่เกี่ยวกับท่าน")),
+    .addSubcommand(s => s.setName("list").setDescription("ดูข้อเสนอความร่วมมือที่เกี่ยวกับท่าน"))
+    .addSubcommand(s => s.setName("cancel").setDescription("ยกเลิกข้อเสนอที่ท่านส่งไปและยังรอการตอบรับ")
+      .addIntegerOption(o => o.setName("id").setDescription("เลขข้อเสนอจากคำสั่ง /coop list").setRequired(true).setMinValue(1))),
 ];
 
 export async function handle(i, say) {
   if (i.commandName !== "coop") return false;
   const sub = i.options.getSubcommand(), uid = i.user.id;
-  if (!["propose", "list"].includes(sub)) return say("ไม่รู้จักคำสั่งย่อยของ /coop กรุณาเลือก propose หรือ list");
-  const [mine] = await q("select code,country from currencies where owner_id=? and coalesce(kind,'rp')='rp' and locked=0 and rate>0", [uid]);
+  if (!["propose", "list", "cancel"].includes(sub)) return say("ไม่รู้จักคำสั่งย่อยของ /coop กรุณาเลือก propose, list หรือ cancel");
+  if (sub === "cancel") {
+    const id = i.options.getInteger("id");
+    const [proposal] = await q("select id,proposer_code,target_code,title,status from coop_proposals where id=?", [id]);
+    const [owner] = proposal ? await q("select owner_id from currencies where code=? and coalesce(kind,'rp')='rp'", [proposal.proposer_code]) : [];
+    const decision = coopCancellationDecision(proposal, owner?.owner_id, uid);
+    if (!decision.ok) {
+      if (decision.reason === "not_found") return say(`ไม่พบข้อเสนอหมายเลข ${id}`);
+      if (decision.reason === "not_pending") return say(`ข้อเสนอ #${id} ดำเนินการไปแล้ว สถานะปัจจุบัน: ${proposal.status}`);
+      return say("เฉพาะเจ้าของประเทศผู้เสนอข้อเสนอนี้เท่านั้นที่ยกเลิกได้");
+    }
+    const changed = await q("update coop_proposals set status='cancelled', decided_at=datetime('now') where id=? and status='pending' returning id", [id]);
+    if (!changed.length) return say(`ข้อเสนอ #${id} ถูกดำเนินการไปแล้ว จึงยกเลิกซ้ำไม่ได้`);
+    const [targetOwner] = await q("select owner_id from currencies where code=?", [proposal.target_code]);
+    if (targetOwner?.owner_id) dm(targetOwner.owner_id, { content: `ข้อเสนอความร่วมมือ #${id} จาก ${proposal.proposer_code} เรื่อง “${proposal.title}” ถูกผู้เสนอถอนแล้ว จึงไม่มีผลต่ออัตราแลกเปลี่ยน` }).catch(() => {});
+    return say(`ยกเลิกข้อเสนอ #${id} ระหว่าง ${proposal.proposer_code} → ${proposal.target_code} เรียบร้อยแล้ว
+ข้อเสนอนี้จะไม่มีผลต่ออัตราแลกเปลี่ยน และยังเก็บประวัติไว้ในทะเบียนในสถานะ “ยกเลิกแล้ว”`);
+  }
+  const [mine] = await q("select code,country from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", [uid]);
   if (sub === "list") {
     if (!mine) return say("ท่านยังไม่ได้เป็นเจ้าของสกุลเงิน");
     const rs = await q("select * from coop_proposals where (proposer_code=? or target_code=?) order by id desc limit 10", [mine.code, mine.code]);
     if (!rs.length) return say("ยังไม่มีข้อเสนอความร่วมมือที่เกี่ยวกับท่าน");
-    const st = { pending: "รอตอบรับ", accepted: "ยอมรับแล้ว", declined: "ถูกปฏิเสธ", expired: "หมดเวลา" };
+    const st = { pending: "รอตอบรับ", accepted: "ยอมรับแล้ว", declined: "ถูกปฏิเสธ", expired: "หมดเวลา", cancelled: "ยกเลิกแล้ว" };
     return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`ความร่วมมือของ ${mine.code}`).setDescription(rs.map(r => `**#${r.id}** ${r.proposer_code} → ${r.target_code} · ${r.title} · ${st[r.status] || r.status}${r.status === "pending" ? ` (ถึง <t:${unix(r.expires_at)}:R>)` : ""}`).join("\n"))] });
   }
   if (!mine) return say("เฉพาะเจ้าของสกุลเงินเท่านั้นที่เสนอความร่วมมือได้");

@@ -252,6 +252,24 @@ export const SCHEMA = [
      reason text not null, status text default 'open', answer text, answered_by text, answered_at text,
      created_at text default (datetime('now'))
    );`,
+  // หลักสูตรอบรมก่อนใช้งาน: เก็บความคืบหน้าและผลผ่านแยกจากข้อมูลเศรษฐกิจจริง
+  `create table if not exists training_sessions (
+     user_id text not null, guild_id text not null, thread_id text not null, message_id text,
+     phase text not null default 'lesson', step integer not null default 0,
+     sim_stage integer not null default 0, sample_text text,
+     exam_index integer not null default 0, exam_score integer not null default 0,
+     status text not null default 'active', started_at text default (datetime('now')),
+     updated_at text default (datetime('now')), primary key (user_id,guild_id)
+   );`,
+  `create index if not exists ix_training_thread on training_sessions(thread_id,status);`,
+  `create table if not exists training_completions (
+     user_id text primary key, guild_id text not null, score integer not null,
+     total integer not null, thread_id text, completed_at text default (datetime('now'))
+   );`,
+  // ยศสมาชิกส่วนกลาง: ถอนเฉพาะยศที่บอทเป็นผู้มอบเท่านั้น
+  `create table if not exists shared_role_grants (
+     user_id text primary key, granted_at text default (datetime('now'))
+   );`,
   // Ticket สำหรับสอบถาม/แจ้งปัญหา และข้อเสนอแนะ
   `create table if not exists support_tickets (
      id text primary key,
