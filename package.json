@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "node index.js",
-    "test": "bash test/run.sh"
+    "test": "node --test"
   },
   "dependencies": {
     "discord.js": "^14.22.1",
