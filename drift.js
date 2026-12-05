@@ -3,12 +3,14 @@
 //     และช่วงผันผวนสูง/ต่ำสลับกัน) คูณความไวของแต่ละประเทศ (beta) รวมกับแรงสุ่มเฉพาะสกุลเงิน และข่าวลือ/แรงเก็งกำไรที่กระโดดเป็นครั้งคราว
 //     เพิ่มแรงแกว่งจากค่าเดิมประมาณ 1.6 เท่า เพื่อให้การเปลี่ยนแปลงแต่ละจุดบนกราฟเห็นได้ชัดขึ้น
 //     ยังคงดึงกลับสู่จุดสมดุล ไม่สะสมเป็นแนวโน้มไร้ขอบเขต และบันทึกในประวัติ/ช่อง log โดยไม่รายงานในช่องประกาศ
-//  2) ไม่มีความเคลื่อนไหวในประเทศนาน: เจ้าของ/ผู้แทนไม่โพสต์สถานการณ์ ไม่มีเหตุการณ์ ไม่มีความร่วมมือ
-//     - ไม่เกิน 7 วัน ไม่มีผล · เกิน 7 วัน เริ่มอ่อนเป็นระยะ ("กระตุก" เล็กน้อย) · เกิน 30 วัน ตกหนักขึ้น · สะสมสูงสุดราว 55%
-//     เมื่อกลับมามีความเคลื่อนไหว การตกจะหยุดและนับใหม่
+//  2) ไม่มีความเคลื่อนไหวในประเทศนาน: เริ่มลดหลัง 7 วัน และอัตราลดต่อรอบจะเร่งขึ้นตามระยะเวลาที่เงียบ
+//     อัตราตั้งต้น 0.03%/รอบ → 0.5%/รอบเมื่อเงียบ 30 วัน → 1%/รอบเมื่อเงียบ 60 วัน
+//     ยังถูกจำกัดด้วยเป้าหมายการอ่อนตัวสะสมแบบค่อยเป็นค่อยไปและเพดานรวม 55%; เมื่อกลับมามีความเคลื่อนไหวจะหยุดลด
 //  ประหยัดการเขียนฐานข้อมูล: ค่าออฟเซ็ตของทุกสกุลเก็บในแถวเดียว (meta) ตาราง drift_state เขียนเมื่อมีการเปลี่ยนแปลงหรือทุกชั่วโมงเท่านั้น
 import { q, sq, E, clamp, getMeta, setMeta, today, sgn, liteMode, REGION } from "./lib.js";
 import * as feed from "./feed.js";
+import { inactivityStepPct, decayTarget } from "./inactivity-decay.js";
+export { inactivityStepPct, decayTarget } from "./inactivity-decay.js";
 
 export const DRIFT_MIN = 20;                                 // กำหนดรอบคงที่ 20 นาที ไม่ให้ค่า env เดิม 5 นาที override กลับมา
 const DT = DRIFT_MIN / 20;                                  // ฐานการคำนวณ 20 นาที
@@ -35,15 +37,6 @@ function gauss() { let u = 0, v = 0; while (!u) u = Math.random(); while (!v) v 
 const ms = s => new Date(String(s).replace(" ", "T") + (String(s).includes("Z") ? "" : "Z")).getTime();
 const hashN = s => { let h = 2166136261; for (const ch of String(s)) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); } return (h >>> 0) / 4294967296; };
 const betaOf = code => +(0.5 + hashN(code) * 1.1).toFixed(2);           // ความไวต่อตลาดโลกของแต่ละประเทศ 0.5 ถึง 1.6 (คงที่)
-
-// เป้าหมายการอ่อนตัวสะสม (เศษส่วนของมูลค่า) ตามจำนวนวันที่เงียบ
-export function decayTarget(days) {
-  const s = QUIET_DAYS;
-  if (days <= s) return 0;
-  if (days <= 30) return 0.08 * Math.pow((days - s) / (30 - s), 1.5);              // 7-30 วัน: ค่อยๆ อ่อน รวมราว 8%
-  if (days <= 60) return 0.08 + 0.32 * ((days - 30) / 30);                           // 30-60 วัน: ตกหนักขึ้น ถึงราว 40%
-  return MAX_DECAY - 0.15 * Math.exp(-(days - 60) / 30);                             // เกิน 60 วัน: เข้าใกล้ 55% ไม่เกินนั้น
-}
 
 // สถานะตลาดโลกร่วม: ระดับ g (ร้อยละ) แนวโน้ม trend (หน่วยต่อ 20 นาที) และภาวะความผันผวน regime
 async function loadGlobal() {
@@ -140,8 +133,10 @@ export async function tick() {
         const tgt = decayTarget(idle);
         if (tgt < dec) dec = tgt;                                                          // กลับมามีความเคลื่อนไหว: นับใหม่ ไม่ฟื้นค่าที่เสียไปแล้ว
         else if (tgt > dec) {
-          const chance = (idle < 30 ? 0.22 : 0.5) * DT, maxStep = (idle < 30 ? 0.004 : 0.015) * Math.sqrt(DT);   // ช่วงแรก "กระตุก" เล็กน้อยเป็นระยะ ช่วงหลังตกถี่และแรงขึ้น
-          if (Math.random() < chance) { drop = Math.min(tgt - dec, maxStep * (0.5 + Math.random() * 0.5)); dec += drop; }
+          // ลดทุก tick อย่างต่อเนื่อง แทนการสุ่มที่ทำให้บางประเทศแทบไม่ขยับ
+          // inactivityStepPct เป็นเปอร์เซ็นต์ต่อรอบ; dec/tgt เก็บเป็นสัดส่วน จึงหาร 100 ก่อนใช้
+          drop = Math.min(tgt - dec, inactivityStepPct(idle) / 100);
+          dec += drop;
         }
       }
       const mul = (1 + d / 100) * (1 - drop);

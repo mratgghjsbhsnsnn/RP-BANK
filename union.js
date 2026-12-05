@@ -330,16 +330,15 @@ export async function handle(i, say, deps) {
   if (sub === "create") {
     const code = normalizeCurrencyCode(i.options.getString("code"));
     if (!isValidCurrencyCode(code) || ["USD", "XAU"].includes(code)) return say("รหัสสกุลเงินต้องเป็นอักษรภาษาอังกฤษ 3 ตัว และไม่สามารถใช้รหัส USD หรือ XAU ได้");
-    const [cnt] = await q("select count(*) as n from currencies where owner_id=? and kind='union'", [uid]);
-    if (cnt.n >= UNION_MAX) return say(`ท่านสร้างสกุลเงินรวมครบ ${UNION_MAX} สกุลแล้ว`);
-    const [pend] = await q(`select code from contracts where user_id=? and status='pending' and payload is not null
-      and (expires_at is null or expires_at>datetime('now')) order by id desc limit 1`, [uid]);
+    // สองเงื่อนไขเฉพาะเจ้าของตรวจพร้อมกัน ส่วนการชนรหัส/คำขอซ้ำ
+    // ให้ sendContract ตรวจจากแหล่งกลางเพียงจุดเดียว เพื่อไม่ยิง D1 ซ้ำโดยไม่จำเป็น
+    const [[cnt], [pend]] = await Promise.all([
+      q("select count(*) as n from currencies where owner_id=? and kind='union'", [uid]),
+      q(`select code from contracts where user_id=? and status='pending' and payload is not null
+        and (expires_at is null or expires_at>datetime('now')) order by id desc limit 1`, [uid]),
+    ]);
+    if ((cnt?.n || 0) >= UNION_MAX) return say(`ท่านสร้างสกุลเงินรวมครบ ${UNION_MAX} สกุลแล้ว`);
     if (pend) return say(`ท่านมีคำขอเปิดสกุลเงิน ${pend.code} ที่ยังรอการยอมรับอยู่ กรุณาตรวจสอบข้อความส่วนตัว หรือใช้ /terms`);
-    const [d1] = await q("select code,name,country,owner_id,kind from currencies where upper(code)=? limit 1", [code]);
-    if (d1) return say(currencyCodeConflictText(code, d1));
-    const [d2] = await q(`select id from contracts where upper(code)=? and status='pending' and payload is not null
-      and (expires_at is null or expires_at>datetime('now')) order by id limit 1`, [code]);
-    if (d2) return say(`รหัส ${code} มีผู้ยื่นคำขอไว้แล้ว (คำขอที่ ${d2.id}) กรุณาใช้รหัสอื่น`);
     const p = { name: i.options.getString("name"), country: i.options.getString("region"), usd: i.options.getNumber("usd"), kind: "union", utype: i.options.getString("type") || "union" };
     deps.noteMember(i.user, i.member?.displayName);
     const r = await deps.sendContract(uid, code, p);

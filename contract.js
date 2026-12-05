@@ -148,7 +148,8 @@ export async function sendMessages(uid, msgs) {
   for (let k = 0; k < msgs.length; k++) {
     const ok = await dm(uid, msgs[k], true);
     if (!ok) return false;
-    if (k < msgs.length - 1) await sleep(600);
+    // discord.js จัดคิว rate limit ของ DM ให้เอง ไม่ต้องหน่วงคงที่ทุกหน้าซึ่งทำให้
+    // /terms และการสร้างสกุลเงินใช้เวลานานขึ้นโดยไม่จำเป็น
   }
   return true;
 }

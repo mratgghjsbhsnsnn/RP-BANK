@@ -1,6 +1,6 @@
 // ตารางใหม่ของระบบเงินรวม ทองคำ โหมดทดสอบ การแจ้งเตือนราคา และบันทึกการแก้ไข
 // บอทสร้างให้อัตโนมัติเมื่อเริ่มทำงาน (create table if not exists) ไม่กระทบตารางเดิม
-import { q } from "./lib.js";
+import { q, qBatch } from "./lib.js";
 
 export const SCHEMA = [
   // ข้อมูลเฉพาะของสกุลเงินรวม (ตัวสกุลเงินอยู่ในตาราง currencies โดย kind = 'union')
@@ -702,63 +702,53 @@ const WANT_INDEXES = [
   ["currencies", ["owner_id"], "ix_cur_owner"],
   ["gold_log", ["created_at"], "ix_gl_created"],
 ];
-async function hasLeadingIndex(table, cols) {
-  const list = await q(`pragma index_list(${table})`);
-  for (const ix of list) {
-    const info = await q(`pragma index_info(${ix.name})`);
-    const names = info.sort((a, b) => a.seqno - b.seqno).map(x => x.name);
-    if (cols.every((c, k) => names[k] === c)) return true;
-  }
-  const pk = (await q(`pragma table_info(${table})`)).filter(c => c.pk).sort((a, b) => a.pk - b.pk).map(c => c.name);
-  return cols.every((c, k) => pk[k] === c);
-}
 export async function ensureIndexes() {
-  const made = [];
+  const tables = [...new Set(WANT_INDEXES.map(([table]) => table))];
+  const infos = await qBatch(tables.map(table => `pragma table_info(${table})`));
+  const columnsByTable = new Map(tables.map((table, index) => [table, new Set((infos[index] || []).map(column => column.name))]));
+  const names = WANT_INDEXES.map(([, , name]) => name).concat("ix_rx_pending");
+  const existingRows = await q(`select name from sqlite_master where type='index' and name in (${names.map(() => "?").join(",")})`, names);
+  const existing = new Set(existingRows.map(item => item.name));
+  const statements = [];
   for (const [table, cols, name] of WANT_INDEXES) {
-    try {
-      const info = await q(`pragma table_info(${table})`);
-      if (!info.length || !cols.every(c => info.some(x => x.name === c))) continue;
-      if (await hasLeadingIndex(table, cols)) continue;
-      await q(`create index if not exists ${name} on ${table}(${cols.join(",")})`);
-      made.push(name);
-    } catch (e) { console.warn(`[schema] ข้ามดัชนี ${name}:`, String(e.message).slice(0, 120)); }
+    const columns = columnsByTable.get(table) || new Set();
+    if (existing.has(name) || !cols.every(column => columns.has(column))) continue;
+    statements.push(`create index if not exists ${name} on ${table}(${cols.join(",")})`);
   }
-  // ดัชนีบางส่วน: เก็บเฉพาะปฏิกิริยาที่ยังไม่ถูกวิเคราะห์ จึงเล็กมากและไม่เพิ่มภาระเขียนเมื่อวิเคราะห์เสร็จ
-  try { await q("create index if not exists ix_rx_pending on reactions(created_at) where analyzed=0"); } catch { /* ไม่มีคอลัมน์ analyzed */ }
-  if (made.length) console.log("[schema] สร้างดัชนีเพื่อลดการสแกน D1:", made.join(", "));
-  return made;
+  const reactionColumns = columnsByTable.get("reactions") || new Set();
+  if (!existing.has("ix_rx_pending") && reactionColumns.has("created_at") && reactionColumns.has("analyzed")) {
+    statements.push("create index if not exists ix_rx_pending on reactions(created_at) where analyzed=0");
+  }
+  if (statements.length) await qBatch(statements);
+  if (statements.length) console.log("[schema] สร้างดัชนีเพื่อลดการสแกน D1:", statements.length);
+  return statements.map(sql => sql.match(/index if not exists ([a-z0-9_]+)/i)?.[1]).filter(Boolean);
 }
 
 async function ensureCurrencyCodeGuards() {
-  // คำขอเปิดสกุลเงินที่หมดอายุแล้วต้องไม่จองรหัสต่อไป
-  // หากมีการสร้างแถว currencies ไปแล้วแต่ขั้นตอนอื่นหยุดกลางคัน ให้คงสัญญาไว้เพื่อให้กดยอมรับซ้ำแล้วซ่อมต่อได้
-  await q(`update contracts set status='expired'
-    where status='pending' and payload is not null
-      and expires_at is not null and expires_at<=datetime('now')
-      and not exists (
-        select 1 from currencies c
-        where upper(c.code)=upper(contracts.code) and c.owner_id=contracts.user_id
-      )`).catch(e => console.warn('[schema] ไม่สามารถปิดคำขอสกุลเงินที่หมดอายุ:', e.message));
-
-  // ป้องกันรหัสซ้ำโดยไม่สนตัวพิมพ์เล็ก/ใหญ่ ทั้งสกุลเงินที่เปิดใช้งานและคำขอที่กำลังรออนุมัติ
-  // หากฐานข้อมูลเก่ามีรหัสชนกันอยู่แล้ว จะไม่ลบหรือแก้ข้อมูลอัตโนมัติ แต่จะบันทึกเตือนและใช้ Trigger ป้องกันรายการใหม่
-  try {
-    const [duplicate] = await q(`select upper(code) as code, count(*) as n from currencies
-      group by upper(code) having count(*)>1 limit 1`);
-    if (!duplicate) await q('create unique index if not exists ux_currencies_code_ci on currencies(upper(code))');
-    else console.warn(`[schema] พบ currency code ซ้ำเมื่อไม่สนตัวพิมพ์: ${duplicate.code} (${duplicate.n} แถว) — ข้าม unique index เพื่อรักษาข้อมูลเดิม`);
-  } catch (e) { console.warn('[schema] สร้างดัชนีรหัสสกุลเงินไม่สำเร็จ:', e.message); }
-
-  try {
-    const [duplicate] = await q(`select upper(code) as code, count(*) as n from contracts
+  // ปิดคำขอที่หมดอายุแต่ไม่มีสกุลเงินถูกสร้างค้างอยู่ก่อน แล้วตรวจข้อมูลซ้ำ
+  // ใน batch เดียวเพื่อลด round trips ระหว่างเริ่มระบบ
+  const [_, currencyDuplicates, pendingDuplicates] = await qBatch([
+    { sql: `update contracts set status='expired'
       where status='pending' and payload is not null
-      group by upper(code) having count(*)>1 limit 1`);
-    if (!duplicate) await q(`create unique index if not exists ux_contract_pending_currency_code
-      on contracts(upper(code)) where status='pending' and payload is not null`);
-    else console.warn(`[schema] พบคำขอรหัสสกุลเงินซ้ำที่ยังรออยู่: ${duplicate.code} (${duplicate.n} คำขอ) — ข้าม unique index เพื่อรักษาคำขอเดิม`);
-  } catch (e) { console.warn('[schema] สร้างดัชนีคำขอสกุลเงินไม่สำเร็จ:', e.message); }
+        and expires_at is not null and expires_at<=datetime('now')
+        and not exists (
+          select 1 from currencies c
+          where upper(c.code)=upper(contracts.code) and c.owner_id=contracts.user_id
+        )` },
+    { sql: `select upper(code) as code, count(*) as n from currencies
+      group by upper(code) having count(*)>1 limit 1` },
+    { sql: `select upper(code) as code, count(*) as n from contracts
+      where status='pending' and payload is not null
+      group by upper(code) having count(*)>1 limit 1` },
+  ]);
+  const statements = [];
+  if (!currencyDuplicates[0]) statements.push("create unique index if not exists ux_currencies_code_ci on currencies(upper(code))");
+  else console.warn(`[schema] พบ currency code ซ้ำเมื่อไม่สนตัวพิมพ์: ${currencyDuplicates[0].code} (${currencyDuplicates[0].n} แถว) — ข้าม unique index เพื่อรักษาข้อมูลเดิม`);
+  if (!pendingDuplicates[0]) statements.push(`create unique index if not exists ux_contract_pending_currency_code
+    on contracts(upper(code)) where status='pending' and payload is not null`);
+  else console.warn(`[schema] พบคำขอรหัสสกุลเงินซ้ำที่ยังรออยู่: ${pendingDuplicates[0].code} (${pendingDuplicates[0].n} คำขอ) — ข้าม unique index เพื่อรักษาคำขอเดิม`);
 
-  const guards = [
+  statements.push(
     `create trigger if not exists trg_contract_currency_code_guard
       before insert on contracts
       when new.status='pending' and new.payload is not null
@@ -767,7 +757,6 @@ async function ensureCurrencyCodeGuards() {
          or exists (select 1 from contracts k where k.status='pending' and k.payload is not null and upper(k.code)=upper(new.code))
        )
       begin select raise(abort, 'CURRENCY_CODE_ALREADY_RESERVED'); end`,
-    // Trigger สำรองทำงานแม้ฐานข้อมูลเก่ามีรหัสซ้ำจนสร้าง unique index ไม่ได้
     `create trigger if not exists trg_currency_code_unique_guard
       before insert on currencies
       when exists (select 1 from currencies c where upper(c.code)=upper(new.code))
@@ -794,37 +783,117 @@ async function ensureCurrencyCodeGuards() {
          where k.status='pending' and k.payload is not null and upper(k.code)=upper(new.code)
        )
       begin select raise(abort, 'CURRENCY_CODE_RESERVED_BY_PENDING_REQUEST'); end`,
-  ];
-  for (const sql of guards) {
-    try { await q(sql); }
-    catch (e) { console.warn('[schema] สร้างตัวป้องกันรหัสสกุลเงินไม่สำเร็จ:', e.message); }
+  );
+  await qBatch(statements);
+}
+
+async function readColumnMaps(tables) {
+  const names = [...new Set(tables)];
+  const results = await qBatch(names.map(table => `pragma table_info(${table})`));
+  return new Map(names.map((table, index) => [table, new Set((results[index] || []).map(column => column.name))]));
+}
+
+async function ensureAlterColumns() {
+  const migrations = ALTERS.map(sql => {
+    const match = sql.match(/^alter\s+table\s+([a-z_][a-z0-9_]*)\s+add\s+column\s+([a-z_][a-z0-9_]*)/i);
+    if (!match) throw new Error(`รูปแบบ migration ไม่ถูกต้อง: ${sql}`);
+    return { sql, table: match[1], column: match[2] };
+  });
+  const tables = [...new Set(migrations.map(item => item.table))];
+  let columns = await readColumnMaps(tables);
+  const missing = migrations.filter(item => !columns.get(item.table)?.has(item.column));
+  if (missing.length) {
+    try {
+      // D1 batch เป็น transaction เดียว ลดจำนวน HTTP round trips และไม่ปล่อยให้
+      // migration ครึ่งชุดสำเร็จโดยไม่ตั้งใจ
+      await qBatch(missing.map(item => item.sql));
+    } catch (migrationError) {
+      // รองรับการเริ่มบอทหลาย instance พร้อมกัน: อีก instance อาจเพิ่มคอลัมน์
+      // เดียวกันเสร็จระหว่างที่ instance นี้กำลังทำงาน จึงตรวจสถานะจริงก่อนตัดสิน
+      columns = await readColumnMaps(tables);
+      const stillMissing = missing.filter(item => !columns.get(item.table)?.has(item.column));
+      if (stillMissing.length) {
+        const details = stillMissing.map(item => `${item.table}.${item.column}`).join(", ");
+        throw new Error(`ติดตั้งคอลัมน์ฐานข้อมูลไม่สำเร็จ (${details}): ${migrationError.message}`, { cause: migrationError });
+      }
+    }
   }
+  columns = await readColumnMaps(tables);
+  const notInstalled = migrations.filter(item => !columns.get(item.table)?.has(item.column));
+  if (notInstalled.length) throw new Error(`คอลัมน์ฐานข้อมูลยังไม่ครบ: ${notInstalled.map(item => `${item.table}.${item.column}`).join(", ")}`);
+}
+
+async function verifyCriticalSchema() {
+  const required = {
+    currencies: ["code", "name", "country", "rate", "initial_rate", "owner_id", "kind"],
+    contracts: ["id", "user_id", "code", "version", "status", "payload", "expires_at", "signed_at", "created_at"],
+    rate_history: ["id", "code", "rate", "forecast", "reason"],
+    meta: ["k", "v"],
+    unions: ["code", "utype"],
+    union_members: ["union_code", "user_id", "country", "weight", "status"],
+    economies: ["treasury", "tax_year", "tariff_year", "export_year", "import_year"],
+    events: ["msg_id"],
+  };
+  const columns = await readColumnMaps(Object.keys(required));
+  const missing = [];
+  for (const [table, names] of Object.entries(required)) {
+    const actual = columns.get(table) || new Set();
+    for (const name of names) if (!actual.has(name)) missing.push(`${table}.${name}`);
+  }
+  if (missing.length) throw new Error(`ตรวจโครงสร้าง D1 ไม่ผ่าน ขาดคอลัมน์: ${missing.join(", ")}`);
+
+  const guardNames = [
+    "trg_contract_currency_code_guard",
+    "trg_currency_code_unique_guard",
+    "trg_currency_update_unique_guard",
+    "trg_currency_pending_code_guard",
+    "trg_currency_update_pending_code_guard",
+    "trg_events_msg_id_dedupe",
+  ];
+  const guards = await q(`select name from sqlite_master where type='trigger' and name in (${guardNames.map(() => "?").join(",")})`, guardNames);
+  const installed = new Set(guards.map(item => item.name));
+  const missingGuards = guardNames.filter(name => !installed.has(name));
+  if (missingGuards.length) throw new Error(`ติดตั้งตัวป้องกันรหัสสกุลเงินไม่ครบ: ${missingGuards.join(", ")}`);
 }
 
 export async function ensureSchema() {
-  // สร้างตารางก่อน จากนั้น migrate คอลัมน์เก่า แล้วจึงสร้าง index ที่อ้างถึงคอลัมน์นั้น
-  for (const s of SCHEMA) await q(s);
+  // สร้างตาราง/ดัชนีตามลำดับเดิมเป็นกลุ่ม ลดคำขอ HTTP จากหนึ่งครั้งต่อคำสั่ง
+  // ทุก statement ในชุดนี้เป็น CREATE ... IF NOT EXISTS จึงเรียกซ้ำได้อย่างปลอดภัย
+  const SCHEMA_BATCH_SIZE = 18;
+  for (let offset = 0; offset < SCHEMA.length; offset += SCHEMA_BATCH_SIZE) {
+    await qBatch(SCHEMA.slice(offset, offset + SCHEMA_BATCH_SIZE));
+  }
   await ensureSupportTicketColumns();
   await ensureStrategicShieldColumns();
-  await q("create unique index if not exists ix_support_ticket_active on support_tickets(guild_id,user_id,ticket_type) where status in ('creating','open')");
-  await q("create index if not exists ix_support_ticket_channel on support_tickets(channel_id)");
-  // ป้องกันคำสั่ง launch ซ้อนกันจากหลาย Interaction หรือหลาย instance ของบอท
-  await q("update strategic_operations set status='failed' where status='creating' and created_at<datetime('now','-10 minutes')");
-  await q(`update strategic_operations set status='failed' where status='creating'
-    and id not in (select max(id) from strategic_operations where status='creating' group by attacker_code)`);
-  await q("create unique index if not exists ix_strategy_one_creating_per_attacker on strategic_operations(attacker_code) where status='creating'");
+  await qBatch([
+    "create unique index if not exists ix_support_ticket_active on support_tickets(guild_id,user_id,ticket_type) where status in ('creating','open')",
+    "create index if not exists ix_support_ticket_channel on support_tickets(channel_id)",
+    "update strategic_operations set status='failed' where status='creating' and created_at<datetime('now','-10 minutes')",
+    `update strategic_operations set status='failed' where status='creating'
+      and id not in (select max(id) from strategic_operations where status='creating' group by attacker_code)`,
+    "create unique index if not exists ix_strategy_one_creating_per_attacker on strategic_operations(attacker_code) where status='creating'",
+  ]);
 
-  for (const a of ALTERS) { try { await q(a); } catch { /* มีคอลัมน์อยู่แล้ว */ } }
-  // Backfill สกุลเงินเดิมจากอัตราเริ่มต้นที่บันทึกไว้ใน rate_history; ถ้าไม่มีประวัติใช้ค่าปัจจุบัน
+  await ensureAlterColumns();
+  // Backfill ค่าเริ่มต้นต้องสำเร็จก่อนเปิดรับการสร้างสกุลเงิน เพราะ onContract ใช้คอลัมน์นี้
   await q(`update currencies set initial_rate = coalesce(
     (select rate from rate_history rh where rh.code=currencies.code order by rh.id asc limit 1),
     rate
-  ) where initial_rate is null or initial_rate <= 0`).catch(() => {});
-  await q("update contracts set created_at = coalesce(signed_at, datetime('now')) where created_at is null").catch(() => {});   // เติมค่าให้สัญญาเดิม
+  ) where initial_rate is null or initial_rate <= 0`);
+  await q("update contracts set created_at = coalesce(signed_at, datetime('now')) where created_at is null");
   await ensureCurrencyCodeGuards();
-  await q("create index if not exists ix_awb_group on awb_events(group_id)").catch(() => {});
-  if ((await q("select v from meta where k='schema_idx'").catch(() => []))[0]?.v !== "2.5.0") {
+  // บันทึกข้อความ Discord แบบ idempotent: ถ้า request timeout หลัง D1 commit แล้ว
+  // การส่ง batch เดิมซ้ำต้องไม่สร้าง event ซ้ำจาก msg_id เดิม
+  await q(`create trigger if not exists trg_events_msg_id_dedupe
+    before insert on events
+    when new.msg_id is not null and exists (select 1 from events e where e.msg_id=new.msg_id)
+    begin select raise(ignore); end`);
+  await verifyCriticalSchema();
+  await q("create index if not exists ix_awb_group on awb_events(group_id)").catch(e => console.warn("[schema] ข้าม ix_awb_group:", e.message));
+  const [indexVersion] = await q("select v from meta where k='schema_idx'");
+  if (indexVersion?.v !== "2.6.0") {
     await ensureIndexes();
-    await q("insert or replace into meta (k,v) values ('schema_idx','2.5.0')");
+    await q("insert or replace into meta (k,v) values ('schema_idx','2.6.0')");
   }
+  console.log("[schema] D1 schema, migrations, currency guards และตารางสำคัญพร้อมใช้งาน");
 }

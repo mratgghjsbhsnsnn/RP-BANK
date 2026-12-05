@@ -115,31 +115,48 @@ function noteMember(u, dn) {
   seen.set(u.id, sig);
   mbuf.push([u.id, u.username, dn || u.globalName || u.username, `<@${u.id}>`]);
 }
+let flushRunning = false;
 async function flush() {
+  if (!databaseReady || flushRunning) return;
+  flushRunning = true;
   const rs = buf.splice(0), ms = mbuf.splice(0), rr = rbuf.splice(0);
   try {
-    for (let k = 0; k < rs.length; k += 16) {
-      const part = rs.slice(k, k + 16);
-      await q(`insert into events (channel,author,content,author_id,msg_id,ref_id) values ${part.map(() => "(?,?,?,?,?,?)").join(",")}`, part.flat());
+    try {
+      for (let k = 0; k < rs.length; k += 16) {
+        const part = rs.slice(k, k + 16);
+        // trg_events_msg_id_dedupe ทำให้การส่งซ้ำหลัง timeout ไม่สร้างข้อความซ้ำ
+        await q(`insert or ignore into events (channel,author,content,author_id,msg_id,ref_id) values ${part.map(() => "(?,?,?,?,?,?)").join(",")}`, part.flat());
+      }
+    } catch (e) {
+      console.error("flush events:", e?.stack || e);
+      buf = rs.concat(buf).slice(-2000);
     }
-  } catch (e) { console.error("flush events:", e.message); buf = rs.concat(buf).slice(-2000); }
-  try {
-    for (let k = 0; k < ms.length; k += 25) {
-      const part = ms.slice(k, k + 25);
-      await q(`insert into members (user_id,username,display_name,mention) values ${part.map(() => "(?,?,?,?)").join(",")} on conflict(user_id) do update set username=excluded.username, display_name=excluded.display_name, updated_at=datetime('now')`, part.flat());
+    try {
+      for (let k = 0; k < ms.length; k += 25) {
+        const part = ms.slice(k, k + 25);
+        await q(`insert into members (user_id,username,display_name,mention) values ${part.map(() => "(?,?,?,?)").join(",")} on conflict(user_id) do update set username=excluded.username, display_name=excluded.display_name, updated_at=datetime('now')`, part.flat());
+      }
+    } catch (e) {
+      console.error("flush members:", e?.stack || e);
+      mbuf = ms.concat(mbuf).slice(-2000); // UPSERT ทำซ้ำได้อย่างปลอดภัย
     }
-  } catch (e) { console.error("flush members:", e.message); }
-  try {
-    let k = 0;
-    while (k < rr.length) {
-      const t = rr[k][0]; let j = k;
-      while (j < rr.length && rr[j][0] === t && j - k < 30) j++;
-      const part = rr.slice(k, j);
-      if (t === 1) await q(`insert or ignore into reactions (msg_id,user_id,emoji) values ${part.map(() => "(?,?,?)").join(",")}`, part.flatMap(x => x.slice(1)));
-      else await q(part.map(x => `delete from reactions where msg_id=${sq(x[1])} and user_id=${sq(x[2])} and emoji=${sq(x[3])};`).join("\n"));
-      k = j;
+    try {
+      let k = 0;
+      while (k < rr.length) {
+        const t = rr[k][0]; let j = k;
+        while (j < rr.length && rr[j][0] === t && j - k < 30) j++;
+        const part = rr.slice(k, j);
+        if (t === 1) await q(`insert or ignore into reactions (msg_id,user_id,emoji) values ${part.map(() => "(?,?,?)").join(",")}`, part.flatMap(x => x.slice(1)));
+        else await q(part.map(x => `delete from reactions where msg_id=${sq(x[1])} and user_id=${sq(x[2])} and emoji=${sq(x[3])};`).join("\n"));
+        k = j;
+      }
+    } catch (e) {
+      console.error("flush reactions:", e?.stack || e);
+      rbuf = rr.concat(rbuf).slice(-2000); // insert ignore/delete เป็น idempotent
     }
-  } catch (e) { console.error("flush reactions:", e.message); rbuf = rr.concat(rbuf).slice(-2000); }
+  } finally {
+    flushRunning = false;
+  }
 }
 setInterval(flush, 10000);
 
@@ -616,6 +633,16 @@ const row = (...b) => new ActionRowBuilder().addComponents(...b);
 const btn = (id, label, style) => new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style);
 
 // ================= สัญญารับรองอัตราแลกเปลี่ยน (ส่งทาง DM ต้องกดยอมรับเอง) =================
+function contractDbFailureHint(error) {
+  const details = `${error?.code || ""} ${error?.message || ""} ${typeof error?.details === "string" ? error.details : JSON.stringify(error?.details || "")}`;
+  if (/no such column|no such table|schema/i.test(details)) return "โครงสร้างฐานข้อมูลยังไม่ครบหรือยังไม่ได้อัปเดต";
+  if (/CURRENCY_CODE_ALREADY|CURRENCY_CODE_RESERVED/i.test(details)) return "รหัสสกุลเงินนี้ถูกใช้งานหรือถูกจองโดยคำขออื่นแล้ว";
+  if (/quota|limit|too many|D1_RATE_LIMIT/i.test(details)) return "ฐานข้อมูลใช้โควตาหรือจำนวนคำขอถึงขีดจำกัดชั่วคราว";
+  if (/D1_TIMEOUT|D1_NETWORK_ERROR|fetch failed|timed out/i.test(details)) return "การเชื่อมต่อฐานข้อมูลขัดข้องหรือใช้เวลาตอบกลับนานเกินไป";
+  if (/D1_AUTH_ERROR|D1 HTTP 401|D1 HTTP 403/i.test(details)) return "ระบบเชื่อมต่อฐานข้อมูลไม่ได้ โปรดให้ผู้ดูแลตรวจสอบสิทธิ์การเชื่อมต่อ";
+  return "ฐานข้อมูลไม่สามารถยืนยันการบันทึกได้ในขณะนี้";
+}
+
 async function onContract(i, act, id) {
   await i.deferUpdate();
   const [ct] = await q("select *, (expires_at is not null and expires_at < datetime('now')) as late from contracts where id=?", [id]);
@@ -663,52 +690,67 @@ async function onContract(i, act, id) {
           [code, payload.name, payload.country, Number(payload.usd), Number(payload.usd), ct.user_id, kind === "union" ? "union" : null]);
         [existing] = await q("select code,name,country,owner_id,kind,rate from currencies where upper(code)=? and owner_id=? limit 1", [code, ct.user_id]);
       } catch (insertError) {
-        console.error(`[contract] insert currency failed id=${id} code=${code} user=${ct.user_id} kind=${kind}:`, insertError?.stack || insertError);
-        // ตรวจซ้ำหลัง INSERT ล้มเหลว เพื่อแยกการชนรหัสจริงออกจากปัญหา D1/Schema/ข้อจำกัดอื่น
-        let raced = null, pendingOther = null;
+        const traceId = crypto.randomUUID().slice(0, 8);
+        console.error(`[contract:${traceId}] insert currency failed id=${id} code=${code} user=${ct.user_id} kind=${kind} code=${insertError?.code || "UNKNOWN"} outcomeUnknown=${!!insertError?.outcomeUnknown}:`, insertError?.stack || insertError);
+        // ตรวจสถานะจริงก่อนแสดงผล เพราะ network timeout อาจเกิดหลัง D1 commit สำเร็จแล้ว
+        let raced = null, pendingOther = null, verifyError = null;
         try { [raced] = await q("select code,name,country,owner_id,kind,rate from currencies where upper(code)=? limit 1", [code]); }
-        catch (lookupError) { console.error(`[contract] ตรวจทะเบียนหลัง INSERT ล้มเหลว code=${code}:`, lookupError?.message || lookupError); }
+        catch (lookupError) { verifyError = lookupError; console.error(`[contract:${traceId}] ตรวจทะเบียนหลัง INSERT ล้มเหลว:`, lookupError?.stack || lookupError); }
         if (raced) {
           if (!isSameCurrencyRegistration(raced, ct.user_id, kind, payload)) {
             await q("update contracts set status='failed' where id=? and status='pending'", [id]);
             return i.editReply({ content: currencyCodeConflictText(code, raced), embeds: [], components: [] });
           }
-          existing = raced; // การกดซ้ำ/หลาย instance อาจสร้างแถวสำเร็จไปแล้ว ให้ดำเนินการต่อแบบ idempotent
+          existing = raced; // INSERT สำเร็จไปแล้ว หรือมี instance อื่นทำรายการเดียวกันสำเร็จ
+        } else if (verifyError) {
+          return i.editReply({ content: `ยังตรวจสอบผลการบันทึก ${code} ไม่ได้ เนื่องจาก${contractDbFailureHint(verifyError)} คำขอยังคงอยู่และระบบไม่ได้สร้างรายการซ้ำโดยอัตโนมัติ รหัสตรวจสอบ ${traceId} กรุณาแจ้งผู้ดูแลระบบก่อนลองใหม่`, embeds: [], components: retryButtons });
         } else {
           try {
             [pendingOther] = await q(`select id,user_id from contracts
               where upper(code)=? and id<>? and status='pending' and payload is not null
                 and (expires_at is null or expires_at>datetime('now')) order by id limit 1`, [code, id]);
-          } catch (lookupError) { console.error(`[contract] ตรวจคำขอรหัสซ้ำ code=${code}:`, lookupError?.message || lookupError); }
+          } catch (lookupError) {
+            console.error(`[contract:${traceId}] ตรวจคำขอรหัสซ้ำล้มเหลว:`, lookupError?.stack || lookupError);
+            return i.editReply({ content: `ยังตรวจสอบสถานะคำขอ ${code} ไม่ได้ เนื่องจาก${contractDbFailureHint(lookupError)} คำขอยังคงอยู่ รหัสตรวจสอบ ${traceId} กรุณาแจ้งผู้ดูแลระบบ`, embeds: [], components: retryButtons });
+          }
           if (pendingOther) {
             await q("update contracts set status='failed' where id=? and status='pending'", [id]);
             return i.editReply({ content: `มีผู้ยื่นคำขอรหัส ${code} ไว้ก่อนแล้ว (คำขอที่ ${pendingOther.id}) กรุณายื่นคำขอใหม่ด้วยรหัสอื่น`, embeds: [], components: [] });
           }
-          // ห้ามแจ้งว่ารหัสซ้ำเมื่อยังไม่มีหลักฐานว่าซ้ำ และห้ามปิดสัญญาเพื่อให้ลองใหม่ได้
-          return i.editReply({ content: `ระบบยังเปิดใช้งาน ${code} ไม่สำเร็จ เนื่องจากฐานข้อมูลปฏิเสธการบันทึก แต่ตรวจไม่พบว่ามีผู้ใช้รหัสนี้แล้ว คำขอยังไม่ถูกยกเลิก กรุณากด “ยอมรับอีกครั้ง” หลังตรวจสอบ หรือแจ้งผู้ดูแลระบบหากเกิดซ้ำ`, embeds: [], components: retryButtons });
+          return i.editReply({ content: `ระบบยังเปิดใช้งาน ${code} ไม่สำเร็จ เนื่องจาก${contractDbFailureHint(insertError)} ยังไม่พบสกุลเงินที่บันทึกสำเร็จ คำขอยังคงอยู่และสามารถกู้คืนได้ รหัสตรวจสอบ ${traceId} กรุณาแจ้งผู้ดูแลระบบหากเกิดซ้ำ`, embeds: [], components: retryButtons });
         }
       }
     }
 
-    // ทำให้การยอมรับกู้คืนได้ หากการสร้างสกุลเงินสำเร็จแต่บันทึกประวัติ/ข้อมูลสหภาพสะดุดกลางทาง
+    // ทำประวัติเริ่มต้นและข้อมูลสหภาพใน D1 batch เดียว; ทั้งสองคำสั่งเป็น idempotent
+    // จึงกดซ้ำเพื่อกู้คืนได้ โดยไม่สร้างประวัติเริ่มต้นซ้ำหรือข้อมูลสหภาพซ้ำ
     try {
       const savedCode = existing?.code || code;
-      const [history] = await q("select id from rate_history where code=? order by id limit 1", [savedCode]);
-      if (!history) await q("insert into rate_history (code,rate,forecast,reason) values (?,?,?,?)",
-        [savedCode, Number(payload.usd), Number(payload.usd), "อัตราเริ่มต้นที่เจ้าของสกุลเงินกำหนด"]);
-      if (kind === "union") await q("insert or ignore into unions (code,utype) values (?,?)", [savedCode, payload.utype || "union"]);
+      const setup = [{
+        sql: `insert into rate_history (code,rate,forecast,reason)
+          select ?,?,?,? where not exists (select 1 from rate_history where code=?)`,
+        params: [savedCode, Number(payload.usd), Number(payload.usd), "อัตราเริ่มต้นที่เจ้าของสกุลเงินกำหนด", savedCode],
+      }];
+      if (kind === "union") setup.push({ sql: "insert or ignore into unions (code,utype) values (?,?)", params: [savedCode, payload.utype || "union"] });
+      await qBatch(setup);
     } catch (setupError) {
-      console.error(`[contract] complete currency setup failed id=${id} code=${code}:`, setupError?.stack || setupError);
-      return i.editReply({ content: `บันทึกทะเบียน ${code} แล้ว แต่ขั้นตอนเตรียมประวัติหรือข้อมูลสหภาพยังไม่ครบ คำขอยังเปิดอยู่ กรุณากด “ยอมรับอีกครั้ง” เพื่อให้ระบบทำต่อ`, embeds: [], components: retryButtons });
+      const traceId = crypto.randomUUID().slice(0, 8);
+      console.error(`[contract:${traceId}] complete currency setup failed id=${id} code=${code}:`, setupError?.stack || setupError);
+      return i.editReply({ content: `บันทึกทะเบียน ${code} แล้ว แต่ขั้นตอนเตรียมประวัติหรือข้อมูลสหภาพยังไม่ครบ เนื่องจาก${contractDbFailureHint(setupError)} คำขอยังคงอยู่และกู้คืนได้ รหัสตรวจสอบ ${traceId} กรุณากด “ยอมรับอีกครั้ง” หลังระบบพร้อม`, embeds: [], components: retryButtons });
     }
   } else {
     const [c] = await q("select code from currencies where upper(code)=? and owner_id=?", [code, ct.user_id]);
     if (!c) { await q("update contracts set status='terminated' where id=? and status='pending'", [id]); return i.editReply({ content: "ไม่พบสกุลเงินที่เกี่ยวข้องกับสัญญานี้", embeds: [], components: [] }); }
   }
 
-  await q("update contracts set status='accepted', signed_at=datetime('now') where id=? and status='pending'", [id]);
-  const [status] = await q("select status from contracts where id=?", [id]);
-  if (status?.status !== "accepted") {
+  // UPDATE แบบมีเงื่อนไขและ RETURNING ทำให้การยอมรับมีผู้ชนะเพียงหนึ่งคำขอ
+  // ป้องกันการกดซ้ำ/หลาย instance แล้วโพสต์ประกาศหรือเรียกงานต่อซ้ำหลายรอบ
+  const acceptedRows = await q("update contracts set status='accepted', signed_at=datetime('now') where id=? and status='pending' returning id", [id]);
+  if (!acceptedRows.length) {
+    const [status] = await q("select status from contracts where id=?", [id]);
+    if (status?.status === "accepted") {
+      return i.editReply({ content: "สัญญานี้ได้รับการยอมรับไปแล้ว ระบบบันทึกสถานะเรียบร้อย", embeds: [], components: [] });
+    }
     return i.editReply({ content: "บันทึกการยอมรับสัญญาไม่สำเร็จ กรุณากด “ยอมรับอีกครั้ง”", embeds: [], components: retryButtons });
   }
   await q("update contracts set status='superseded' where user_id=? and upper(code)=? and status='accepted' and id!=?", [ct.user_id, code, id]); // ฉบับเดิมสิ้นสุดเมื่อฉบับใหม่มีผล
@@ -809,30 +851,50 @@ let lastRun = 0;
 async function sendContract(uid, code, payload) {
   code = normalizeCurrencyCode(code);
   if (payload) {
-    // ปลดรหัสจากคำขอที่หมดอายุแล้วก่อนตรวจและจองใหม่ โดยเก็บกรณีที่สร้างสกุลเงินไว้แล้วแต่ยังทำขั้นตอนต่อไม่ครบ
-    await q(`update contracts set status='expired'
-      where status='pending' and payload is not null and expires_at is not null and expires_at<=datetime('now')
-        and not exists (select 1 from currencies c where upper(c.code)=upper(contracts.code) and c.owner_id=contracts.user_id)`);
-    const [existing] = await q("select code,name,country,owner_id,kind from currencies where upper(code)=? limit 1", [code]);
+    // เคลียร์คำขอหมดอายุและตรวจรหัสที่ใช้งาน/ถูกจองใน D1 batch เดียว
+    // ลด latency และลดช่วงเวลาที่คำขอซ้ำแทรกเข้ามาระหว่าง SELECT หลายรอบ
+    const [_, currencyRows, pendingRows] = await qBatch([
+      { sql: `update contracts set status='expired'
+        where status='pending' and payload is not null and expires_at is not null and expires_at<=datetime('now')
+          and not exists (select 1 from currencies c where upper(c.code)=upper(contracts.code) and c.owner_id=contracts.user_id)` },
+      { sql: "select code,name,country,owner_id,kind from currencies where upper(code)=? limit 1", params: [code] },
+      { sql: `select id from contracts where upper(code)=? and status='pending' and payload is not null
+        and (expires_at is null or expires_at>datetime('now')) order by id limit 1`, params: [code] },
+    ]);
+    const existing = currencyRows[0];
     if (existing) return { id: null, sent: false, msg: { content: currencyCodeConflictText(code, existing) } };
-    const [reserved] = await q(`select id from contracts where upper(code)=? and status='pending' and payload is not null
-      and (expires_at is null or expires_at>datetime('now')) order by id limit 1`, [code]);
+    const reserved = pendingRows[0];
     if (reserved) return { id: null, sent: false, msg: { content: `รหัส ${code} มีผู้ยื่นคำขอไว้แล้ว (คำขอที่ ${reserved.id}) กรุณาใช้รหัสอื่น` } };
   }
 
   let ct;
+  const payloadText = payload ? JSON.stringify(payload) : null;
   try {
     [ct] = await q("insert into contracts (user_id,code,version,status,payload,expires_at,signed_at,created_at) values (?,?,?,?,?,?,NULL,datetime('now')) returning id",
-      [uid, code, CONTRACT_VERSION, "pending", payload ? JSON.stringify(payload) : null, payload ? sqlTime(Date.now() + CONTRACT_HOURS * 3600e3) : null]);
+      [uid, code, CONTRACT_VERSION, "pending", payloadText, payload ? sqlTime(Date.now() + CONTRACT_HOURS * 3600e3) : null]);
   } catch (error) {
-    console.error(`[contract] create contract failed code=${code} user=${uid}:`, error?.stack || error);
+    const traceId = crypto.randomUUID().slice(0, 8);
+    console.error(`[contract:${traceId}] create contract failed code=${code} user=${uid} error=${error?.code || "UNKNOWN"} outcomeUnknown=${!!error?.outcomeUnknown}:`, error?.stack || error);
     if (payload) {
-      const [existing] = await q("select code,name,country,owner_id,kind from currencies where upper(code)=? limit 1", [code]).catch(() => []);
+      // ตรวจสถานะหลัง error ก่อนสร้างซ้ำ: timeout/connection drop อาจเกิดหลัง INSERT commit แล้ว
+      const [existing] = await q("select code,name,country,owner_id,kind from currencies where upper(code)=? limit 1", [code]);
       if (existing) return { id: null, sent: false, msg: { content: currencyCodeConflictText(code, existing) } };
-      const [reserved] = await q("select id from contracts where upper(code)=? and status='pending' and payload is not null and id is not null order by id limit 1", [code]).catch(() => []);
-      if (reserved) return { id: null, sent: false, msg: { content: `รหัส ${code} มีผู้ยื่นคำขอไว้แล้ว (คำขอที่ ${reserved.id}) กรุณาใช้รหัสอื่น` } };
+      const [reserved] = await q(`select id,user_id,payload from contracts
+        where upper(code)=? and status='pending' and payload is not null and id is not null
+        order by id limit 1`, [code]);
+      if (reserved) {
+        if (reserved.user_id === uid && reserved.payload === payloadText) {
+          ct = reserved; // รายการเดียวกันถูกบันทึกแล้ว: ใช้ ID เดิมส่ง DM ต่อ ไม่เปิดคำขอซ้ำ
+          console.warn(`[contract:${traceId}] พบคำขอที่บันทึกสำเร็จแล้ว id=${ct.id}; resume DM delivery`);
+        } else {
+          return { id: null, sent: false, msg: { content: `รหัส ${code} มีผู้ยื่นคำขอไว้แล้ว (คำขอที่ ${reserved.id}) กรุณาใช้รหัสอื่น` } };
+        }
+      } else {
+        throw error;
+      }
+    } else {
+      throw error;
     }
-    throw error;
   }
   if (!ct?.id) throw new Error(`D1 did not return the new contract id for ${code}`);
   const msgs = contractMod.contractMessages(ct.id, payload, code);
@@ -1197,7 +1259,30 @@ const watchedSources = async g => {
   return out;
 };
 ra.init({ replayRound, flush, sources: watchedSources, isAnalysisRunning: () => running, reconcile: () => admin.reconcileRates() });
-const G = fn => (...a) => (ra.isBusy() ? undefined : fn(...a));        // ตัวตั้งเวลาทุกระบบหยุดระหว่างวิเคราะห์ใหม่ทั้งระบบ
+let databaseReady = false;
+let databaseStartupError = null;
+const scheduledRunning = new WeakSet();
+const invokeScheduled = (fn, args) => {
+  if (scheduledRunning.has(fn)) return undefined; // รอบก่อนยังไม่จบ ไม่เปิดรอบซ้อนของงานเดียวกัน
+  scheduledRunning.add(fn);
+  const finish = () => scheduledRunning.delete(fn);
+  try {
+    const result = fn(...args);
+    if (result && typeof result.then === "function") {
+      return Promise.resolve(result)
+        .catch(error => console.error(`[scheduled:${fn.name || "anonymous"}]`, error?.stack || error))
+        .finally(finish);
+    }
+    finish();
+    return result;
+  } catch (error) {
+    finish();
+    console.error(`[scheduled:${fn.name || "anonymous"}]`, error?.stack || error);
+    return undefined;
+  }
+};
+const G = fn => (...a) => (!databaseReady || ra.isBusy() ? undefined : invokeScheduled(fn, a)); // timer รอ D1 พร้อม ห้ามรอบซ้อน และหยุดระหว่างวิเคราะห์ใหม่
+const G_ALWAYS = fn => (...a) => (!databaseReady ? undefined : invokeScheduled(fn, a)); // งานควบคุม reanalysis ต้องเดินต่อแม้ระบบอื่นถูกล็อก
 
 // คู่มือการใช้งานระบบ (ใช้ทั้ง /help และช่องอัตโนมัติหัวข้อ guide)
 const buildHelpEmbed = (includeAdmin = false) => new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
@@ -1243,6 +1328,8 @@ async function handleGuildLeave(guild) {
 }
 bot.once(Events.ClientReady, async () => {
   logger.start();
+  databaseReady = false;
+  databaseStartupError = null;
   try {            // ผู้สร้าง/เจ้าของ/ทีมของแอปบอทถือเป็นผู้ดูแลอัตโนมัติ (ไม่ต้องตั้งค่า)
     const app = await bot.application.fetch(), o = app.owner;
     addBotOwners(o?.members ? [...o.members.values()].map(m => m.user?.id || m.id).concat([o.ownerId]) : [o?.id]);
@@ -1250,7 +1337,14 @@ bot.once(Events.ClientReady, async () => {
   } catch (e) { console.error("[perms] ดึงเจ้าของแอปไม่สำเร็จ:", e.message); }
   try {
     await ensureSchema();
-  } catch (e) { console.error("สร้างตาราง/ตรวจฐานข้อมูลไม่สำเร็จ:", e.message); }
+    databaseReady = true;
+    console.log("[startup] ฐานข้อมูลผ่านการตรวจสอบ เปิดรับคำสั่งแล้ว");
+  } catch (e) {
+    databaseStartupError = e;
+    databaseReady = false;
+    console.error("[startup] ฐานข้อมูลยังไม่พร้อม จึงระงับคำสั่งและงานอัตโนมัติ:", e?.stack || e?.message || e);
+    return; // ห้ามปล่อยให้คำสั่งทำงานกับ schema ที่ migrate ไม่ครบ
+  }
   try {
     if (!E.GUILD_ID) throw new Error("ไม่ได้กำหนด GUILD_ID ซึ่งเป็นเซิร์ฟเวอร์หลักของระบบ");
     const json = COMMANDS_WITH_VISIBILITY.map(c => localizeCommandJSON(c.toJSON()));
@@ -1313,7 +1407,10 @@ bot.on(Events.GuildAvailable, g => {
   if (guildRegistryReady) handleGuildJoin(g);
   else pendingGuildEvents.push({ type: "join", guild: g });
 });
-bot.on(Events.ChannelDelete, ch => { q("delete from watch_channels where id=?", [ch.id]).then(loadWatch).catch(() => {}); });
+bot.on(Events.ChannelDelete, ch => {
+  if (!databaseReady) return;
+  q("delete from watch_channels where id=?", [ch.id]).then(loadWatch).catch(e => console.warn("[watch] ลบห้องจากรายการติดตามไม่สำเร็จ:", e.message));
+});
 
 const tracked = new Map();
 async function isTracked(id) {
@@ -1323,25 +1420,29 @@ async function isTracked(id) {
   return ok;
 }
 bot.on(Events.MessageCreate, async m => {
-  if (m.guildId !== E.GUILD_ID || m.author.id === bot.user.id) return;
-  const policy = await serverAccess.getGuildPolicy(m.guildId);
-  if (policy.blocked || policy.error) return;
-  ra.onMessage(m);                                                    // ระหว่างล็อกการพิมพ์: ใส่ยศ NoText ให้ผู้ที่ยังไม่มีทันที (ทุกห้อง)
-  if (m.author.bot && E.READ_BOTS !== "true") return;
-  const text = m.cleanContent?.trim();
-  if (!text || !isWatched(m)) return;
-  const th = m.channel.isThread();
-  if (tracked.size > 5000) tracked.clear();
-  tracked.set(m.id, true);
-  noteMember(m.author, m.member?.displayName);
-  treasury.onRpMessage(m).catch(() => {});                             // โรลที่ใช้เงินของรัฐ: หักเงินคลังอัตโนมัติทันที
-  buf.push([(th ? m.channel.parent?.name : m.channel.name) || "?", m.member?.displayName || m.author.username,
-    text.slice(0, 1000), m.author.id, m.id, m.reference?.messageId || null]);
+  if (!databaseReady || m.guildId !== E.GUILD_ID || m.author.id === bot.user.id) return;
+  try {
+    const policy = await serverAccess.getGuildPolicy(m.guildId);
+    if (policy.blocked || policy.error) return;
+    ra.onMessage(m);                                                    // ระหว่างล็อกการพิมพ์: ใส่ยศ NoText ให้ผู้ที่ยังไม่มีทันที (ทุกห้อง)
+    if (m.author.bot && E.READ_BOTS !== "true") return;
+    const text = m.cleanContent?.trim();
+    if (!text || !isWatched(m)) return;
+    const th = m.channel.isThread();
+    if (tracked.size > 5000) tracked.clear();
+    tracked.set(m.id, true);
+    noteMember(m.author, m.member?.displayName);
+    treasury.onRpMessage(m).catch(e => console.error("[treasury] ประมวลผลข้อความโรลไม่สำเร็จ:", e?.stack || e));
+    buf.push([(th ? m.channel.parent?.name : m.channel.name) || "?", m.member?.displayName || m.author.username,
+      text.slice(0, 1000), m.author.id, m.id, m.reference?.messageId || null]);
+  } catch (e) {
+    console.error("[message-create] ประมวลผลข้อความไม่สำเร็จ:", e?.stack || e);
+  }
 });
 for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRemove, -1]]) {
   bot.on(ev, async (r, u) => {
     try {
-      if (u.bot || r.message.guildId !== E.GUILD_ID) return;
+      if (!databaseReady || u.bot || r.message.guildId !== E.GUILD_ID) return;
       const policy = await serverAccess.getGuildPolicy(r.message.guildId);
       if (policy.blocked || policy.error || !(await isTracked(r.message.id))) return;
       rbuf.push([t, r.message.id, u.id, r.emoji.name || r.emoji.id]);
@@ -1358,7 +1459,7 @@ bot.on(Events.InteractionCreate, async i => {
     // Autocomplete ไม่มี deferReply ตามข้อกำหนด Discord: ทำเฉพาะเซิร์ฟเวอร์หลัก
     // และไม่เรียก D1 gate เพราะไม่มี side effect; คำสั่งจริงยังผ่าน gate ด้านล่างเสมอ
     if (i.isAutocomplete?.()) {
-      if (i.guildId !== E.GUILD_ID) return await i.respond([]).catch(() => {});
+      if (!databaseReady || i.guildId !== E.GUILD_ID) return await i.respond([]).catch(() => {});
       if (ra.isBusy()) return await i.respond([]).catch(() => {});
       if (i.commandName === "region") await region.autocomplete(i); else await acHandler(i);
       return;
@@ -1374,6 +1475,14 @@ bot.on(Events.InteractionCreate, async i => {
       const privateReply = EPH.has(i.commandName) || deniedAdmin || ra.isBusy() || (i.commandName === "union" && union.isEph(i));
       await i.deferReply(privateReply ? eph : {});
       ackElapsedMs = Date.now() - interactionStartedAt;
+    }
+
+    // ป้องกันคำสั่ง/ปุ่มที่ค้างอยู่ใน Discord จากการเข้าถึงตารางระหว่าง migration
+    if (!databaseReady) {
+      const trace = databaseStartupError?.code || "DB_STARTUP_NOT_READY";
+      const payload = { content: `ระบบฐานข้อมูลยังไม่พร้อม จึงยังดำเนินการนี้ไม่ได้ (รหัส: ${trace}) กรุณาแจ้งผู้ดูแลระบบ`, allowedMentions: { parse: [] } };
+      if (i.deferred || i.replied) return await i.editReply(payload).catch(() => {});
+      return await i.reply({ ...payload, ...eph }).catch(() => {});
     }
 
     // ด่านกลาง: ทุกคำสั่ง ปุ่ม และเมนูในเซิร์ฟเวอร์ที่บล็อก/ไม่รองรับจะถูกปฏิเสธก่อนเข้าระบบย่อย
@@ -1444,8 +1553,8 @@ setTimeout(G(() => economy.tick()), 120000);
 setTimeout(G(() => treasury.tick()), 240000);                                   // ตามให้ทันถ้าบอทปิดอยู่ (ไม่ซ้ำภายในวันเดียวกัน)                                  // ตามให้ทันถ้าบอทปิดอยู่ตอนเที่ยงคืน (ไม่ซ้ำภายในวันเดียวกัน)
 setInterval(G(region.tick), 3 * 3600e3);
 setInterval(G(contractMod.tick), 6 * 3600e3);
-setInterval(ra.tick, 60e3);                                                  // วิเคราะห์ใหม่ทั้งระบบ: ประกาศ/เริ่ม/หยุดพัก/ทำต่อ (ทำงานแม้ระบบอื่นหยุดอยู่)
-setTimeout(ra.tick, 20000);
+setInterval(G_ALWAYS(ra.tick), 60e3);                                       // วิเคราะห์ใหม่ทั้งระบบ: ประกาศ/เริ่ม/หยุดพัก/ทำต่อ (เดินต่อได้แม้ระบบอื่นหยุดอยู่)
+setTimeout(G_ALWAYS(ra.tick), 20000);
 setInterval(G(coop.tick), 10 * 60e3);                                       // หมดอายุ/เตือนข้อเสนอความร่วมมือ
 setInterval(G(worldbank.tick), 30 * 60e3);                                    // ธนาคารโลกทบทวนพื้นฐานเศรษฐกิจทุก 6-8 วัน
 setTimeout(G(worldbank.tick), 5 * 60e3);
@@ -1453,7 +1562,10 @@ setInterval(G(drift.tick), drift.DRIFT_MIN * 60e3);                          // 
 setTimeout(G(drift.tick), 3 * 60e3);                                         // ทยอยปรับค่าเงินตามเฟสทุกนาที
 setInterval(G(recheck.monthlyTick), 5 * 60e3);                         // ประเมินสมดุลทุกเดือน ส่งข้อเสนอส่วนตัวให้ Admin ยืนยัน
 setTimeout(G(recheck.monthlyTick), 60e3);                                    // ตรวจรอบเดือนเมื่อบอตเริ่มทำงาน
-phases.onApplied(async () => { feed.refreshBoard(); await admin.checkAlerts().catch(() => {}); });
+phases.onApplied(async () => {
+  try { await feed.refreshBoard(); } catch (e) { console.warn("[phases] รีเฟรชกระดานไม่สำเร็จ:", e.message); }
+  try { await admin.checkAlerts(); } catch (e) { console.warn("[phases] ตรวจการแจ้งเตือนไม่สำเร็จ:", e.message); }
+});
 setInterval(G(gold.tickGold), 30 * 60e3);
 setTimeout(G(gold.tickGold), 120000);
 // v5.0 ตลาดการค้าโลก: หมดอายุรายการ/ดีล ประกาศรายวัน และแจ้งเตือนโปรโมชั่นลงช่องอัตโนมัติ
@@ -1464,7 +1576,17 @@ setInterval(G(featc.tick), 6 * 3600e3);
 setTimeout(G(featc.autoRollout), 240000);
 setInterval(G(bw.tick), 15 * 60e3);                                   // v5.2 ฟองสบู่ลับ + แผนลดค่าเงินลับ (ทุก 15 นาที)
 setTimeout(G(bw.tick), 300000);
-http.createServer((_, res) => res.end("ok")).listen(E.PORT || 3000);
+http.createServer((req, res) => {
+  if (String(req.url || "").split("?", 1)[0] === "/ready") {
+    const ready = databaseReady && bot.isReady();
+    res.statusCode = ready ? 200 : 503;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end(JSON.stringify({ ready, databaseReady, discordReady: bot.isReady() }));
+    return;
+  }
+  res.statusCode = 200;
+  res.end("ok");
+}).listen(E.PORT || 3000);
 process.on("unhandledRejection", e => console.error(e));
 process.on("SIGTERM", async () => { await flush().catch(() => {}); process.exit(0); });
 bot.login(E.DISCORD_TOKEN);

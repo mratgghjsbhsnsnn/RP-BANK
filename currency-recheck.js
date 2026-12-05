@@ -35,7 +35,18 @@ async function ensureTable() {
     payload text,
     created_at text default (datetime('now')),
     unique (code, month))`);
-  await q("alter table currency_recheck add column payload text").catch(() => {});   // ฐานข้อมูลจากรุ่น 2.7.0 เดิมยังไม่มีคอลัมน์นี้
+  const columns = await q("pragma table_info(currency_recheck)");
+  if (!columns.some(column => column.name === "payload")) {
+    try {
+      await q("alter table currency_recheck add column payload text");
+    } catch (error) {
+      // รองรับหลาย instance migrate พร้อมกัน แต่ไม่กลบ error อื่น เช่น ตาราง/สิทธิ์ผิด
+      const refreshed = await q("pragma table_info(currency_recheck)");
+      if (!refreshed.some(column => column.name === "payload")) {
+        throw new Error(`ติดตั้ง currency_recheck.payload ไม่สำเร็จ: ${error.message}`, { cause: error });
+      }
+    }
+  }
   ready = true;
 }
 

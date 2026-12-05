@@ -1,6 +1,8 @@
 // ตัวช่วยที่ใช้ร่วมกันระหว่าง index.js และโมดูลอื่น (ฐานข้อมูล D1 กราฟ AI และการคำนวณอัตรา)
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, PermissionFlagsBits, ChannelType } from "discord.js";
 import { RULES } from "./rules.js";
+import { adjustPositiveAppreciation } from "./fx-adjustment.js";
+import { isReadOnlyD1, makeD1Error } from "./d1-utils.js";
 
 export const ctx = { bot: null };   // index.js กำหนดค่า ctx.bot เมื่อสร้างบอทแล้ว
 
@@ -96,42 +98,122 @@ const liteMode = () => { d1Roll(); return d1.limited || d1.writes >= D1_WRITE_LI
 const d1Report = () => { d1Roll(); return { ...d1, limitW: D1_WRITE_LIMIT, limitR: D1_READ_LIMIT, lite: liteMode(), top: [...d1.by].map(([k, v]) => ({ k, ...v })).sort((a, b) => (b.r + b.w * 50) - (a.r + a.w * 50)).slice(0, 12) }; };
 
 const D1_REQUEST_TIMEOUT_MS = Math.max(3000, Math.min(20000, Number(E.D1_REQUEST_TIMEOUT_MS) || 10000));
-async function q(sql, params = [], attempt = 0) {
+const D1_API_URL = `https://api.cloudflare.com/client/v4/accounts/${E.CF_ACCOUNT}/d1/database/${E.CF_DB}/query`;
+const d1Delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const d1SqlLabel = sql => String(sql || "").trim().replace(/\s+/g, " ").slice(0, 90);
+
+async function d1Request(body, sqlLabel, { readOnly = false, attempt = 0 } = {}) {
   const startedAt = Date.now();
-  let j;
+  let response;
   try {
-    const r = await fetch(
-      `https://api.cloudflare.com/client/v4/accounts/${E.CF_ACCOUNT}/d1/database/${E.CF_DB}/query`,
-      { method: "POST",
-        headers: { Authorization: `Bearer ${E.CF_TOKEN}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ sql, params }),
-        signal: AbortSignal.timeout(D1_REQUEST_TIMEOUT_MS) });
-    if ((r.status === 429 || r.status >= 500) && attempt < 1) { await new Promise(res => setTimeout(res, 500)); return q(sql, params, attempt + 1); }
-    j = await r.json();
-  } catch (e) {
-    // Timeout ไม่ retry เพราะจะทำให้คำสั่งผู้ใช้รอซ้ำเป็นเวลานานโดยไม่ช่วยให้ผลลัพธ์ดีขึ้น
-    if (e?.name !== "TimeoutError" && e?.name !== "AbortError" && attempt < 1) {
-      await new Promise(res => setTimeout(res, 350));
-      return q(sql, params, attempt + 1);
+    response = await fetch(D1_API_URL, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${E.CF_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(D1_REQUEST_TIMEOUT_MS),
+    });
+  } catch (cause) {
+    const timeout = cause?.name === "TimeoutError" || cause?.name === "AbortError";
+    // A write may have committed even when the client lost its connection.
+    // Never replay it automatically: inspect/reconcile the state instead.
+    if (readOnly && !timeout && attempt < 1) {
+      await d1Delay(350);
+      return d1Request(body, sqlLabel, { readOnly, attempt: attempt + 1 });
     }
     d1.errors++;
     const elapsed = Date.now() - startedAt;
-    if (elapsed >= 1500) console.warn(`[D1 slow/error] ${elapsed}ms ${String(sql).trim().replace(/\s+/g, " ").slice(0, 90)}`);
-    if (e?.name === "TimeoutError" || e?.name === "AbortError") throw new Error(`D1 request timed out after ${D1_REQUEST_TIMEOUT_MS}ms`);
-    throw e;
+    console.error(`[D1 transport error] ${elapsed}ms ${sqlLabel} | ${cause?.message || cause}`);
+    throw makeD1Error(
+      timeout ? `D1 request timed out after ${D1_REQUEST_TIMEOUT_MS}ms` : `D1 network request failed: ${cause?.message || "connection error"}`,
+      { code: timeout ? "D1_TIMEOUT" : "D1_NETWORK_ERROR", outcomeUnknown: !readOnly, cause },
+    );
   }
-  if (!j.success) {
+
+  let payload;
+  try {
+    payload = await response.json();
+  } catch (cause) {
     d1.errors++;
-    const elapsed = Date.now() - startedAt;
-    if (elapsed >= 1500) console.warn(`[D1 slow/error] ${elapsed}ms ${String(sql).trim().replace(/\s+/g, " ").slice(0, 90)}`);
-    const msg = JSON.stringify(j.errors);
-    if (/exceed|limit|quota|too many/i.test(msg)) d1.limited = true;        // โควตา D1 เต็มจริง: เข้าโหมดประหยัดทันที
-    throw new Error("D1: " + msg);
+    const unknown = !readOnly && response.status >= 500;
+    throw makeD1Error("D1 returned an unreadable response", {
+      code: "D1_INVALID_RESPONSE", httpStatus: response.status, outcomeUnknown: unknown, cause,
+    });
   }
-  d1Note(sql, (j.result || []).map(x => x.meta));
+
+  if (!response.ok) {
+    const details = JSON.stringify(payload?.errors || payload || {}).slice(0, 1200);
+    if (readOnly && (response.status === 429 || response.status >= 500) && attempt < 1) {
+      await d1Delay(500);
+      return d1Request(body, sqlLabel, { readOnly, attempt: attempt + 1 });
+    }
+    d1.errors++;
+    if (/exceed|limit|quota|too many/i.test(details)) d1.limited = true;
+    const code = response.status === 401 || response.status === 403 ? "D1_AUTH_ERROR"
+      : response.status === 429 ? "D1_RATE_LIMIT" : "D1_HTTP_ERROR";
+    const elapsed = Date.now() - startedAt;
+    console.error(`[D1 HTTP error] ${response.status} ${elapsed}ms ${sqlLabel} | ${details}`);
+    throw makeD1Error(`D1 HTTP ${response.status}: ${details}`, {
+      code, httpStatus: response.status, details, outcomeUnknown: !readOnly && response.status >= 500,
+    });
+  }
+
+  if (!payload?.success) {
+    d1.errors++;
+    const details = JSON.stringify(payload?.errors || payload || {}).slice(0, 1200);
+    if (/exceed|limit|quota|too many/i.test(details)) d1.limited = true;
+    const elapsed = Date.now() - startedAt;
+    console.error(`[D1 query error] ${elapsed}ms ${sqlLabel} | ${details}`);
+    throw makeD1Error(`D1 query failed: ${details}`, { code: "D1_QUERY_ERROR", details });
+  }
+  return payload;
+}
+
+async function q(sql, params = []) {
+  const readOnly = isReadOnlyD1(sql);
+  const startedAt = Date.now();
+  const payload = await d1Request({ sql, params }, d1SqlLabel(sql), { readOnly });
+  const result = payload.result || [];
+  d1Note(sql, result.map(item => item?.meta));
   const elapsed = Date.now() - startedAt;
-  if (elapsed >= 1500) console.warn(`[D1 slow] ${elapsed}ms ${String(sql).trim().replace(/\s+/g, " ").slice(0, 90)}`);
-  return j.result[0]?.results || [];
+  if (elapsed >= 1500) console.warn(`[D1 slow] ${elapsed}ms ${d1SqlLabel(sql)}`);
+  return result[0]?.results || [];
+}
+
+// ส่งหลายคำสั่งใน HTTP request เดียว D1 รัน batch ตามลำดับภายใน transaction;
+// เหมาะกับงานติดตั้ง schema/migration ที่ต้องลด round trips และรักษาความสอดคล้อง
+// ห้าม retry batch อัตโนมัติ เพราะ batch อาจเขียนสำเร็จแล้วแม้ client จะไม่ได้รับคำตอบ
+export async function qBatch(queries) {
+  if (!Array.isArray(queries) || !queries.length) return [];
+  const batch = queries.map((item, index) => {
+    const sql = typeof item === "string" ? item : item?.sql;
+    const params = typeof item === "string" ? [] : (item?.params ?? []);
+    if (typeof sql !== "string" || !sql.trim() || !Array.isArray(params)) {
+      throw new TypeError(`qBatch item ${index} must contain sql and an optional params array`);
+    }
+    return { sql, params };
+  });
+  const startedAt = Date.now();
+  const label = `BATCH(${batch.length}) ${d1SqlLabel(batch[0].sql)}`;
+  const payload = await d1Request({ batch }, label, { readOnly: false });
+  if (!Array.isArray(payload.result) || payload.result.length !== batch.length) {
+    d1.errors++;
+    throw makeD1Error(`D1 batch returned ${payload.result?.length ?? "no"} results for ${batch.length} statements`, {
+      code: "D1_BATCH_RESULT_MISMATCH", outcomeUnknown: true,
+    });
+  }
+  for (let index = 0; index < batch.length; index++) {
+    const result = payload.result[index];
+    if (result?.success === false) {
+      d1.errors++;
+      throw makeD1Error(`D1 batch statement ${index + 1} failed: ${JSON.stringify(result.errors || {}).slice(0, 1000)}`, {
+        code: "D1_BATCH_QUERY_ERROR", details: result.errors, outcomeUnknown: false,
+      });
+    }
+    d1Note(batch[index].sql, [result?.meta]);
+  }
+  const elapsed = Date.now() - startedAt;
+  if (elapsed >= 1500) console.warn(`[D1 slow batch] ${elapsed}ms statements=${batch.length}`);
+  return payload.result.map(item => item?.results || []);
 }
 // meta อ่านบ่อยมาก (ช่องประกาศ สวิตช์ระบบ ตั้งค่าแจ้งเตือนรายคน) จึงแคชในหน่วยความจำสั้นๆ และอัปเดตทันทีเมื่อเขียน
 const metaCache = new Map(), META_TTL = Number(E.META_CACHE_MS) || 20000;
@@ -546,7 +628,10 @@ J. Red team: เหตุใดผลอาจน้อยกว่า กลั
 - คำกล่าวอ้างของเจ้าของประเทศเป็นข้อมูลตั้งต้น ไม่ใช่หลักฐานอิสระ ต้องมีการดำเนินงาน รายได้ ปริมาณผลิต การส่งมอบ ธุรกรรม หรือข้อมูลตรวจสอบได้
 - สถานะ done ไม่ได้แปลว่าผลต่อ FX เกิดเต็มทันที ต้องประเมินรายได้สุทธิในสกุลต่างประเทศและเวลารับเงินจริง
 - หนี้ต่ำ เครดิตดี หรือประกาศตั้งกองทุน ไม่ได้พิสูจน์เงินทุนไหลเข้าหรือทุนสำรองเพิ่ม หากไม่มีตัวเลขและแหล่งเงิน
-- ราคาต่อหน่วยของสกุลเงินสูงไม่ใช่หลักฐาน overvaluation; ใช้แนวโน้มเทียบปัจจัยพื้นฐาน ไม่ใช้ nominal unit price
+- ห้ามสรุปว่าสกุลเงินมีพื้นฐานดีเพียงเพราะราคาต่อหน่วยสูง และห้ามใช้ nominal unit price เป็นหลักฐาน overvaluation
+- อย่างไรก็ตาม เมื่อกำหนดขนาดการแข็งค่าเชิงบวก ให้คำนึงถึงระดับราคาต่อหน่วยประกอบ: สกุลเงินที่มีราคาต่อหน่วยสูงอยู่แล้วควรได้เปอร์เซ็นต์แข็งค่าเพิ่มอย่างระมัดระวังกว่า ส่วนสกุลเงินราคาต่อหน่วยต่ำอาจมีพื้นที่ให้แข็งค่าเป็นเปอร์เซ็นต์มากกว่าเล็กน้อย แต่ต้องมีเหตุการณ์และหลักฐานรองรับ
+- ใช้ข้อมูลเศรษฐกิจที่แนบมา (GDP การเติบโต เงินเฟ้อ ว่างงาน เสถียรภาพ ดอกเบี้ย ภาษี รายจ่าย ทุนสำรอง หนี้ และอันดับเครดิต) ประกอบการชั่งน้ำหนัก ห้ามแต่งข้อมูลที่ไม่มี พื้นฐานดีเพิ่มน้ำหนักผลบวกได้จำกัด ส่วนเงินเฟ้อหรือหนี้สูง เสถียรภาพต่ำ และทุนสำรองอ่อนแอต้องลดน้ำหนัก
+- การปรับตามราคาต่อหน่วยและพื้นฐานเศรษฐกิจเป็นเพียงตัวคูณจำกัดของผลบวก ไม่ใช่เหตุให้ค่าเงินขึ้นเอง และไม่ใช้เพิ่มขนาดการอ่อนค่า
 - แยก correlation ออกจาก causation; ห้ามนับข่าวเดิมหรือผลที่สะท้อนในรอบก่อนซ้ำ
 - ห้ามใช้ความรุนแรงของถ้อยคำเป็นตัวแทนขนาดเศรษฐกิจ
 - หากไม่มีข้อมูลเศรษฐกิจประเทศ ให้ลด confidence และห้ามสร้างตัวเลข GDP/ทุนสำรอง/เงินทุนขึ้นเอง
@@ -751,6 +836,12 @@ function decide(c, x, issues) {
     if (sev === "collapse") ch = Math.max(ch, -VALUATION_MAX);
   }
   if (ch > 0 && c.pressureU > 0) { const f = 1 - Math.min(DAMP_MAX, c.pressureU / 80); ch *= f; calc.damp = +f.toFixed(2); }
+
+  if (ch > 0 && !zero) {
+    const adjusted = adjustPositiveAppreciation(ch, c);
+    ch = adjusted.change;
+    calc.appreciation_adjustment = adjusted.audit;
+  }
   return { ch: +ch.toFixed(3), zero, sev, conf: +conf.toFixed(2), owner: ownerOnly, reason: String(x.reason || "").slice(0, 700), factors, calc };
 }
 
