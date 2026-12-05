@@ -2,11 +2,9 @@
 // Currency codes are a single global namespace (RP, unions, real currencies and gold).
 import { GATED } from "./contract.js";
 
-// A union is an onboarding path: users who own an RP currency but have not signed
-// the current terms must still be able to submit /union create and receive the
-// contract. Without this exception, the central gate prevents the action needed
-// to start the union flow. Member registration continues to enforce signatures
-// in union.js, and all other gated commands stay protected.
+// Union creation is onboarding: it must be reachable so the creator can receive and
+// accept the contract that activates the currency. Membership and other interactions
+// still enforce the signed-contract requirement in union.js.
 GATED.delete("union");
 
 export const normalizeCurrencyCode = value => String(value ?? "").trim().toUpperCase();
