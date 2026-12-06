@@ -435,8 +435,9 @@ async function runCycle(day, { force = false, quiet = false, catchUp = false } =
 async function notifyAndReport(results, day) {
   const lines = [];
   for (const { e, r, cur } of results) {
+    try {
     const owner = (await q("select owner_id,country from currencies where code=?", [e.code]))[0];
-    const flags = (() => { try { return JSON.parse(e.flags || "{}"); } catch { return {}; } })();
+    const flags = (() => { try { const f = JSON.parse(e.flags || "{}"); return f && typeof f === "object" && !Array.isArray(f) ? f : {}; } catch { return {}; } })();   // flags เป็น "null"/ตัวเลข/อาร์เรย์ได้ ห้ามทำให้ไล่แจ้งเตือนล้ม
     const may = key => (r.e.ticks - (flags[key] ?? -99)) >= 7 ? (flags[key] = r.e.ticks, true) : false;
     const msgs = [];
     if (r.e.rating !== e.rating) { const up = RATINGS.indexOf(r.e.rating) < RATINGS.indexOf(e.rating); msgs.push(`เครดิตเรตติ้ง${up ? "ปรับขึ้น" : "ถูกปรับลด"}จาก ${e.rating} เป็น **${r.e.rating}**`); lines.push(`${e.code}: เรตติ้ง ${e.rating} → ${r.e.rating}`); }
@@ -447,7 +448,7 @@ async function notifyAndReport(results, day) {
     if (msgs.length) {
       await q("update economies set flags=? where code=?", [JSON.stringify(flags), e.code]).catch(() => {});
       if (owner?.owner_id) await dm(owner.owner_id, { embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`แจ้งเตือนเศรษฐกิจ ${e.code}`).setDescription(msgs.join("\n")).setFooter(foot())] }).catch(() => {});
-    }
+    }    } catch (err) { console.error(`economy.notify ${e.code}:`, err?.message || err); }
   }
   const rs = results.map(x => ({ code: x.e.code, g: x.r.e.growth, i: x.r.e.infl, gdp: x.r.e.gdp, debt: 0 }));
   if (!rs.length) return;

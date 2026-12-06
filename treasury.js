@@ -361,15 +361,30 @@ export async function summaryEmbeds() {
     return { code: e.code, rating: e.rating, treasury: e.treasury, gdp: e.gdp, debt: d,
       revenue, spending: fiscal.spendAnnual, balance, tax: fiscal.taxAnnual };
   });
-  const lines = rows.map(r =>
-    `**${r.code}** ${r.rating} · คลังสุทธิ ${usd(r.treasury)} · รายรับ ${usd(r.revenue)}/ปี · รายจ่าย ${usd(r.spending)}/ปี · ดุล ${sg(r.balance / Math.max(1, r.gdp) * 100)}% GDP · หนี้ ${f1(r.debt / Math.max(1, r.gdp) * 100)}%`);
+  // ตารางตัวอักษรกว้างคงที่ (ASCII ล้วน) อ่านบนมือถือได้ง่ายกว่าข้อความยาวคั่นด้วย ·
+  const padR = (v, w) => String(v).padEnd(w), padL = (v, w) => String(v).padStart(w);
+  const pct = r => sg(r.balance / Math.max(1, r.gdp) * 100) + "%";
+  const mark = r => r.revenue < Number(r.gdp || 0) * 0.005 ? "?" : (Number(r.treasury || 0) <= 0 && r.balance < 0 ? "!" : (r.balance >= 0 ? "+" : "-"));
+  const block = lines => "```\n" + lines.join("\n") + "\n```";
+  const tableA = list => block([` ${padR("CODE", 4)} ${padR("RT", 3)} ${padL("TREASURY", 8)} ${padL("BAL", 7)} ${padL("DEBT", 6)}`,
+    ...list.map(r => `${mark(r)}${padR(r.code, 4)} ${padR(r.rating, 3)} ${padL(usd(r.treasury), 8)} ${padL(pct(r), 7)} ${padL(f1(r.debt / Math.max(1, r.gdp) * 100) + "%", 6)}`)]);
+  const tableB = list => block([`${padR("CODE", 4)}  ${padL("REV/YR", 9)} ${padL("SPEND/YR", 10)}`,
+    ...list.map(r => `${padR(r.code, 4)}  ${padL(usd(r.revenue), 9)} ${padL(usd(r.spending), 10)}`)]);
   const tot = rows.reduce((a, r) => ({ gdp: a.gdp + Number(r.gdp || 0), tr: a.tr + Number(r.treasury || 0), rev: a.rev + r.revenue, spend: a.spend + r.spending }), { gdp: 0, tr: 0, rev: 0, spend: 0 });
-  const out = []; const per = 15;
-  for (let k = 0; k < lines.length; k += per) {
-    const emb = new EmbedBuilder().setColor(COL.blue).setTitle(k === 0 ? `รายงานเงินในคลังทั่วโลก · ${today()}` : `รายงานเงินในคลังทั่วโลก (ต่อ ${k / per + 1})`).setDescription(lines.slice(k, k + per).join("\n"));
-    if (k === 0) emb.addFields({ name: "รวมทั้งโลก", value: `${es.length} ประเทศ · GDP ${usd(tot.gdp)} · คลังสุทธิรวม ${usd(tot.tr)} · รายรับรวม ${usd(tot.rev)}/ปี · รายจ่ายรวม ${usd(tot.spend)}/ปี` });
+  const out = []; const per = 18;
+  const pages = Math.ceil(rows.length / per);
+  for (let k = 0; k < rows.length; k += per) {
+    const list = rows.slice(k, k + per), pageNo = k / per + 1;
+    const emb = new EmbedBuilder().setColor(COL.blue)
+      .setTitle(`🏦 รายงานเงินในคลังทั่วโลก · ${today()}${pages > 1 ? ` (${pageNo}/${pages})` : ""}`)
+      .addFields(
+        { name: "💰 คลังสุทธิ · ดุล · หนี้ (ต่อ GDP)", value: tableA(list) },
+        { name: "📊 รายรับ–รายจ่าย", value: tableB(list) });
+    if (k === 0) emb.setDescription(`**${es.length}** ประเทศ · GDP รวม **${usd(tot.gdp)}** · คลังสุทธิรวม **${usd(tot.tr)}**\nรายรับรวม ${usd(tot.rev)}/ปี · รายจ่ายรวม ${usd(tot.spend)}/ปี`);
     out.push(emb);
   }
+  const legend = "เครื่องหมายหน้ารหัส: + เกินดุล · - ขาดดุล · ! ขาดดุลจนคลังเป็น $0 · ? รายรับที่กรอกต่ำผิดปกติ (ตรวจหน่วย) · ดุล = รายรับ − รายจ่าย − ดอกเบี้ย";
+  out[out.length - 1].addFields({ name: "ℹ️ วิธีอ่าน", value: legend });
   out[out.length - 1].setFooter({ text: "รายงานละเอียดรายประเทศ: /treasury report · กรอกข้อมูลเพิ่ม: /treasury fill" }).setTimestamp();
   return out;
 }
