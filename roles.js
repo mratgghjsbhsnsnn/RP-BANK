@@ -44,12 +44,19 @@ export async function syncCode(code, { dry = false } = {}) {
     if (!role) {
       rep.created.push(spec.name);
       if (dry) { rep.added += spec.users.size; continue; }
-      try { role = await g.roles.create({ name: spec.name, colors: { primaryColor: COLORS[kind] }, mentionable: false, reason: why }); }
+      try { role = await g.roles.create({ name: spec.name, colors: { primaryColor: COLORS[kind] }, mentionable: true, reason: why }); }
       catch (e) { rep.created.pop(); rep.errors.push(`สร้างยศ ${spec.name}: ${e.message}`); continue; }
       await q("insert or replace into currency_roles (code,kind,role_id) values (?,?,?)", [code, kind, role.id]);
     } else if (role.name !== spec.name) {
       rep.renamed++;
       if (!dry) await role.setName(spec.name, "AWB ซิงก์ชื่อยศตามชื่อสกุลเงิน").catch(e => rep.errors.push(`เปลี่ยนชื่อยศ ${spec.name}: ${e.message}`));
+    }
+    // ยศเก่าที่สร้างเป็น mentionable:false ทำให้สมาชิกทั่วไปไม่เห็นใน autocomplete
+    // ผู้ดูแลยังแท็กได้เพราะมีสิทธิ์พิเศษ จึงดูคล้ายปัญหาสิทธิ์ของสมาชิก
+    // เปิดให้แท็กได้ แต่ index.js ยังจำกัด role ID ที่อนุญาตและปิด @everyone/@here
+    if (!dry && role && !role.mentionable) {
+      await role.setMentionable(true, "AWB: เปิดให้สมาชิกทั่วไปกล่าวถึงยศสกุลเงิน")
+        .catch(e => rep.errors.push(`เปิดให้แท็กยศ ${spec.name}: ${e.message}`));
     }
     const grants = new Set((await q("select user_id from role_grants where code=? and kind=?", [code, kind])).map(r => r.user_id));
     for (const uid of spec.users) {
