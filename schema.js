@@ -533,14 +533,14 @@ export const SCHEMA = [
      reason text, archived_at text default (datetime('now')), restored_at text
    );`,
   `create index if not exists ix_history_archives_lookup on history_archives(code, table_name, archived_at);`,
-  // v5.6 โรลที่ใช้เงินรอผู้เล่นกดยืนยัน (ไม่กด = โรลนั้นไม่เกิด ไม่มีผล)
+  // v5.6 บันทึกสถานะ/กันประมวลผลซ้ำของรายจ่ายจากโรล (ประมวลผลและหักเงินทันที)
   `create table if not exists treasury_pending (
      id integer primary key autoincrement,
      ref text not null,                    -- msg:<รหัสข้อความโรล>
      code text not null, user_id text not null,
      channel_id text, message_id text, msg_url text,
      amount real not null, category text, summary text, is_debt integer not null default 0,
-     status text not null default 'pending',   -- pending | confirmed | cancelled | expired | delivery_failed
+     status text not null default 'pending',   -- pending (ระหว่างประมวลผล) | confirmed | failed | expired (คำขอรุ่นเก่า)
      prompt_channel_id text, prompt_message_id text,
      expires_at text, decided_at text, result text,
      created_at text default (datetime('now'))

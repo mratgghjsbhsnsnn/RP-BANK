@@ -1203,9 +1203,14 @@ async function onCommand(i) {
   let lastReplyPromise = null;
   const say = c => {
     responseIssued = true;
-    lastReplyPromise = i.editReply(typeof c === "string"
-      ? { content: c.slice(0, 1990), allowedMentions: { parse: [] } }
-      : { content: null, ...c, allowedMentions: { parse: [] } });
+    const payload = typeof c === "string" ? { content: c.slice(0, 1990) } : { content: null, ...c };
+    // อนุญาตเฉพาะ role mention ที่ระบุเป็นรายยศและมีอยู่จริงในเซิร์ฟเวอร์
+    // parse: [] ยังคงปิด @everyone, @here และการแท็กผู้ใช้แบบกว้างไว้
+    const roleIds = [...new Set([...String(payload.content || "").matchAll(/<@&(\d{17,20})>/g)]
+      .map(match => match[1])
+      .filter(id => id !== i.guild?.id && Boolean(i.guild?.roles?.cache?.has(id))))];
+    payload.allowedMentions = { parse: [], roles: roleIds, repliedUser: false };
+    lastReplyPromise = i.editReply(payload);
     return lastReplyPromise;
   };
   try {

@@ -11,7 +11,6 @@ import * as feed from "./feed.js";
 import { isSigned, gateText } from "./contract.js";
 import { deriveBindings } from "./treasury-bind.js";
 import * as ledger from "./treasury-ledger.js";
-import { mayDecideRpSpend } from "./treasury-rp-access.js";
 import { slotNow, fiscalOf, ANI, flowRates, fmtReal, msToNextQuarter } from "./anijin-time.js";
 import { weightedFiscalBenchmarks } from "./fiscal-benchmarks.js";
 import { annualFiscalEstimate, FISCAL_CATEGORY_LABELS, FISCAL_REVENUE_LABELS } from "./fiscal-model.js";
@@ -720,19 +719,16 @@ async function pageModal(code, page, ext, standalone = false) {
 
 export const onRpMessage = ledger.onRpMessage;
 
-async function rpDecide(i, id, ok) {
+async function rpDecide(i, id) {
   const row = await ledger.getPending(id);
   if (!row) return i.reply({ content: "ไม่พบรายการนี้", ...eph });
-  if (!mayDecideRpSpend(row, i.user.id)) return i.reply({ content: "ปุ่มนี้ใช้ได้เฉพาะผู้ที่เขียนข้อความโรลรายการนี้เท่านั้น ผู้ดูแลระบบและสมาชิกคนอื่นกดแทนไม่ได้", ...eph });
-  if (!ok) { const r = await ledger.cancelPending(row, i.user.id); return r.ok === false ? i.reply({ content: r.why, ...eph }) : i.update({ embeds: [ledger.pendingEmbeds.cancelled(row)], components: [] }); }
   const r = await ledger.confirmPending(row, i.user.id);
-  if (!r.ok) return i.reply({ content: r.why, ...eph });
-  return i.update({ embeds: [ledger.pendingEmbeds.done(row, r)], components: [] });
+  return i.reply({ content: r.why || "ระบบหักเงินอัตโนมัติแล้ว ไม่ต้องกดยืนยันซ้ำ", ...eph });
 }
 export const sweepPending = ledger.sweepPending;
 
 export async function onButton(i, act, arg) {
-  if (act === "rpok" || act === "rpno") return rpDecide(i, Number(arg), act === "rpok");        // ยืนยัน/ยกเลิกโรลที่ใช้เงิน (ไม่ต้องตรวจสัญญา)
+  if (act === "rpok" || act === "rpno") return rpDecide(i, Number(arg)); // ปุ่มจากคำขออนุมัติรุ่นเก่า: ปิดการใช้งาน ป้องกันการหักซ้ำ
   const c = await ownCurrency(i.user.id);
   if (!c) return i.reply({ content: "ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์", ...eph });
   if (!(await isSigned(i.user.id))) return i.reply({ content: gateText, ...eph });

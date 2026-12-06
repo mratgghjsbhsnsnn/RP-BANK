@@ -1,13 +1,12 @@
 // บัญชีเงินคลัง v5.5: เบิก (draw) · ถอน (withdraw จากทุนสำรอง/กองทุน) · ฝาก (deposit) · โอน (transfer) · ปรับยอดโดยผู้ดูแล · คืนรายการ
 // และ "หักเงินอัตโนมัติทันที" เมื่อผู้เล่นโรลเพลย์ใช้เงินของรัฐ (อ่านข้อความโรลของเจ้าของสกุลเงิน)
 // ยอดคงเหลืออยู่ที่ economies.treasury (เงินคลังสุทธิ) และ cash (เงินสดรวม) · ทุกรายการลง treasury_ledger และกระทบสูตรเศรษฐกิจจริง
-import { q, qBatch, sq, askGemini, dm, ctx, COL, foot } from "./lib.js";
+import { q, qBatch, sq, askGemini, dm, sendPrivate, ctx, COL, foot } from "./lib.js";
 import { randomUUID } from "node:crypto";
-import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
+import { EmbedBuilder } from "discord.js";
 import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
 import { localSpendingFlow } from "./economy-accounting.js";
-import { sendRpSpendPrompt } from "./treasury-rp-prompt.js";
 
 const R = RULES.treasury.rp, usd = economy.usd;
 const sqn = v => (v == null ? "NULL" : sq(String(v)));
@@ -51,7 +50,11 @@ export async function postEntry({ code, kind, signed, category = null, purpose =
   }
   st.push(`insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,counter,by_id,source,ref,circulation) values (${sq(code)},${sq(kind)},${num(Math.abs(signed))},${num(signed)},${num(newBal)},${sqn(category)},${sq(String(purpose).slice(0, 300))},${sqn(counter)},${sq(String(by))},${sq(source)},${sqn(ref)},${num(circulation)});`);
   await q(st.join("\n"));
-  const id = (await q("select max(id) as id from treasury_ledger where code=?", [code]))[0]?.id;
+  // เมื่อมี ref ให้ดึง ID ของแถวนี้โดยตรง ไม่ใช้ MAX(id) ซึ่งอาจเป็นของธุรกรรมอื่นที่เกิดพร้อมกัน
+  const ledgerRow = ref
+    ? (await q("select id from treasury_ledger where ref=?", [ref]))[0]
+    : (await q("select max(id) as id from treasury_ledger where code=?", [code]))[0];
+  const id = ledgerRow?.id;
   return { ok: true, id, balance: newBal, before: bal, shortfall };
 }
 
@@ -198,76 +201,117 @@ async function judge(text, cands, c) {
 }
 const clamp0 = (i, n) => { i = Math.round(Number(i)); return Number.isFinite(i) && i >= 0 && i < n ? i : 0; };
 
-// ---------- โรลที่ใช้เงิน → ส่งข้อความให้กดยืนยันก่อน (ไม่กด = โรลนั้นไม่เกิด ไม่มีผล) ----------
-const fetchMsg = async (channelId, messageId) => { try { const ch = await ctx.bot.channels.fetch(channelId); return await ch.messages.fetch(messageId); } catch { return null; } };
-const swapReact = async (msg, to) => { try { if (!msg) return; await msg.reactions.cache.get("⏳")?.users.remove(ctx.bot.user.id).catch(() => {}); if (to) await msg.react(to); } catch { /* ไม่มีสิทธิ์เพิ่มรีแอคชัน */ } };
+// ---------- โรลใช้เงิน: หักทันทีและส่งใบแจ้งธุรกรรมทั้งในห้องโรลและ DM ----------
 const eventNote = text => q(`insert into events (channel,author,content,analyzed) values ('AWB','AWB SYSTEM',${sq(text)},0);`).catch(() => {});
-const MIN = 60e3;
 
 export const getPending = async id => (await q("select * from treasury_pending where id=?", [Number(id)]))[0] || null;
 
-function promptPayload(row, e) {
-  const after = Number(e?.treasury || 0) - row.amount;
-  const emb = new EmbedBuilder().setColor(COL.gold).setTitle(`🧾 ยืนยันการใช้เงินของรัฐจากโรลนี้ไหม? · ${row.code}`)
-    .setDescription([`**−${usd(row.amount)}** · ${row.is_debt ? "ชำระหนี้" : CATS[row.category] || "อื่นๆ"} · ${row.summary}`,
-      `[ข้อความโรลที่ตรวจพบ](${row.msg_url})`,
-      `เงินคลังสุทธิ ${usd(e?.treasury || 0)} → ${after >= 0 ? `**${usd(after)}**` : `**$0** (ขาด ${usd(-after)} ${row.is_debt ? "ชำระหนี้ไม่ได้" : "ออกพันธบัตรในประเทศชดเชยอัตโนมัติ"})`}`,
-      `⏳ ต้องกดภายใน **${R.confirmMinutes} นาที** ถ้าไม่กด **โรลนี้ถือว่าไม่เกิดขึ้นและไม่มีผล** (ไม่หักเงิน ไม่กระทบเศรษฐกิจ)`].join("\n"))
-    .setFooter({ text: `รายการรอยืนยัน #${row.id}` });
-  const btns = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId(`tr:rpok:${row.id}`).setLabel("✅ ยืนยัน หักเงินคลัง").setStyle(ButtonStyle.Success),
-    new ButtonBuilder().setCustomId(`tr:rpno:${row.id}`).setLabel("❌ ยกเลิก โรลนี้ไม่เกิดขึ้น").setStyle(ButtonStyle.Danger));
-  return { embeds: [emb], components: [btns] };
-}
-const closedEmbed = (row, title, desc, color) => new EmbedBuilder().setColor(color).setTitle(`${title} · ${row.code}`).setDescription(desc).setFooter({ text: `รายการ #${row.id}` });
+const receiptCode = (row, ledgerId) => `AWB-RP-${String(row.code).toUpperCase()}-${String(ledgerId).padStart(6, "0")}`;
 
-// ตัดเงินจริงเมื่อผู้เล่นยืนยัน (หรือเมื่อปิดโหมดยืนยัน)
-async function settle(row, byId) {
-  const e0 = await economy.loadEco(row.code);
-  const res = await postEntry({ code: row.code, kind: "rp_spend", signed: -row.amount, category: row.is_debt ? "debt" : row.category, purpose: row.summary, by: byId || row.user_id, source: "rp", ref: row.ref, overdraft: !row.is_debt, spend: !row.is_debt });
-  if (!res.ok) return res;
-  const paid = row.is_debt ? await payDown(row.code, row.amount) : 0;
-  await q("update treasury_pending set status='confirmed', decided_at=datetime('now'), result=? where id=?", [`หัก ${Math.round(row.amount)} คลังเหลือ ${Math.round(res.balance)}`, row.id]);
-  await eventNote(`[AWB] ผู้เล่นประเทศ ${row.code} ยืนยันแล้ว: ${row.is_debt ? "ชำระหนี้" : "ใช้จ่าย"} ${usd(row.amount)} (${row.summary}) หักจากเงินคลังเรียบร้อย การโรลนี้เกิดขึ้นจริง`);
-  const msg = await fetchMsg(row.channel_id, row.message_id);
-  await swapReact(msg, "✅");
-  await msg?.reply({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`🧾 หักเงินคลัง ${row.code} แล้ว`)
-    .setDescription(`**−${usd(row.amount)}** · ${row.is_debt ? `ชำระหนี้ (ลดเงินต้นจริง ${usd(paid)})` : CATS[row.category]} · ${row.summary}\nเงินคลังสุทธิคงเหลือ **${usd(res.balance)}**${res.shortfall > 0 ? `\n⚠ เงินคลังไม่พอ ขาด ${usd(res.shortfall)} ออกพันธบัตรในประเทศชดเชยให้อัตโนมัติ` : ""}`)
-    .setFooter({ text: `รายการ #${res.id} · ผิดพลาดแจ้งผู้ดูแลให้คืนรายการ (/treasury refund)` })], allowedMentions: { repliedUser: false } }).catch(() => {});
-  console.log(`[treasury] ยืนยันหักจากโรล ${row.code} -${usd(row.amount)} (#${res.id}) ${row.summary}`);
-  return { ...res, paid, e0 };
+function receiptEmbed(row, res, { failed = false, reason = "" } = {}) {
+  const code = res?.id ? receiptCode(row, res.id) : `AWB-RP-${String(row.code).toUpperCase()}-${String(row.id).padStart(6, "0")}`;
+  const e = new EmbedBuilder()
+    .setColor(failed ? COL.down : COL.up)
+    .setTitle(failed ? `⚠️ ไม่สามารถหักเงินคลังได้ · ${row.code}` : `✅ หักเงินคลังอัตโนมัติสำเร็จ · ${row.code}`)
+    .setDescription([
+      `**${failed ? "รหัสอ้างอิง" : "รหัสยืนยันรายการ"}:** \`${code}\``,
+      `**จำนวนเงิน:** ${failed ? "ไม่ได้หัก" : `−${usd(row.amount)}`} USD`,
+      `**ประเภทรายการ:** ${row.is_debt ? "ชำระหนี้ภาครัฐ" : CATS[row.category] || "รายจ่ายอื่นๆ"}`,
+      row.is_debt && !failed && res?.paid != null ? `**ลดเงินต้นหนี้:** ${usd(res.paid)} USD` : null,
+      `**รายละเอียด:** ${row.summary || "รายจ่ายจากข้อความโรลเพลย์"}`,
+      row.msg_url ? `[เปิดข้อความโรลต้นทาง](${row.msg_url})` : null,
+      failed ? `**สถานะ:** ไม่สำเร็จ · ไม่มีการหักเงิน\n**สาเหตุ:** ${reason || "ระบบไม่สามารถดำเนินรายการได้"}` :
+        `**เงินคลังก่อนทำรายการ:** ${usd(res.before)} USD\n**เงินคลังคงเหลือ:** ${usd(res.balance)} USD${res.shortfall > 0 ? `\n⚠️ เงินคลังขาด ${usd(res.shortfall)} ระบบออกพันธบัตรในประเทศชดเชยให้อัตโนมัติ` : ""}`,
+    ].filter(Boolean).join("\n"))
+    .setFooter({ text: failed ? `AWB · รายการ #${row.id} · ไม่มีการบันทึกรายจ่าย` : `AWB · เลขที่บัญชี ${res.id} · รายการถูกบันทึกแล้ว` });
+  return e;
 }
-// โรลที่ไม่ได้รับการยืนยัน = ไม่เกิดขึ้น: บันทึกให้ระบบวิเคราะห์เห็น + ติดสัญลักษณ์ + แจ้งในห้อง + ปิดปุ่ม
-async function voidRoll(row, status, why, byId) {
-  await q("update treasury_pending set status=?, decided_at=datetime('now'), result=? where id=? and status='pending'", [status, why, row.id]);
-  const reason = status === "expired" ? "ไม่ได้รับการยืนยันภายในเวลาที่กำหนด" : status === "delivery_failed" ? "ระบบส่งข้อความยืนยันในห้องโรลไม่สำเร็จ" : "ถูกผู้เล่นยกเลิก";
-  await eventNote(`[AWB] การโรลของประเทศ ${row.code} ที่ใช้เงิน ${usd(row.amount)} (${row.summary}) ${reason} จึงถือว่า **ไม่เกิดขึ้น ไม่มีผลต่อเศรษฐกิจ** ให้เพิกเฉยข้อความโรลดังกล่าวในการวิเคราะห์`);
-  const msg = await fetchMsg(row.channel_id, row.message_id);
-  await swapReact(msg, "❌");
-  await msg?.reply({ content: `🚫 การโรลใช้เงินของ **${row.code}** (${usd(row.amount)}) ${reason} ถือว่าไม่เกิดขึ้นและไม่มีผล ไม่มีการหักเงิน`, allowedMentions: { repliedUser: false } }).catch(() => {});
-  if ((status === "expired" || status === "delivery_failed") && row.prompt_channel_id && row.prompt_message_id) {
-    const pm = await fetchMsg(row.prompt_channel_id, row.prompt_message_id);
-    await pm?.edit({ embeds: [closedEmbed(row, status === "expired" ? "⌛ หมดเวลายืนยัน" : "⚠ ส่งข้อความยืนยันไม่สำเร็จ", "โรลนี้ถือว่าไม่เกิดขึ้นและไม่มีผล ไม่มีการหักเงิน", COL.down)], components: [] }).catch(() => {});
+
+async function notifyRpTransaction(row, res, message, options = {}) {
+  const embed = receiptEmbed(row, res, options);
+  const payload = { embeds: [embed], allowedMentions: { parse: [], repliedUser: false } };
+  let channelSent = false;
+  if (message?.reply) {
+    try {
+      await message.reply(payload);
+      channelSent = true;
+    } catch (err) {
+      // หากตอบกลับข้อความต้นทางไม่ได้ ให้ส่งในห้อง/เธรดเดิมแทน โดยยังคงใช้รหัสรายการเดิม
+      try {
+        if (message.channel?.send) { await message.channel.send(payload); channelSent = true; }
+      } catch (fallbackErr) {
+        console.error(`[treasury] ส่งใบแจ้งธุรกรรมในห้องโรลไม่สำเร็จ #${row.id}:`, fallbackErr?.message || fallbackErr);
+      }
+      if (!channelSent) console.error(`[treasury] ตอบกลับข้อความโรลไม่สำเร็จ #${row.id}:`, err?.message || err);
+    }
+  } else if (row.channel_id && ctx.bot) {
+    try {
+      const channel = await ctx.bot.channels.fetch(row.channel_id).catch(() => null);
+      if (channel?.send) { await channel.send(payload); channelSent = true; }
+    } catch (err) {
+      console.error(`[treasury] ส่งใบแจ้งธุรกรรมในห้องโรลไม่สำเร็จ #${row.id}:`, err?.message || err);
+    }
   }
-  return { ok: true };
+
+  // ส่ง DM เป็นอีกช่องทางหนึ่ง; หากผู้ใช้ปิด DM ระบบจะใช้กล่องส่วนตัวที่บอทสร้างไว้แทน (ถ้าทำได้)
+  let privateSent = false;
+  try {
+    const sent = await sendPrivate(row.user_id, payload, true); // ใบแจ้งธุรกรรมเป็นการแจ้งเตือนสำคัญ จัดส่งเสมอแม้ปิด DM ทั่วไป
+    privateSent = !!sent?.ok;
+    if (!privateSent && !sent?.optedOut) console.warn(`[treasury] ส่งใบแจ้งธุรกรรมทาง DM/กล่องส่วนตัวไม่สำเร็จ #${row.id}`);
+  } catch (err) {
+    console.error(`[treasury] ส่งใบแจ้งธุรกรรมทาง DM ไม่สำเร็จ #${row.id}:`, err?.message || err);
+  }
+  return { channelSent, privateSent };
 }
-export async function confirmPending(row, byId) {
-  if (row.status !== "pending") return { ok: false, why: `รายการนี้${row.status === "confirmed" ? "ยืนยันไปแล้ว" : row.status === "expired" ? "หมดเวลาแล้ว โรลนี้ไม่มีผล" : "ถูกยกเลิกแล้ว"}` };
-  if (Date.now() > new Date(row.expires_at.replace(" ", "T") + "Z").getTime()) { await voidRoll(row, "expired", "หมดเวลา"); return { ok: false, why: "หมดเวลายืนยันแล้ว โรลนี้ถือว่าไม่เกิดขึ้นและไม่มีผล" }; }
-  return settle(row, byId);
+
+// บันทึกธุรกรรมและหักเงินทันทีเมื่อข้อความโรลผ่านเกณฑ์ ไม่ต้องรอการกดยืนยัน
+async function settle(row, byId, message = null) {
+  const res = await postEntry({ code: row.code, kind: "rp_spend", signed: -row.amount, category: row.is_debt ? "debt" : row.category, purpose: row.summary, by: byId || row.user_id, source: "rp", ref: row.ref, overdraft: !row.is_debt, spend: !row.is_debt });
+  if (!res.ok) {
+    await q("update treasury_pending set status='failed', decided_at=datetime('now'), result=? where id=? and status='pending'", [String(res.why || "ไม่สามารถหักเงินคลังได้").slice(0, 500), row.id]).catch(() => {});
+    await notifyRpTransaction(row, null, message, { failed: true, reason: res.why });
+    return res;
+  }
+
+  const paid = row.is_debt ? await payDown(row.code, row.amount) : 0;
+  await q("update treasury_pending set status='confirmed', decided_at=datetime('now'), result=? where id=? and status='pending'", [`หัก ${Math.round(row.amount)} คลังเหลือ ${Math.round(res.balance)} · ${receiptCode(row, res.id)}`, row.id]);
+  await eventNote(`[AWB] ระบบประมวลผลการโรลของประเทศ ${row.code}: ${row.is_debt ? "ชำระหนี้" : "ใช้จ่าย"} ${usd(row.amount)} (${row.summary}) หักจากเงินคลังอัตโนมัติและบันทึกบัญชีแล้ว`);
+
+  const result = { ...res, paid };
+  const notices = await notifyRpTransaction(row, result, message);
+  console.log(`[treasury] หักเงินจากโรลอัตโนมัติ ${row.code} -${usd(row.amount)} (${receiptCode(row, res.id)}) ${row.summary} · แจ้งห้อง=${notices.channelSent} DM=${notices.privateSent}`);
+  return result;
 }
-export async function cancelPending(row, byId) {
-  if (row.status !== "pending") return { ok: false, why: "รายการนี้ปิดไปแล้ว" };
-  return voidRoll(row, "cancelled", "ผู้เล่นยกเลิก", byId);
+
+// ปิดคำขอรอยืนยันเก่าจากเวอร์ชันก่อนหน้า โดยไม่ให้ปุ่มเก่าทำรายการซ้ำ
+export async function confirmPending(row) {
+  if (row?.status === "confirmed") return { ok: false, why: "รายการนี้ถูกหักเงินและบันทึกไว้แล้ว" };
+  return { ok: false, why: "ระบบเปลี่ยนเป็นการหักเงินอัตโนมัติแล้ว ปุ่มยืนยันแบบเดิมไม่สามารถใช้ได้" };
 }
-export const pendingEmbeds = {
-  done: (row, r) => closedEmbed(row, "✅ ยืนยันแล้ว หักเงินคลัง", `**−${usd(row.amount)}** · ${row.summary}\nเงินคลังสุทธิคงเหลือ **${usd(r.balance)}**${r.shortfall > 0 ? `\n⚠ ขาด ${usd(r.shortfall)} ออกพันธบัตรในประเทศชดเชย` : ""}`, COL.up),
-  cancelled: row => closedEmbed(row, "❌ ยกเลิกแล้ว", "โรลนี้ถือว่าไม่เกิดขึ้นและไม่มีผล ไม่มีการหักเงิน", COL.down),
-};
-// หมดเวลา → โรลไม่เกิด (เรียกทุกนาที)
+// ปิดคำขอค้างจากเวอร์ชันก่อนหน้าเมื่อหมดอายุ
 export async function sweepPending() {
-  const rows = await q("select * from treasury_pending where status='pending' and expires_at<=datetime('now') order by id limit 25");
-  for (const row of rows) { try { await voidRoll(row, "expired", "หมดเวลา"); } catch (e) { console.error("treasury.sweepPending:", e.message); } }
+  // expires_at จะมีค่าเฉพาะคำขอจากเวอร์ชันที่ยังต้องกดยืนยัน; รายการใหม่ใช้ NULL เพราะประมวลผลทันที
+  const rows = await q("select * from treasury_pending where status='pending' and expires_at is not null order by id limit 25");
+  for (const row of rows) {
+    await q("update treasury_pending set status='expired', decided_at=datetime('now'), result='ปิดคำขอยืนยันรุ่นเก่าหลังเปลี่ยนเป็นระบบหักอัตโนมัติ; ไม่มีการหักย้อนหลัง' where id=? and status='pending'", [row.id]).catch(() => {});
+    if (row.prompt_channel_id && row.prompt_message_id && ctx.bot) {
+      try {
+        const promptChannel = await ctx.bot.channels.fetch(row.prompt_channel_id);
+        const promptMessage = await promptChannel.messages.fetch(row.prompt_message_id);
+        await promptMessage.edit({
+          embeds: [new EmbedBuilder().setColor(COL.gray).setTitle(`ปิดคำขอยืนยันแบบเดิม · ${row.code}`)
+            .setDescription("ระบบเปลี่ยนเป็นการหักเงินอัตโนมัติแล้ว คำขอเก่านี้ถูกปิดและไม่มีการหักย้อนหลัง")
+            .setFooter({ text: `รายการเก่า #${row.id}` })],
+          components: [],
+        });
+      } catch { /* ข้อความเดิมอาจถูกลบหรือบอทไม่มีสิทธิ์แก้ไข */ }
+    }
+    const msg = row.channel_id && row.message_id && ctx.bot ? await (async () => {
+      try { const ch = await ctx.bot.channels.fetch(row.channel_id); return await ch.messages.fetch(row.message_id); } catch { return null; }
+    })() : null;
+    await msg?.reply({ content: `ℹ️ ระบบเปลี่ยนเป็นการหักเงินอัตโนมัติแล้ว คำขอยืนยันเก่าของรายการ #${row.id} ถูกปิดและไม่มีการหักย้อนหลัง`, allowedMentions: { parse: [] } }).catch(() => {});
+  }
   return rows.length;
 }
 
@@ -293,23 +337,11 @@ export async function onRpMessage(m) {
       return null;
     }
     const isDebt = DEBT_RE.test(text) ? 1 : 0;
-    await q("insert into treasury_pending (ref,code,user_id,channel_id,message_id,msg_url,amount,category,summary,is_debt,expires_at) values (?,?,?,?,?,?,?,?,?,?,datetime('now', ?))",
-      [ref, c.code, m.author.id, m.channelId || m.channel?.id || null, m.id, m.url || "", amt, v.category, v.summary, isDebt, `+${R.confirmMinutes} minutes`]);
+    await q("insert into treasury_pending (ref,code,user_id,channel_id,message_id,msg_url,amount,category,summary,is_debt,status) values (?,?,?,?,?,?,?,?,?,?, 'pending')",
+      [ref, c.code, m.author.id, m.channelId || m.channel?.id || null, m.id, m.url || "", amt, v.category, v.summary, isDebt]);
     const row = (await q("select * from treasury_pending where ref=?", [ref]))[0];
-    if (!R.confirm) { const r = await settle(row, m.author.id); return r.ok ? r : r; }       // ปิดโหมดยืนยัน = หักทันที
-    await m.react("⏳").catch(() => {});
-    const payload = promptPayload(row, e);
-    const notice = `<@${m.author.id}> ตรวจพบรายการใช้เงินจากข้อความโรลของท่าน กรุณายืนยันหรือยกเลิกภายใน ${R.confirmMinutes} นาที`;
-    const prompt = { ...payload, content: notice, allowedMentions: { users: [String(m.author.id)], repliedUser: false } };
-    // ส่ง Embed ลงในห้อง/เธรดเดียวกับข้อความโรลเสมอ ไม่ส่ง DM เป็นช่องทางหลัก
-    const pm = await sendRpSpendPrompt(m, prompt);
-    if (!pm) {
-      await voidRoll(row, "delivery_failed", "ส่งข้อความยืนยันในห้องโรลไม่สำเร็จ", m.author.id);
-      console.error(`[treasury] ส่งข้อความยืนยันในห้องโรลไม่สำเร็จ ${c.code} (#${row.id}); ไม่มีการหักเงิน`);
-      return { pending: row.id, deliveryFailed: true };
-    }
-    await q("update treasury_pending set prompt_channel_id=?, prompt_message_id=? where id=?", [pm.channelId || pm.channel?.id || m.channelId || null, pm.id, row.id]);
-    console.log(`[treasury] ส่ง Embed ยืนยันในห้องโรล ${c.code} ${usd(amt)} (#${row.id})`);
-    return { pending: row.id };
+    if (!row) return null;
+    await m.react("✅").catch(() => {});
+    return await settle(row, m.author.id, m);
   } catch (err) { console.error("treasury.rp:", err.message); return null; }
 }
