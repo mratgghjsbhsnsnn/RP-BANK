@@ -44,13 +44,13 @@ const group = new SlashCommandSubcommandGroupBuilder().setName("treasury").setDe
   .addSubcommand(s => s.setName("donate").setDescription("บริจาคเงินจากคลังประเทศของสมาชิกเข้าสหภาพโดยสมัครใจ").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8))
     .addNumberOption(o => o.setName("amount").setDescription("จำนวนเงิน USD").setRequired(true).setMinValue(0.01).setMaxValue(1e15))
     .addStringOption(o => o.setName("purpose").setDescription("วัตถุประสงค์ของการบริจาค").setRequired(true).setMaxLength(180)))
-  .addSubcommand(s => s.setName("fee-set").setDescription("กำหนดค่าธรรมเนียมรายปีและขอความยินยอมจากสมาชิกทุกประเทศ").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8))
+  .addSubcommand(s => s.setName("fee-set").setDescription("กำหนดหรือแก้ไขค่าธรรมเนียมรายปี และขอความยินยอมใหม่จากสมาชิก").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8))
     .addNumberOption(o => o.setName("amount").setDescription("จำนวนเงิน USD ต่อประเทศต่อปีอนิจิน").setRequired(true).setMinValue(0.01).setMaxValue(1e12)))
   .addSubcommand(s => s.setName("fee-off").setDescription("ปิดการจัดเก็บค่าธรรมเนียมรายปี").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8)))
   .addSubcommand(s => s.setName("fee-status").setDescription("ตรวจว่าประเทศสมาชิกยินยอมค่าธรรมเนียมหรือไม่").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8)))
   .addSubcommand(s => s.setName("fee-consent").setDescription("ยินยอมหรือถอนความยินยอมค่าธรรมเนียมรายปีของประเทศตนเอง").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8))
     .addStringOption(o => o.setName("decision").setDescription("การตัดสินใจของประเทศสมาชิก").setRequired(true).addChoices({ name: "ยินยอมให้จัดเก็บ", value: "accept" }, { name: "ไม่ยินยอมหรือถอนความยินยอม", value: "decline" })))
-  .addSubcommand(s => s.setName("policy").setDescription("กำหนดหลักเกณฑ์ใช้เงินและแจ้งสมาชิกทุกประเทศ").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8))
+  .addSubcommand(s => s.setName("policy").setDescription("กำหนดหรือแก้ไขหลักเกณฑ์ใช้เงิน และแจ้งสมาชิกทุกประเทศ").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8))
     .addStringOption(o => o.setName("rules").setDescription("หลักเกณฑ์อนุมัติ หมวดใช้จ่าย และวิธีรายงาน (ไม่เกิน 700 ตัวอักษร)").setRequired(true).setMaxLength(700)))
   .addSubcommand(s => s.setName("spend").setDescription("เบิกเงินกองกลางไปใช้ในโครงการร่วมและแจ้งสมาชิก").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8))
     .addNumberOption(o => o.setName("amount").setDescription("จำนวนเงิน USD").setRequired(true).setMinValue(0.01).setMaxValue(1e15))
@@ -264,7 +264,7 @@ export async function handle(i, say) {
     await q("update union_treasury_accounts set spending_rules=?,updated_at=datetime('now') where union_code=?", [rules, code]);
     const sent = await notifyMembers(code, { embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`หลักเกณฑ์ใช้เงินกองกลาง · ${code}`)
       .setDescription(`สหภาพ ${u.name} กำหนดหลักเกณฑ์ดังนี้\n\n${rules}\n\nการเบิกจ่ายทุกครั้งจะถูกบันทึกในบัญชีคลังและแจ้งสมาชิก`).setFooter(foot())] });
-    return say(`บันทึกหลักเกณฑ์ใช้เงินและแจ้งสมาชิกแล้ว (${sent.sent}/${sent.total} คน)`);
+    return say(`บันทึก/แก้ไขหลักเกณฑ์ใช้เงินแล้ว และแจ้งสมาชิก ${sent.sent}/${sent.total} คน`);
   }
 
   if (sub === "spend") {

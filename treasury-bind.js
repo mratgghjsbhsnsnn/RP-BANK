@@ -1,6 +1,6 @@
 // ผูกตัวเลขการคลังที่ผู้เล่นกรอก (econ_ext) เข้ากับสูตรเศรษฐกิจโดยตรง — ฟังก์ชันล้วน ไม่แตะฐานข้อมูล
 // หลักการ: ตัวเลขเป็นกระแส (ภาษี/โครงสร้างรายจ่าย/อัตราภาษี/การค้า) ผูกเข้าเครื่องคำนวณจริงภายในกรอบกันโกง
-//          ตัวเลขเป็นยอดคงเหลือ (เงินคลัง/ทุนสำรอง/หนี้) ถูก "ปรับลด/เพิ่ม" ให้สอดคล้อง GDP และรายได้ภาษี ไม่ให้เสกเงินจากการกรอก
+//          ทุนสำรอง/หนี้ถูกตรวจตามกรอบ; ยอดเงินในคลังเป็นยอดจริงที่เจ้าของระบุ แยกออกจากการคำนวณนี้
 import { RULES } from "./rules.js";
 
 const EC = RULES.economy, BD = RULES.treasury.bind;
@@ -87,21 +87,8 @@ export function deriveBindings(e, ext, debts, now = Date.now()) {
     }
   }
 
-  // 3) ยอดคงเหลือ: เงินในคลัง/ทุนสำรอง → "ปรับลด/เพิ่ม" เข้ากรอบที่เหมาะสมกับ GDP และรายได้ภาษี (ไม่เสกเงินเกินกรอบ)
-  const annualRev = e.tax / 100 * gdp * sf;
-  if (has(ext.cash_now) && stockReady) {
-    const fair = clamp(BD.treasuryFairRevShare * annualRev, BD.treasuryLoGdp * gdp, BD.treasuryHiGdp * gdp);
-    const lo = BD.treasuryBandLo * fair, hi = BD.treasuryBandHi * fair;
-    let adj = clamp(ext.cash_now, lo, hi);
-    if (adj > (e.treasury || 0)) adj = Math.max(e.treasury || 0, Math.min(adj, fair));       // เพิ่มยอดได้ไม่เกิน "คลังที่เหมาะสม" (ไม่เสกเงินจากการกรอก)
-    if (e.treasury > 0 && ago(ext.bound_stock_at, now) !== Infinity) adj = clamp(adj, e.treasury * (1 - BD.stockChangeMax), e.treasury * (1 + BD.stockChangeMax));
-    adj = +adj.toFixed(2);
-    if (Math.abs(adj - (e.treasury || 0)) >= 1) {
-      patch.treasury = adj; patch.cash = Math.max(0, (e.cash || 0) + (adj - (e.treasury || 0)));
-      const why = ext.cash_now > hi ? `สูงเกินกรอบที่เหมาะสม จึง**ปรับลด**เหลือเพดาน ${usdS(hi)}` : ext.cash_now < lo ? `ต่ำกว่ากรอบที่เหมาะสม จึง**ปรับเพิ่ม**เป็นขั้นต่ำ ${usdS(lo)}` : "อยู่ในกรอบที่เหมาะสม ใช้ตามที่รายงาน";
-      notes.push(`เงินในคลังที่รายงาน ${usdS(ext.cash_now)} (คลังที่เหมาะสมตาม GDP และรายได้ภาษี ≈ ${usdS(fair)}, กรอบ ${usdS(lo)}–${usdS(hi)}): ${why} ⇒ เงินคลังสุทธิ **${usdS(adj)}** (เดิม ${usdS(e.treasury || 0)})`);
-    } else notes.push(`เงินในคลังที่รายงานสอดคล้องกับระบบ (${usdS(e.treasury || 0)}) ไม่มีการปรับ`);
-  } else if (has(ext.cash_now)) skipped.push("เงินในคลัง: ปรับยอดได้ปีละครั้ง (2 วันจริง)");
+  // 3) ยอดเงินในคลัง (cash_now) ถูกบันทึกเป็นยอดจริงโดย /treasury money หรือหน้า 7
+  // ไม่ปรับตาม GDP/ภาษี ไม่ติด cooldown และไม่ถูกคำนวณทับโดย applyBinding
   if (has(ext.fx_reserves) && stockReady) {
     const fair = BD.reservesFairGdp * gdp, lo = BD.reservesBandLo * fair, hi = BD.reservesBandHi * fair;
     let adj = clamp(ext.fx_reserves, lo, hi);
@@ -132,6 +119,6 @@ export function deriveBindings(e, ext, debts, now = Date.now()) {
   if (env.growthAdj) notes.push(`อัตราภาษีและเงินทุนต่างประเทศที่รายงานมีผลต่อการเติบโตทุกไตรมาส ${env.growthAdj >= 0 ? "+" : ""}${env.growthAdj.toFixed(2)} จุดร้อยละต่อปี`);
   if (env.tbBias) notes.push(`ดุลการค้าที่รายงานมีผลต่อทุนสำรองทุกไตรมาส (${env.tbBias >= 0 ? "เกินดุล +" : "ขาดดุล "}${env.tbBias.toFixed(2)})`);
   const taxFlow = "tax" in patch, allocFlow = ["spend", "a_edu", "a_health", "a_infra", "a_def", "a_welfare", "a_admin"].some(k => k in patch);
-  const stock = "treasury" in patch || "reserves" in patch;
+  const stock = "reserves" in patch;
   return { patch, notes, addDebts, skipped, taxFlow, allocFlow, stock, debts: addDebts.length > 0, changed: Object.keys(patch).length > 0 || addDebts.length > 0, env };
 }

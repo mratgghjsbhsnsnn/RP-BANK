@@ -15,6 +15,28 @@ export const CATS = { defense: "กลาโหมและความมั่
 // รายจ่ายที่เข้าสู่เศรษฐกิจ: กระตุ้นอุปสงค์เล็กน้อย (ตัวคูณ 0.5 ของสัดส่วน GDP สูงสุด +2) และบางหมวดเพิ่มกองทุนลงทุน (ช่วยการเติบโต)
 const POOL = { infra: 0.4, edu: 0.35, health: 0.3, defense: 0.1, welfare: 0.1, admin: 0.05, other: 0.1 };
 
+// ตั้งยอดเงินในคลังเป็นจำนวนจริงตามที่เจ้าของกรอก (ไม่ผ่านกรอบ GDP/ภาษีหรือ cooldown)
+export async function setBalance(code, target, by, purpose = "เจ้าของประเทศแก้ไขยอดเงินในคลัง") {
+  code = String(code || "").trim().toUpperCase();
+  target = Number(target);
+  if (!code || !Number.isFinite(target) || target < 0 || target > 1e18) {
+    return { ok: false, why: "ยอดเงินในคลังต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป และไม่เกิน 1e18 USD" };
+  }
+  const e = await economy.loadEco(code);
+  if (!e) return { ok: false, why: `${code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ (/economy setup)` };
+  const before = Number(e.treasury || 0);
+  const delta = target - before;
+  if (Math.abs(delta) < 0.005) return { ok: true, changed: false, before, balance: target, delta: 0 };
+  const detail = String(purpose || "เจ้าของประเทศแก้ไขยอดเงินในคลัง").slice(0, 300);
+  await qBatch([
+    `update economies set treasury=${num(target)}, cash=max(0,coalesce(cash,0)+${num(delta)}) where code=${sq(code)};`,
+    `insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,by_id,source)
+      values (${sq(code)},'calibrate',${num(Math.abs(delta))},${num(delta)},${num(target)},'calibrate',${sq(detail)},${sq(String(by || "system"))},'manual');`,
+    `insert into econ_log (code,kind,amount,detail) values (${sq(code)},'treasury_set',${num(delta)},${sq(detail)});`,
+  ]);
+  return { ok: true, changed: true, before, balance: target, delta };
+}
+
 export async function ownCurrency(uid) {
   return (await q("select code,country,name,owner_id from currencies where owner_id=? and coalesce(kind,'rp')='rp' order by created_at limit 1", [uid]))[0] || null;
 }

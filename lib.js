@@ -1007,27 +1007,62 @@ function rowSQL(runId, c, d) {
 // ---------- ส่งข้อความส่วนตัว: DM ก่อน ถ้าส่งไม่ได้ (ผู้ใช้ปิด DM) ใช้ "ช่องส่วนตัว" ในเซิร์ฟเวอร์หลักแทน ----------
 // ช่องส่วนตัว: เห็นได้เฉพาะผู้ใช้คนนั้น (และผู้ดูแล) · ผู้ใช้พิมพ์ไม่ได้ ใช้คำสั่งไม่ได้ มีแต่บอทโพสต์ · ผู้ใช้โต้ตอบด้วยการกดปุ่มแทน
 const inboxName = s => String(s || "").toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+function inboxPermissions(guild, uid, botId) {
+  const V = PermissionFlagsBits;
+  // ใช้ overwrite เฉพาะ @everyone, ผู้รับ และบอท: role ทั่วไปจะไม่แอบเห็นกล่องของผู้อื่น
+  return [
+    { id: guild.id, deny: [V.ViewChannel] },
+    { id: String(uid), allow: [V.ViewChannel, V.ReadMessageHistory], deny: [V.SendMessages, V.SendMessagesInThreads, V.CreatePublicThreads, V.CreatePrivateThreads, V.AddReactions, V.UseApplicationCommands, V.AttachFiles] },
+    { id: String(botId), allow: [V.ViewChannel, V.SendMessages, V.ReadMessageHistory, V.ManageChannels, V.EmbedLinks, V.ManageMessages, V.AddReactions] },
+  ];
+}
 async function inboxChannel(uid) {
-  const gid = E.GUILD_ID; if (!gid || !ctx.bot) return null;
-  const g = await ctx.bot.guilds.fetch(gid).catch(() => null); if (!g) return null;
-  const member = await g.members.fetch(uid).catch(() => null); if (!member) return null;     // ต้องเป็นสมาชิกของเซิร์ฟเวอร์หลัก
-  const key = "inbox:" + uid, cid = await getMeta(key);
-  if (cid) { const ch = await g.channels.fetch(cid).catch(() => null); if (ch) return ch; }
-  const V = PermissionFlagsBits, me = ctx.bot.user.id;
-  let cat = null; const catId = await getMeta("inbox_cat");
-  if (catId) cat = await g.channels.fetch(catId).catch(() => null);
+  const gid = E.GUILD_ID;
+  if (!gid || !ctx.bot?.user?.id) return null;
+  const g = await ctx.bot.guilds.fetch(gid).catch(() => null);
+  if (!g) return null;
+  const member = await g.members.fetch(uid).catch(() => null);
+  if (!member) return null; // ผู้รับต้องเป็นสมาชิกของเซิร์ฟเวอร์หลัก จึงจะเห็นช่องส่วนตัวได้
+
+  const key = "inbox:" + uid;
+  const cid = await getMeta(key);
+  if (cid) {
+    const existing = await g.channels.fetch(cid).catch(() => null);
+    if (existing?.type === ChannelType.GuildText) {
+      // ซ่อม ACL ทุกครั้งที่นำกล่องเดิมกลับมาใช้ ป้องกันสิทธิ์พิมพ์/การมองเห็นเพี้ยนจากการแก้มือ
+      await existing.permissionOverwrites.set(inboxPermissions(g, uid, ctx.bot.user.id));
+      await existing.setTopic("กล่องแจ้งเตือนส่วนตัวของท่าน (ใช้แทน DM) · เห็นได้เฉพาะท่านและผู้ดูแล · พิมพ์ไม่ได้ ให้กดปุ่มที่บอทส่งมา").catch(() => {});
+      return existing;
+    }
+    await setMeta(key, "");
+  }
+
+  let cat = null;
+  const catId = await getMeta("inbox_cat");
+  if (catId) {
+    const existing = await g.channels.fetch(catId).catch(() => null);
+    if (existing?.type === ChannelType.GuildCategory) cat = existing;
+  }
   if (!cat) {
-    cat = await g.channels.create({ name: "📨 กล่องแจ้งเตือนส่วนตัว", type: ChannelType.GuildCategory, permissionOverwrites: [
-      { id: g.id, deny: [V.ViewChannel] },
-      { id: me, allow: [V.ViewChannel, V.SendMessages, V.ManageChannels, V.ReadMessageHistory, V.EmbedLinks, V.ManageMessages] }] });
+    cat = await g.channels.create({
+      name: "📨 กล่องแจ้งเตือนส่วนตัว",
+      type: ChannelType.GuildCategory,
+      permissionOverwrites: [
+        { id: g.id, deny: [PermissionFlagsBits.ViewChannel] },
+        { id: ctx.bot.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ManageChannels, PermissionFlagsBits.ReadMessageHistory] },
+      ],
+    });
     await setMeta("inbox_cat", cat.id);
   }
-  const ch = await g.channels.create({ name: `กล่อง-${inboxName(member.displayName) || uid}`.slice(0, 90), type: ChannelType.GuildText, parent: cat.id,
+
+  const ch = await g.channels.create({
+    name: `กล่อง-${inboxName(member.displayName) || String(uid).slice(-6)}`.slice(0, 90),
+    type: ChannelType.GuildText,
+    parent: cat.id,
     topic: "กล่องแจ้งเตือนส่วนตัวของท่าน (ใช้แทน DM) · เห็นได้เฉพาะท่านและผู้ดูแล · พิมพ์ไม่ได้ ให้กดปุ่มที่บอทส่งมา",
-    permissionOverwrites: [
-      { id: g.id, deny: [V.ViewChannel] },
-      { id: String(uid), allow: [V.ViewChannel, V.ReadMessageHistory], deny: [V.SendMessages, V.SendMessagesInThreads, V.CreatePublicThreads, V.CreatePrivateThreads, V.AddReactions, V.UseApplicationCommands] },
-      { id: me, allow: [V.ViewChannel, V.SendMessages, V.EmbedLinks, V.ReadMessageHistory, V.ManageMessages, V.AddReactions] }] });
+    permissionOverwrites: inboxPermissions(g, uid, ctx.bot.user.id),
+    reason: `สร้างกล่องแจ้งเตือนส่วนตัวแทน DM ที่ส่งไม่สำเร็จให้ ${uid}`,
+  });
   await setMeta(key, ch.id);
   return ch;
 }
@@ -1037,45 +1072,72 @@ async function sendPrivate(uid, payload, force = false) {
     const message = await (await ctx.bot.users.fetch(uid)).send(payload);
     return { ok: true, via: "dm", message };
   } catch (e) {
-    // สร้างช่องส่วนตัวเฉพาะกรณีผู้ใช้ปิดรับ DM จริง (Discord รหัส 50007) · ข้อผิดพลาดอื่น (เช่น ข้อความผิดรูปแบบ) ไม่สร้างช่อง
-    if (!(e?.code === 50007 || /Cannot send messages to this user/i.test(e?.message || ""))) { console.error("ส่ง DM ไม่สำเร็จ (ไม่ใช่กรณีปิดรับ DM จึงไม่สร้างช่อง):", e?.message); return { ok: false, error: e?.message }; }
+    // สร้างกล่องทดแทนเฉพาะกรณี Discord ปฏิเสธ DM เพราะ privacy (50007)
+    if (!(Number(e?.code) === 50007 || /Cannot send messages to this user/i.test(e?.message || ""))) {
+      console.error(`[private-message] ส่ง DM ถึง ${uid} ไม่สำเร็จ (ไม่ใช่ 50007):`, e?.message || e);
+      return { ok: false, error: e?.message };
+    }
   }
   try {
-    const ch = await inboxChannel(uid); if (!ch) return { ok: false };
-    const message = await ch.send({ ...payload, content: payload.content ? `<@${uid}> ${payload.content}` : `<@${uid}>`, allowedMentions: { users: [String(uid)] } });
+    const ch = await inboxChannel(uid);
+    if (!ch) {
+      console.warn(`[private-message] สร้างกล่องแทน DM ให้ ${uid} ไม่ได้: ผู้ใช้ไม่ได้อยู่ในเซิร์ฟเวอร์หลัก หรือบอทไม่มีสิทธิ์ Manage Channels`);
+      return { ok: false, fallbackUnavailable: true };
+    }
+    const message = await ch.send({
+      ...payload,
+      content: payload.content ? `<@${uid}> ${payload.content}` : `<@${uid}>`,
+      allowedMentions: { users: [String(uid)] },
+    });
     await setMeta("inbox_ts:" + uid, String(Date.now()));
     return { ok: true, via: "inbox", message, channelId: ch.id };
-  } catch (e) { console.error("inbox:", e.message); return { ok: false }; }
+  } catch (e) {
+    console.error(`[private-message] ส่งข้อความเข้า inbox ของ ${uid} ไม่สำเร็จ:`, e?.stack || e);
+    return { ok: false, error: e?.message };
+  }
 }
 async function dm(uid, payload, force = false) { return (await sendPrivate(uid, payload, force)).ok; }
 
-// ลบช่องส่วนตัวที่บอทสร้างอัตโนมัติ: (1) ครั้งแรกหลังอัปเดต ล้างทุกช่องที่เคยสร้างไว้ (ส่วนใหญ่สร้างเกินจำเป็น) ยกเว้นช่องที่มีคำถามรอยืนยัน
-// (2) หลังจากนั้นลบช่องที่ไม่ได้ใช้เกิน INBOX_TTL_HOURS (ค่าเริ่มต้น 24 ชม.) และไม่มีคำถามรอยืนยัน · ลบหมวดเมื่อว่าง · สร้างใหม่ได้เสมอเมื่อมีผู้ปิด DM จริง
-const INBOX_TTL_H = Number(process.env.INBOX_TTL_HOURS || 24);
+// กล่องทดแทน DM เป็นกล่องถาวรโดยปริยาย; ตั้ง INBOX_TTL_HOURS > 0 จึงเปิดการลบเมื่อไม่มีการใช้งานตามเวลาที่กำหนด
+const inboxTtlRaw = process.env.INBOX_TTL_HOURS;
+const INBOX_TTL_H = inboxTtlRaw == null || inboxTtlRaw === "" ? 0 : Math.max(0, Number(inboxTtlRaw) || 0);
 async function cleanupInboxes() {
-  const res = { deleted: 0, kept: 0 };
-  const gid = E.GUILD_ID; if (!gid || !ctx.bot) return res;
-  const g = await ctx.bot.guilds.fetch(gid).catch(() => null); if (!g) return res;
-  const purgeDone = (await getMeta("inbox_purge")) === "1";
+  const res = { deleted: 0, kept: 0, missing: 0 };
+  const gid = E.GUILD_ID;
+  if (!gid || !ctx.bot) return res;
+  const g = await ctx.bot.guilds.fetch(gid).catch(() => null);
+  if (!g) return res;
   const rows = await q("select k,v from meta where k like 'inbox:%' and v!=''");
   for (const r of rows) {
     const uid = r.k.slice("inbox:".length), cid = r.v;
-    const pend = (await q("select 1 as x from treasury_pending where status='pending' and prompt_channel_id=? limit 1", [cid]).catch(() => []))[0];
-    if (pend) { res.kept++; continue; }
+    const channel = await g.channels.fetch(cid).catch(() => null);
+    if (!channel) {
+      await setMeta(r.k, "");
+      await setMeta("inbox_ts:" + uid, "");
+      res.missing++;
+      continue;
+    }
+    // คำถามที่รอยืนยันต้องเก็บไว้เสมอ แม้ผู้ดูแลตั้ง TTL ไว้
+    const pending = (await q("select 1 as x from treasury_pending where status='pending' and prompt_channel_id=? limit 1", [cid]).catch(() => []))[0];
     const ts = Number(await getMeta("inbox_ts:" + uid) || 0);
-    if (purgeDone && Date.now() - ts < INBOX_TTL_H * 3600e3) { res.kept++; continue; }
-    const ch = await g.channels.fetch(cid).catch(() => null);
-    if (ch) await ch.delete("ลบกล่องแจ้งเตือนส่วนตัวอัตโนมัติ (ไม่จำเป็น/หมดอายุ)").catch(e => console.error("ลบช่องไม่สำเร็จ:", e.message));
-    await setMeta(r.k, ""); res.deleted++;
+    const expired = INBOX_TTL_H > 0 && ts > 0 && Date.now() - ts >= INBOX_TTL_H * 3600e3;
+    if (pending || !expired) { res.kept++; continue; }
+    await channel.delete("ลบกล่องแจ้งเตือนส่วนตัวตาม INBOX_TTL_HOURS ที่ผู้ดูแลกำหนด");
+    await setMeta(r.k, "");
+    await setMeta("inbox_ts:" + uid, "");
+    res.deleted++;
   }
-  if (!purgeDone) await setMeta("inbox_purge", "1");
+  // ลบเฉพาะหมวดที่ว่างจริง ไม่ลบกล่องที่ยังมีการใช้งานหรือไม่อยู่ใน meta
   const catId = await getMeta("inbox_cat");
-  if (catId && res.deleted) {
+  if (catId && (res.deleted || res.missing)) {
+    const category = await g.channels.fetch(catId).catch(() => null);
     const all = await g.channels.fetch().catch(() => null);
-    const cat = await g.channels.fetch(catId).catch(() => null);
-    if (cat && all && !all.some(c => c.parentId === catId)) { await cat.delete("หมวดกล่องแจ้งเตือนว่าง").catch(() => {}); await setMeta("inbox_cat", ""); }
+    if (category?.type === ChannelType.GuildCategory && all && !all.some(ch => ch.parentId === catId)) {
+      await category.delete("หมวดกล่องแจ้งเตือนส่วนตัวว่าง").catch(() => {});
+      await setMeta("inbox_cat", "");
+    }
   }
-  if (res.deleted) console.log(`[inbox] ลบช่องส่วนตัวอัตโนมัติ ${res.deleted} ช่อง (คงไว้ ${res.kept})`);
+  if (res.deleted || res.missing) console.log(`[inbox] ลบกล่องหมดอายุ ${res.deleted} · เคลียร์อ้างอิงช่องที่หาย ${res.missing} · คงไว้ ${res.kept} (TTL ${INBOX_TTL_H || "ไม่จำกัด"} ชั่วโมง)`);
   return res;
 }
 async function announce(payload) {

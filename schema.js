@@ -20,6 +20,18 @@ export const SCHEMA = [
      created_at text default (datetime('now')),
      updated_at text
    );`,
+  // ฟอรัมโรลเพลย์แยกประเทศ: หนึ่ง Forum Channel ต่อหนึ่งประเทศในแต่ละเซิร์ฟเวอร์
+  `create table if not exists country_forums (
+     guild_id text not null,
+     code text not null,
+     forum_channel_id text not null,
+     created_by text not null,
+     created_at text default (datetime('now')),
+     updated_at text default (datetime('now')),
+     primary key (guild_id, code),
+     unique (guild_id, forum_channel_id)
+   );`,
+  `create index if not exists ix_country_forums_channel on country_forums(guild_id, forum_channel_id);`,
   // คลังกลางของสหภาพ แยกจากคลังประเทศสมาชิกอย่างเด็ดขาด
   `create table if not exists union_treasury_accounts (
      union_code text primary key,
@@ -805,6 +817,9 @@ const ALTERS = [
   "alter table training_sessions add column case_scores text not null default '{}'",
   "alter table training_completions add column training_version text default ''",
   "alter table union_treasury_accounts add column fee_revision integer not null default 0",
+  // v5.0.31: แยกการยอมรับราคา (buyer_ok/seller_ok) ออกจากลายเซ็นสัญญา
+  "alter table trade_deals add column buyer_signed integer not null default 0",
+  "alter table trade_deals add column seller_signed integer not null default 0",
   "alter table events add column channel_id text", // ใช้เรียกคืนข้อความ Discord เพื่อทำเครื่องหมายเมื่อวิเคราะห์เสร็จ
 ];
 
@@ -1178,6 +1193,9 @@ export async function ensureSchema() {
   ]);
 
   await ensureAlterColumns();
+  // ดีลที่เป็น signed/executed อยู่ก่อนแยกคอลัมน์ถือว่าคู่สัญญาเซ็นครบแล้วตามสถานะเดิม
+  // ไม่ backfill สถานะ agreed เพราะ buyer_ok/seller_ok ในสถานะนั้นหมายถึงการยอมรับราคา ไม่ใช่ลายเซ็น
+  await q("update trade_deals set buyer_signed=1,seller_signed=1 where status in ('signed','executed') and (coalesce(buyer_signed,0)=0 or coalesce(seller_signed,0)=0)");
   await ensureUnionCurrencyKindCompatibility();
   await ensureCurrencyOwnerIndexes();
   // Backfill ค่าเริ่มต้นต้องสำเร็จก่อนเปิดรับการสร้างสกุลเงิน เพราะ onContract ใช้คอลัมน์นี้

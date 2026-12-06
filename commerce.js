@@ -4,12 +4,13 @@
 // เจรจาได้ 2 โหมด: direct (เจรจาเองผ่านข้อเสนอ/ข้อความ) · bot (บอทตัวกลางรับ-ส่งใน DM เสนอจุดกึ่งกลางอัตโนมัติ)
 // กฎเหล็ก: ไม่ลบฟีเจอร์เดิม — โมดูลนี้เพิ่มทับระบบเดิมทั้งหมด
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
-import { q, sq, dm, COL, foot, sgn, fmt, getMeta, setMeta, today } from "./lib.js";
+import { q, sq, dm, sendPrivate, COL, foot, sgn, fmt, getMeta, setMeta, today } from "./lib.js";
 import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
 import { isSigned } from "./contract.js";
 import * as feed from "./feed.js";
 import * as featc from "./featcontract.js";
+import { dealActionSpecs, counterAcceptance } from "./deal-action-policy.js";
 
 const RC = RULES.commerce;
 const num = n => (Number.isFinite(n) ? Number(n).toPrecision(12) : "0");
@@ -108,17 +109,18 @@ function listingEmbed(r, { viewer = null, buttons = false } = {}) {
   return e;
 }
 const rows = components => new ActionRowBuilder().addComponents(...components);
-function dealButtons(d) {
-  const b = [];
-  if (d.status === "proposed" || d.status === "counter") {
-    b.push(new ButtonBuilder().setCustomId(`cm:ok:${d.id}`).setLabel("ตกลงราคา (ผู้ขาย)").setStyle(ButtonStyle.Success).setEmoji("✅"));
-    b.push(new ButtonBuilder().setCustomId(`cm:by:${d.id}`).setLabel("รับข้อเสนอปัจจุบัน").setStyle(ButtonStyle.Secondary).setEmoji("🤝"));
-    b.push(new ButtonBuilder().setCustomId(`cm:cn:${d.id}`).setLabel("ปฏิเสธ").setStyle(ButtonStyle.Danger).setEmoji("✖"));
-  }
-  if (d.status === "agreed") b.push(new ButtonBuilder().setCustomId(`cm:sg:${d.id}`).setLabel("เซ็นสัญญา").setStyle(ButtonStyle.Primary).setEmoji("✍️"));
-  if (d.status === "signed") b.push(new ButtonBuilder().setCustomId(`cm:ex:${d.id}`).setLabel("ผู้ขายส่งมอบ").setStyle(ButtonStyle.Success).setEmoji("📦"));
-  if (!["executed", "declined", "cancelled", "expired"].includes(d.status)) b.push(new ButtonBuilder().setCustomId(`cm:cx:${d.id}`).setLabel("ยกเลิกดีล").setStyle(ButtonStyle.Secondary));
-  return b.length ? rows(b) : null;
+function dealButtons(d, viewerId) {
+  const styles = { primary: ButtonStyle.Primary, secondary: ButtonStyle.Secondary, success: ButtonStyle.Success, danger: ButtonStyle.Danger };
+  const buttons = dealActionSpecs(d, viewerId).map(spec => {
+    const b = new ButtonBuilder()
+      .setCustomId(`cm:${spec.id}:${d.id}`)
+      .setLabel(spec.label)
+      .setStyle(styles[spec.style] ?? ButtonStyle.Secondary)
+      .setDisabled(Boolean(spec.disabled));
+    if (spec.emoji) b.setEmoji(spec.emoji);
+    return b;
+  });
+  return buttons.length ? [rows(buttons)] : [];
 }
 function dealEmbed(d, chat = []) {
   const e = new EmbedBuilder().setColor(COL.blue).setTitle(`ดีล #${d.id} · ${DEAL_TH[d.status] || d.status}`)
@@ -131,6 +133,9 @@ function dealEmbed(d, chat = []) {
       { name: "มูลค่ารวม", value: `**${usd(d.total_usd)}**`, inline: true },
       { name: "ความลับ", value: d.secret ? "🔒 ลับ — ไม่ประกาศทุกช่อง" : "เปิดเผย", inline: true },
     ).setFooter({ text: `ดีล #${d.id} · ${d.mode === "bot" ? "บอทกลางบันทึกข้อเสนอทุกฝั่ง" : "เจรจาเอง"}` }).setTimestamp();
+  if (["agreed", "signed", "executed"].includes(d.status)) {
+    e.addFields({ name: "ลายเซ็นสัญญา", value: `ผู้ซื้อ: ${d.buyer_signed ? "✅ ลงนามแล้ว" : "⌛ รอลงนาม"} · ผู้ขาย: ${d.seller_signed ? "✅ ลงนามแล้ว" : "⌛ รอลงนาม"}` });
+  }
   if (d.terms) e.addFields({ name: "เงื่อนไข/หมายเหตุ", value: d.terms.slice(0, 900) });
   const notes = chat.slice(-8).map(c => `${c.party === "bot" ? "🤖 บอทกลาง" : c.party === "buyer" ? "🧑💼 ผู้ซื้อ" : "🏭 ผู้ขาย"}: ${c.message}`).join("\n");
   if (notes) e.addFields({ name: "บันทึกการเจรจาล่าสุด", value: notes.slice(0, 1800) });
@@ -220,7 +225,13 @@ async function edit(i, say) {
   const r = (await q("select * from trade_listings where id=? and seller_id=?", [id, i.user.id]))[0];
   if (!r) return say("ไม่พบรายการของท่านด้วยรหัสนี้");
   const sets = [], args = [];
-  for (const [k, v] of [["price", i.options.getNumber("price")], ["qty", i.options.getNumber("qty")], ["detail", i.options.getString("detail")], ["spec", i.options.getString("spec")], ["image_url", i.options.getString("image_url")]]) {
+  const newQty = i.options.getNumber("qty");
+  if (newQty != null) {
+    const reserved = Number((await q("select coalesce(sum(qty),0) n from trade_deals where listing_id=? and status in ('proposed','counter','agreed','signed')", [id]))[0]?.n || 0);
+    const minimum = Number(r.qty_sold || 0) + reserved;
+    if (newQty < minimum) return say(`ลดจำนวนต่ำกว่า ${fmt(minimum)} ${r.unit} ไม่ได้ เพราะเป็นจำนวนที่ขายแล้วหรือถูกจองไว้ในดีลค้าง`);
+  }
+  for (const [k, v] of [["price", i.options.getNumber("price")], ["qty", newQty], ["detail", i.options.getString("detail")], ["spec", i.options.getString("spec")], ["image_url", i.options.getString("image_url")]]) {
     if (v != null) { sets.push(`${k}=?`); args.push(v); }
   }
   const sec = i.options.getBoolean("secret");
@@ -256,24 +267,30 @@ async function makeDeal(i, say, { mode, qtyOverride = null, priceOverride = null
   const block = await featc.pairFeatBlock(l.seller_code, g.c.code);
   if (block) return say(block);
   const qty = qtyOverride ?? i.options.getNumber("qty");
-  const remain = l.qty - (l.qty_sold || 0);
   if (!(qty > 0)) return say("จำนวนต้องมากกว่า 0");
-  if (qty > remain) return say(`สินค้าคงเหลือ ${fmt(remain)} ${l.unit} เท่านั้น (ขอ ${fmt(qty)})`);
+  const reserved = Number((await q("select coalesce(sum(qty),0) n from trade_deals where listing_id=? and status in ('proposed','counter','agreed','signed')", [l.id]))[0]?.n || 0);
+  const remain = Math.max(0, Number(l.qty || 0) - Number(l.qty_sold || 0) - reserved);
+  if (qty > remain) return say(`สินค้าที่จัดสรรได้เหลือ ${fmt(remain)} ${l.unit} เท่านั้น (หักจำนวนที่ถูกจองในดีลค้างแล้ว)`);
   const unitPrice = priceOverride ?? i.options.getNumber("price") ?? l.price;
+  if (!(unitPrice > 0) || !Number.isFinite(unitPrice)) return say("ราคาต่อหน่วยต้องมากกว่า 0");
   const total = qty * unitPrice;
   const buyerEco = g.e;
-  if (buyerEco.cash < total) return say(`เงินคงคลังของ ${g.c.code} มี ${usd(buyerEco.cash)} ไม่พอชำระ ${usd(total)} ลดจำนวนหรือรอรายได้เข้าก่อน`);
+  const committed = Number((await q("select coalesce(sum(total_usd),0) n from trade_deals where buyer_id=? and status in ('proposed','counter','agreed','signed')", [i.user.id]))[0]?.n || 0);
+  if (buyerEco.cash < committed + total) return say(`เงินคงคลังของ ${g.c.code} มี ${usd(buyerEco.cash)} · มีภาระจากดีลค้าง ${usd(committed)} · ข้อเสนอใหม่นี้ต้องใช้ ${usd(total)} จึงยังไม่พอ`);
   const openDeals = (await q("select count(*) n from trade_deals where buyer_id=? and status in ('proposed','counter','agreed','signed')", [i.user.id]))[0].n;
   if (openDeals >= RC.maxOpenDeals) return say(`ท่านมีดีลค้าง ${openDeals} รายการ (เพดาน ${RC.maxOpenDeals}) ปิดดีลเดิมก่อน`);
-  const ins = await q(`insert into trade_deals (listing_id,buyer_code,buyer_id,seller_code,seller_id,qty,unit_price,total_usd,mode,secret,status,terms,expires_at,created_at) values (?,?,?,?,?,?,?,?,?,?,?,?,datetime('now','+${RC.offerHours} hours'),datetime('now'))`,
+  const ins = await q(`insert into trade_deals (listing_id,buyer_code,buyer_id,seller_code,seller_id,qty,unit_price,total_usd,mode,secret,status,terms,buyer_ok,seller_ok,expires_at,created_at) values (?,?,?,?,?,?,?,?,?,?,?,?,1,0,datetime('now','+${RC.offerHours} hours'),datetime('now'))`,
     [l.id, g.c.code, i.user.id, l.seller_code, l.seller_id, qty, unitPrice, total, mode || "direct", l.secret, "proposed", note]);
   const dealId = ins.meta?.last_row_id || (await q("select max(id) id from trade_deals where buyer_id=?", [i.user.id]))[0].id;
   await q("insert into trade_chat (deal_id,party,via,message,price,qty) values (?,?,?,?,?,?)", [dealId, "buyer", mode || "direct", note || `เสนอซื้อ ${fmt(qty)} ${l.unit} ที่ ${usd(unitPrice)}/หน่วย รวม ${usd(total)}`, unitPrice, qty]);
   await logTrade("deal_offer", `ดีล #${dealId} เสนอซื้อ #${l.id} · ${MODE_TH[mode || "direct"]}`, { dealId, listingId: l.id, actorCode: g.c.code, actorId: i.user.id, amount: total });
   const d = (await q("select * from trade_deals where id=?", [dealId]))[0];
   const chat = await q("select * from trade_chat where deal_id=? order by id", [dealId]);
-  await dm(l.seller_id, { content: `มีข้อเสนอซื้อสินค้าจาก **${g.c.code}** สู่สินค้า #${l.id} (${l.title})`, embeds: [dealEmbed(d, chat)], components: dealButtons(d) || [] }, true);
-  return say({ embeds: [dealEmbed(d, chat)], content: `เสนอซื้อดีล #${dealId} แล้ว (${MODE_TH[mode || "direct"]}) · รอผู้ขายตอบรับหรือเจรจา · ดูสถานะด้วย /commerce deal id:${dealId}` });
+  const delivered = await sendPrivate(l.seller_id, {
+    content: `มีข้อเสนอซื้อสินค้าจาก **${g.c.code}** สู่สินค้า #${l.id} (${l.title})`,
+    embeds: [dealEmbed(d, chat)], components: dealButtons(d, l.seller_id),
+  }, true);
+  return say({ embeds: [dealEmbed(d, chat)], components: dealButtons(d, i.user.id), content: `เสนอซื้อดีล #${dealId} แล้ว (${MODE_TH[mode || "direct"]}) · ${delivered.ok ? (delivered.via === "inbox" ? "ส่งไปยังกล่องส่วนตัวในเซิร์ฟเวอร์ของผู้ขายแล้ว" : "แจ้งผู้ขายแล้ว") : "⚠️ บันทึกดีลแล้ว แต่แจ้งผู้ขายไม่สำเร็จ กรุณาแจ้งผู้ขายให้เปิด /commerce deals"} · ดูสถานะด้วย /commerce deal id:${dealId}` });
 }
 
 async function deals(i, say) {
@@ -291,7 +308,7 @@ async function dealView(i, say) {
   const d = (await q("select * from trade_deals where id=? and (buyer_id=? or seller_id=?)", [id, i.user.id, i.user.id]))[0];
   if (!d) return say("ไม่พบดีลนี้ในความรับผิดชอบของท่าน");
   const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
-  return say({ embeds: [dealEmbed(d, chat)], components: dealButtons(d) || [] });
+  return say({ embeds: [dealEmbed(d, chat)], components: dealButtons(d, i.user.id) });
 }
 
 async function counter(i, say) {
@@ -301,10 +318,20 @@ async function counter(i, say) {
   if (!d) return say("ไม่พบดีลนี้");
   if (!["proposed", "counter"].includes(d.status)) return say(`ดีลสถานะ ${DEAL_TH[d.status]} ไม่สามารถเสนอราคาใหม่ได้แล้ว`);
   const price = i.options.getNumber("price"), qty = i.options.getNumber("qty") ?? d.qty;
+  if (!(price > 0) || !(qty > 0)) return say("ราคาและจำนวนต้องมากกว่า 0");
+  const listing = (await q("select * from trade_listings where id=?", [d.listing_id]))[0];
+  if (!listing || ["removed", "sold", "expired"].includes(listing.status)) return say("รายการสินค้าต้นทางถูกลบ/ขายหมด/หมดอายุแล้ว จึงไม่สามารถแก้ข้อเสนอได้");
+  const otherReserved = Number((await q(`select coalesce(sum(qty),0) n from trade_deals where listing_id=? and id<>? and status in ('proposed','counter','agreed','signed')`, [d.listing_id, id]))[0]?.n || 0);
+  const remain = Number(listing.qty || 0) - Number(listing.qty_sold || 0) - otherReserved;
+  if (qty > remain) return say(`จำนวนที่ยังจัดสรรได้เหลือ ${fmt(Math.max(0, remain))} ${listing.unit} เท่านั้น (รวมดีลค้างอื่นแล้ว)`);
   const total = price * qty;
   const party = d.buyer_id === i.user.id ? "buyer" : "seller";
+  const buyerEco = d.buyer_id === i.user.id ? g.e : await economy.loadEco(d.buyer_code);
+  const otherCommitments = Number((await q("select coalesce(sum(total_usd),0) n from trade_deals where buyer_id=? and id<>? and status in ('proposed','counter','agreed','signed')", [d.buyer_id, id]))[0]?.n || 0);
+  if (!buyerEco || Number(buyerEco.cash) < otherCommitments + total) return say(`เงินคงคลังของผู้ซื้อ ${d.buyer_code} ไม่พอเมื่อรวมภาระดีลค้าง ${usd(otherCommitments)} และข้อเสนอใหม่นี้ ${usd(total)}`);
   const msg = i.options.getString("message") || `${party === "buyer" ? "ผู้ซื้อ" : "ผู้ขาย"}เสนอใหม่ ${fmt(qty)} หน่วย ที่ ${usd(price)}/หน่วย รวม ${usd(total)}`;
-  await q("update trade_deals set unit_price=?,qty=?,total_usd=?,status='counter',updated_at=datetime('now') where id=?", [price, qty, total, id]);
+  const accepted = counterAcceptance(d, i.user.id);
+  await q("update trade_deals set unit_price=?,qty=?,total_usd=?,buyer_ok=?,seller_ok=?,status='counter',updated_at=datetime('now') where id=?", [price, qty, total, accepted.buyerOk, accepted.sellerOk, id]);
   await q("insert into trade_chat (deal_id,party,via,message,price,qty) values (?,?,?,?,?,?)", [id, party, d.mode, msg, price, qty]);
   await logTrade("deal_counter", `เสนอราคาใหม่ ${party}`, { dealId: id, actorCode: g.c.code, actorId: i.user.id, amount: total });
   let botNote = null;
@@ -320,8 +347,8 @@ async function counter(i, say) {
   const nd = (await q("select * from trade_deals where id=?", [id]))[0];
   const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
   const other = d.buyer_id === i.user.id ? d.seller_id : d.buyer_id;
-  await dm(other, { embeds: [dealEmbed(nd, chat)], components: dealButtons(nd) || [], content: botNote || `มีข้อเสนอใหม่ในดีล #${id}` }, true);
-  return say({ embeds: [dealEmbed(nd, chat)], content: botNote ? botNote + "\nข้อเสนอของท่านถูกส่งถึงคู่สัญญาแล้ว" : "ส่งข้อเสนอใหม่แล้ว" });
+  const delivered = await sendPrivate(other, { embeds: [dealEmbed(nd, chat)], components: dealButtons(nd, other), content: botNote || `มีข้อเสนอใหม่ในดีล #${id}` }, true);
+  return say({ embeds: [dealEmbed(nd, chat)], components: dealButtons(nd, i.user.id), content: `${botNote ? botNote + "\n" : ""}${delivered.ok ? "ส่งข้อเสนอใหม่ถึงคู่สัญญาแล้ว" : "⚠️ บันทึกข้อเสนอแล้ว แต่แจ้งคู่สัญญาไม่สำเร็จ"}` });
 }
 
 async function note(i, say) {
@@ -333,8 +360,14 @@ async function note(i, say) {
   const party = d.buyer_id === i.user.id ? "buyer" : "seller";
   await q("insert into trade_chat (deal_id,party,via,message) values (?,?,?,?)", [id, party, d.mode, message]);
   const other = d.buyer_id === i.user.id ? d.seller_id : d.buyer_id;
-  await dm(other, { embeds: [dealEmbed(d, await q("select * from trade_chat where deal_id=? order by id", [id]))], content: `📨 ข้อความจาก${party === "buyer" ? "ผู้ซื้อ" : "ผู้ขาย"}ในดีล #${id}:\n${message}` }, true);
-  return say("บันทึกข้อความส่งถึงคู่สัญญาแล้ว");
+  const delivered = await sendPrivate(other, {
+    embeds: [dealEmbed(d, await q("select * from trade_chat where deal_id=? order by id", [id]))],
+    components: dealButtons(d, other),
+    content: `📨 ข้อความจาก${party === "buyer" ? "ผู้ซื้อ" : "ผู้ขาย"}ในดีล #${id}:\n${message}`,
+  }, true);
+  return say(delivered.ok
+    ? `บันทึกข้อความและส่งถึงคู่สัญญาแล้ว${delivered.via === "inbox" ? " (ผ่านกล่องส่วนตัวในเซิร์ฟเวอร์)" : ""}`
+    : "บันทึกข้อความไว้ในดีลแล้ว แต่ส่งแจ้งคู่สัญญาไม่สำเร็จ กรุณาให้คู่สัญญาเปิด /commerce deal เพื่อตรวจสอบ");
 }
 
 async function signDeal(i, say) {
@@ -343,21 +376,34 @@ async function signDeal(i, say) {
   const d = (await q("select * from trade_deals where id=? and (buyer_id=? or seller_id=?)", [id, i.user.id, i.user.id]))[0];
   if (!d) return say("ไม่พบดีลนี้");
   if (d.status !== "agreed") return say(`ดีลต้องตกลงราคาแล้ว (${DEAL_TH.agreed}) ก่อนเซ็นได้ · สถานะปัจจุบัน: ${DEAL_TH[d.status]}`);
-  const buyerOk = d.buyer_id === i.user.id ? 1 : d.buyer_ok;
-  const sellerOk = d.seller_id === i.user.id ? 1 : d.seller_ok;
-  await q("update trade_deals set buyer_ok=?,seller_ok=?,updated_at=datetime('now') where id=?", [buyerOk, sellerOk, id]);
+  const signatureColumn = String(d.buyer_id) === String(i.user.id) ? "buyer_signed" : "seller_signed";
+  const alreadySigned = Number(d[signatureColumn] || 0) === 1;
+  if (alreadySigned) return say("ระบบบันทึกลายเซ็นของท่านแล้ว กำลังรออีกฝ่ายลงนาม");
+  // อัปเดตเฉพาะลายเซ็นของผู้กด ป้องกันการลงนามพร้อมกันแล้วค่าอีกฝ่ายถูกเขียนทับ
+  await q(`update trade_deals set ${signatureColumn}=1,updated_at=datetime('now') where id=? and status='agreed'`, [id]);
   await q("insert into trade_chat (deal_id,party,via,message) values (?,?,?,?)", [id, d.buyer_id === i.user.id ? "buyer" : "seller", "direct", "✍️ เซ็นสัญญาการค้าแล้ว"]);
-  const nd = (await q("select * from trade_deals where id=?", [id]))[0];
-  if (nd.buyer_ok && nd.seller_ok) {
-    await q("update trade_deals set status='signed',signed_at=datetime('now') where id=?", [id]);
+  let nd = (await q("select * from trade_deals where id=?", [id]))[0];
+  if (nd.buyer_signed && nd.seller_signed) {
+    const transitioned = await q("update trade_deals set status='signed',signed_at=datetime('now') where id=? and status='agreed' and buyer_signed=1 and seller_signed=1 returning id", [id]);
+    nd = (await q("select * from trade_deals where id=?", [id]))[0];
+    if (transitioned.length) {
     await logTrade("deal_signed", `เซ็นสัญญาครบทั้งสองฝ่าย ดีล #${id}`, { dealId: id, amount: nd.total_usd });
-    const done = (await q("select * from trade_deals where id=?", [id]))[0];
-    const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
-    for (const uid of [done.buyer_id, done.seller_id]) await dm(uid, { embeds: [dealEmbed(done, chat)], content: `✍️ สัญญาดีล #${id} เซ็นครบทั้งสองฝ่ายแล้ว รอผู้ขายส่งมอบด้วย /commerce execute` }, true);
-    if (!done.secret) await feed.post("commerce", { embeds: [new EmbedBuilder().setColor(COL.up).setTitle("สัญญาการค้าลงนามแล้ว").setDescription(`ดีล #${id} · ${done.buyer_code} ↔ ${done.seller_code} · ${usd(done.total_usd)} (${fmt(done.qty)} หน่วย)`).setFooter({ text: "ดีลลับจะไม่ถูกประกาศในช่องนี้" }).setTimestamp()] });
-    return say({ embeds: [dealEmbed(done, chat)], content: `✍️ สัญญาดีล #${id} เซ็นครบแล้ว รอผู้ขายส่งมอบ` });
+      const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
+      for (const uid of [nd.buyer_id, nd.seller_id]) await dm(uid, {
+        embeds: [dealEmbed(nd, chat)], components: dealButtons(nd, uid),
+        content: `✍️ สัญญาดีล #${id} เซ็นครบทั้งสองฝ่ายแล้ว${String(uid) === String(nd.seller_id) ? " · ท่านสามารถกดปุ่มผู้ขายส่งมอบหรือใช้ /commerce execute" : " · กำลังรอผู้ขายส่งมอบ"}`,
+      }, true);
+      if (!nd.secret) await feed.post("commerce", { embeds: [new EmbedBuilder().setColor(COL.up).setTitle("สัญญาการค้าลงนามแล้ว").setDescription(`ดีล #${id} · ${nd.buyer_code} ↔ ${nd.seller_code} · ${usd(nd.total_usd)} (${fmt(nd.qty)} หน่วย)`).setFooter({ text: "ดีลลับจะไม่ถูกประกาศในช่องนี้" }).setTimestamp()] });
+    }
+    if (nd.status === "signed") return say({ embeds: [dealEmbed(nd, await q("select * from trade_chat where deal_id=? order by id", [id]))], content: `✍️ สัญญาดีล #${id} เซ็นครบแล้ว รอผู้ขายส่งมอบ` });
   }
-  return say(`ได้รับลายเซ็นของท่านแล้ว รออีกฝ่ายเซ็น (ดีล #${id})`);
+  const pending = (await q("select * from trade_deals where id=?", [id]))[0];
+  const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
+  for (const uid of [pending.buyer_id, pending.seller_id]) await dm(uid, {
+    embeds: [dealEmbed(pending, chat)], components: dealButtons(pending, uid),
+    content: `✍️ ${d.buyer_id === i.user.id ? d.buyer_code : d.seller_code} ลงนามแล้ว · ${String(uid) === String(i.user.id) ? "ระบบบันทึกลายเซ็นของท่านเรียบร้อย" : "กรุณาตรวจสอบและลงนามในดีลนี้"}`,
+  }, true);
+  return say({ embeds: [dealEmbed(pending, chat)], content: `ได้รับลายเซ็นของท่านแล้ว รออีกฝ่ายเซ็น (ดีล #${id})` });
 }
 
 async function execute(i, say) {
@@ -365,13 +411,20 @@ async function execute(i, say) {
   const id = i.options.getInteger("id");
   const d = (await q("select * from trade_deals where id=? and seller_id=?", [id, i.user.id]))[0];
   if (!d) return say("ดีลนี้ไม่ใช่ของท่านในฐานะผู้ขาย");
-  if (d.status !== "signed") return say(`ต้องเซ็นสัญญาครบก่อนส่งมอบ · สถานะ: ${DEAL_TH[d.status]}`);
+  if (d.status !== "signed") return say(`ต้องเซ็นสัญญาครบก่อนส่งมอบ · สถานะ: ${DEAL_TH[d.status] || d.status}`);
+  const listing = (await q("select * from trade_listings where id=?", [d.listing_id]))[0];
+  if (!listing) return say("ไม่พบระเบียนสินค้าต้นทาง จึงหยุดการส่งมอบไว้เพื่อป้องกันการตัดเงินโดยไม่มีสต็อก");
+  const otherReserved = Number((await q("select coalesce(sum(qty),0) n from trade_deals where listing_id=? and id<>? and status in ('proposed','counter','agreed','signed')", [d.listing_id, id]))[0]?.n || 0);
+  const available = Math.max(0, Number(listing.qty || 0) - Number(listing.qty_sold || 0) - otherReserved);
+  if (Number(d.qty) > available) return say(`สต็อกที่จัดสรรให้ดีลนี้ไม่พอ (พร้อมส่ง ${fmt(available)} ${listing.unit} · ดีลนี้ต้องส่ง ${fmt(d.qty)}) กรุณาให้ผู้ขายตรวจสอบรายการสินค้า`);
   const flow = await economy.applyTradeFlow(d.seller_code, d.buyer_code, d.total_usd, { ref: `deal:${d.id}` });
   if (flow.error) return say(flow.error);
-  await q("update trade_deals set status='executed',exec_at=datetime('now'),updated_at=datetime('now') where id=?", [id]);
-  await q("update trade_listings set qty_sold=qty_sold+?,updated_at=datetime('now') where id=? and status='active'", [d.qty, d.listing_id]);
+  await q("update trade_deals set status='executed',exec_at=datetime('now'),updated_at=datetime('now') where id=? and status='signed'", [id]);
+  // ปรับยอดขายแม้ผู้ขายปิด/ลบประกาศหลังเปิดดีลไว้; การปิดประกาศไม่ยกเลิกสัญญาที่ลงนามแล้ว
+  const stockUpdate = await q("update trade_listings set qty_sold=coalesce(qty_sold,0)+?,updated_at=datetime('now') where id=? and coalesce(qty_sold,0)+?<=qty returning id", [d.qty, d.listing_id, d.qty]);
+  if (!stockUpdate.length) console.error(`[commerce] ดีล #${id} บันทึกการชำระแล้ว แต่ตัดสต็อก #${d.listing_id} ไม่สำเร็จ กรุณาตรวจสอบบัญชีการค้า`);
   const l = (await q("select * from trade_listings where id=?", [d.listing_id]))[0];
-  if (l && l.qty - (l.qty_sold || 0) <= 0) await q("update trade_listings set status='sold' where id=?", [d.listing_id]);
+  if (l && l.status === "active" && l.qty - (l.qty_sold || 0) <= 0) await q("update trade_listings set status='sold' where id=? and status='active'", [d.listing_id]);
   await logTrade("deal_executed", `ส่งมอบดีล #${id}`, { dealId: id, listingId: d.listing_id, actorCode: d.seller_code, actorId: i.user.id, amount: d.total_usd });
   const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
   const done = (await q("select * from trade_deals where id=?", [id]))[0];
@@ -381,7 +434,7 @@ async function execute(i, say) {
       { name: "ผู้ขายได้รับสุทธิ", value: `${usd(flow.sellerNet)} · เพิ่มทุนสำรอง ${usd(flow.reserveAdd)}`, inline: true },
       { name: "ผู้ซื้อเสียศุลกากร", value: `${usd(flow.tariff)} (${flow.tariffPct}%) เข้าคลังรัฐ`, inline: true },
     ).setFooter({ text: "บันทึกส่งออก/นำเข้าและเศรษฐกิจของทั้งสองประเทศเรียบร้อยแล้ว" }).setTimestamp();
-  for (const uid of [done.buyer_id, done.seller_id]) await dm(uid, { embeds: [dealEmbed(done, chat), summary] }, true);
+  for (const uid of [done.buyer_id, done.seller_id]) await dm(uid, { embeds: [dealEmbed(done, chat), summary], components: dealButtons(done, uid) }, true);
   if (!done.secret) await feed.post("commerce", { embeds: [summary.setDescription(`${done.seller_code} ส่งออกให้ ${done.buyer_code} · ดีล #${id}`)] });
   return say({ embeds: [summary, dealEmbed(done, chat)] });
 }
@@ -395,7 +448,10 @@ async function cancel(i, say) {
   await q("update trade_deals set status='cancelled',updated_at=datetime('now') where id=?", [id]);
   await q("insert into trade_chat (deal_id,party,via,message) values (?,?,?,?)", [id, d.buyer_id === i.user.id ? "buyer" : "seller", "direct", "ยกเลิกดีลก่อนส่งมอบ"]);
   await logTrade("deal_cancel", `ยกเลิกดีล #${id}`, { dealId: id });
-  await dm(d.buyer_id === i.user.id ? d.seller_id : d.buyer_id, { content: `ดีล #${id} ถูกยกเลิกโดยคู่สัญญาแล้ว` }, true);
+  const updated = (await q("select * from trade_deals where id=?", [id]))[0];
+  const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
+  const other = d.buyer_id === i.user.id ? d.seller_id : d.buyer_id;
+  await dm(other, { content: `ดีล #${id} ถูกยกเลิกโดยคู่สัญญาแล้ว`, embeds: [dealEmbed(updated, chat)], components: [] }, true);
   return say(`ยกเลิกดีล #${id} แล้ว (ไม่มีการเคลื่อนไหวทางการเงิน)`);
 }
 
@@ -446,73 +502,122 @@ export async function handle(i, say) {
 // ================= ปุ่ม cm: =================
 export async function onButton(i, act, a1) {
   const id = Number(a1);
+  if (!Number.isSafeInteger(id) || id <= 0) return i.reply({ content: "รหัสดีลไม่ถูกต้อง", flags: 64 });
+
   if (act === "od" || act === "ob") {
-    // ปุ่มเสนอซื้อจากหน้าสินค้า: สร้างดีลโหมด direct/bot ด้วยราคาประกาศและจำนวน 1 หน่วยเป็นตัวตั้งต้น
-    const mode = act === "ob" ? "bot" : "direct";
+    // ปุ่มเสนอซื้อจากหน้าสินค้า: ตอบรับแบบ Ephemeral ก่อนทำงานกับ D1
     const l = (await q("select * from trade_listings where id=? and status='active'", [id]))[0];
     if (!l) return i.reply({ content: "สินค้านี้ปิดขายแล้ว", flags: 64 });
     if (l.secret) return i.reply({ content: "รายการนี้เป็นความลับทางการค้า: ผู้ขายจะเชิญคู่ค้าโดยตรง และจะไม่ปรากฏในช่องสาธารณะ", flags: 64 });
     if (l.seller_id === i.user.id) return i.reply({ content: "ไม่สามารถเสนอซื้อสินค้าของตนเองได้", flags: 64 });
-    const say = async p => i.reply({ ...p, flags: p.flags ?? 64 }).catch(() => i.followUp({ ...p, flags: 64 }));
-    await makeDeal(i, say, { mode, listingId: id, qtyOverride: 1, note: `เสนอซื้อจากปุ่มหน้าสินค้า #${id} (${MODE_TH[mode]})` });
+    await i.deferReply({ flags: 64 });
+    const say = async p => i.editReply(typeof p === "string" ? { content: p } : p);
+    await makeDeal(i, say, { mode: act === "ob" ? "bot" : "direct", listingId: id, qtyOverride: 1, note: `เสนอซื้อจากปุ่มหน้าสินค้า #${id} (${act === "ob" ? "บอทตัวกลาง" : "เจรจาเอง"})` });
     return true;
   }
+
   const d = (await q("select * from trade_deals where id=?", [id]))[0];
   if (!d) return i.reply({ content: "ไม่พบดีลนี้", flags: 64 });
-  const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
-  const otherId = d.buyer_id === i.user.id ? d.seller_id : d.buyer_id;
-  if (["ok", "by", "cn"].includes(act)) await i.deferUpdate().catch(() => {});   // ปุ่มที่แก้ข้อความเดิม: ยอมรับ/รับข้อเสนอ/ปฏิเสธ
+  const isParty = [String(d.buyer_id), String(d.seller_id)].includes(String(i.user.id));
+  const privateSay = async p => i.followUp({ ...(typeof p === "string" ? { content: p } : p), flags: 64 }).catch(() => {});
+  const fakeCommand = () => ({
+    user: i.user,
+    options: { getInteger: () => id, getString: () => null, getNumber: () => null, getBoolean: () => null },
+  });
+  const updateOwnMessage = async (updated, content = null) => {
+    const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
+    await i.message.edit({
+      content: content ?? null,
+      embeds: [dealEmbed(updated, chat)],
+      components: dealButtons(updated, i.user.id),
+      allowedMentions: { parse: [] },
+    }).catch(e => console.error(`[commerce] อัปเดตข้อความปุ่มดีล #${id} ไม่สำเร็จ:`, e.message));
+  };
+
   switch (act) {
-    case "ok": { // ผู้ขายตกลงราคา
-      if (d.seller_id !== i.user.id) return i.reply({ content: "เฉพาะผู้ขายกดตกลงราคาได้", flags: 64 });
-      if (!["proposed", "counter"].includes(d.status)) return i.reply({ content: `สถานะ ${DEAL_TH[d.status]} ไม่สามารถตกลงราคาได้`, flags: 64 });
-      await q("update trade_deals set status='agreed',seller_ok=1,updated_at=datetime('now') where id=?", [id]);
+    case "ok": {
+      if (String(d.seller_id) !== String(i.user.id)) return i.reply({ content: "เฉพาะผู้ขายเท่านั้นที่กดตกลงราคาได้", flags: 64 });
+      if (!["proposed", "counter"].includes(d.status)) return i.reply({ content: `สถานะ ${DEAL_TH[d.status] || d.status} ไม่สามารถตกลงราคาได้`, flags: 64 });
+      if (!d.buyer_ok || d.seller_ok) return i.reply({ content: "ข้อเสนอนี้ถูกยอมรับ/เปลี่ยนสถานะแล้ว กรุณาเปิด /commerce deal เพื่อตรวจสอบล่าสุด", flags: 64 });
+      await i.deferUpdate();
+      const accepted = await q("update trade_deals set status='agreed',buyer_ok=1,seller_ok=1,updated_at=datetime('now') where id=? and status in ('proposed','counter') and buyer_ok=1 and coalesce(seller_ok,0)=0 returning id", [id]);
+      if (!accepted.length) {
+        await i.followUp({ content: "ข้อเสนอนี้ถูกเปลี่ยนหรือดำเนินการแล้ว กรุณาเปิดดีลล่าสุด", flags: 64 }).catch(() => {});
+        const current = (await q("select * from trade_deals where id=?", [id]))[0];
+        if (current) await updateOwnMessage(current);
+        return true;
+      }
       await q("insert into trade_chat (deal_id,party,via,message) values (?,?,?,?)", [id, "seller", d.mode, "✅ ผู้ขายตกลงราคาและเงื่อนไขปัจจุบัน"]);
       const nd = (await q("select * from trade_deals where id=?", [id]))[0];
-      await dm(d.buyer_id, { embeds: [dealEmbed(nd, await q("select * from trade_chat where deal_id=? order by id", [id]))], components: dealButtons(nd) || [], content: "✅ ผู้ขายตกลงราคาแล้ว · ทั้งสองฝ่ายกดเซ็นสัญญาได้ (/commerce sign)" }, true);
-      await i.update({ embeds: [dealEmbed(nd, await q("select * from trade_chat where deal_id=? order by id", [id]))], components: dealButtons(nd) || [] }).catch(() => {});
+      const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
+      await sendPrivate(d.buyer_id, { embeds: [dealEmbed(nd, chat)], components: dealButtons(nd, d.buyer_id), content: "✅ ผู้ขายตกลงราคาแล้ว · กรุณาตรวจสอบและเซ็นสัญญา" }, true);
+      await updateOwnMessage(nd, "ผู้ขายตกลงราคาแล้ว · ขั้นตอนถัดไปคือเซ็นสัญญาทั้งสองฝ่าย");
       return true;
     }
-    case "by": { // ฝั่งกดปุ่มยอมรับข้อเสนอปัจจุบันของตนเอง (ทั้งคู่กดได้) · ครบสองฝั่งจึงตกลงราคา
-      if (![d.buyer_id, d.seller_id].includes(i.user.id)) return i.reply({ content: "ไม่ใช่คู่สัญญาของดีลนี้", flags: 64 });
-      if (!["proposed", "counter"].includes(d.status)) return i.reply({ content: "ดีลไม่อยู่ในสถานะเจรจา", flags: 64 });
-      const buyerOk = d.buyer_id === i.user.id ? 1 : d.buyer_ok;
-      const sellerOk = d.seller_id === i.user.id ? 1 : d.seller_ok;
-      const both = buyerOk && sellerOk;
-      await q("update trade_deals set buyer_ok=?,seller_ok=?,status=?,updated_at=datetime('now') where id=?", [buyerOk, sellerOk, both ? "agreed" : d.status, id]);
-      await q("insert into trade_chat (deal_id,party,via,message) values (?,?,?,?)", [id, d.buyer_id === i.user.id ? "buyer" : "seller", d.mode, both ? "🤝 ทั้งสองฝ่ายยอมรับข้อเสนอปัจจุบัน · ตกลงราคาแล้ว" : "🤝 ฝ่ายนี้ยอมรับข้อเสนอปัจจุบัน รออีกฝ่ายตอบรับ"]);
+    case "by": {
+      if (!isParty) return i.reply({ content: "ไม่ใช่คู่สัญญาของดีลนี้", flags: 64 });
+      if (!["proposed", "counter"].includes(d.status)) return i.reply({ content: "ดีลไม่อยู่ในสถานะเจรจาแล้ว", flags: 64 });
+      const already = String(d.buyer_id) === String(i.user.id) ? Number(d.buyer_ok || 0) : Number(d.seller_ok || 0);
+      if (already) return i.reply({ content: "ระบบบันทึกว่าท่านยอมรับข้อเสนอปัจจุบันแล้ว", flags: 64 });
+      await i.deferUpdate();
+      await q(`update trade_deals
+        set buyer_ok=case when buyer_id=? then 1 else coalesce(buyer_ok,0) end,
+            seller_ok=case when seller_id=? then 1 else coalesce(seller_ok,0) end,
+            status=case when (buyer_id=? or coalesce(buyer_ok,0)=1) and (seller_id=? or coalesce(seller_ok,0)=1) then 'agreed' else status end,
+            updated_at=datetime('now')
+        where id=? and status in ('proposed','counter')`, [i.user.id, i.user.id, i.user.id, i.user.id, id]);
       const nd = (await q("select * from trade_deals where id=?", [id]))[0];
-      await dm(otherId, { embeds: [dealEmbed(nd, await q("select * from trade_chat where deal_id=? order by id", [id]))], components: dealButtons(nd) || [], content: both ? "🤝 ดีลตกลงราคาแล้ว · ทั้งสองฝ่ายกดเซ็นสัญญาได้ (/commerce sign)" : "🤝 คู่สัญญายอมรับข้อเสนอของท่านแล้ว กดรับข้อเสนอปัจจุบันเพื่อตกลงราคา" }, true);
-      await i.update({ embeds: [dealEmbed(nd, await q("select * from trade_chat where deal_id=? order by id", [id]))], components: dealButtons(nd) || [] }).catch(() => {});
+      const both = nd.status === "agreed";
+      await q("insert into trade_chat (deal_id,party,via,message) values (?,?,?,?)", [id, String(d.buyer_id) === String(i.user.id) ? "buyer" : "seller", d.mode, both ? "🤝 ทั้งสองฝ่ายยอมรับข้อเสนอปัจจุบัน · ตกลงราคาแล้ว" : "🤝 ฝ่ายนี้ยอมรับข้อเสนอปัจจุบัน รออีกฝ่ายตอบรับ"]);
+      const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
+      const otherId = String(d.buyer_id) === String(i.user.id) ? d.seller_id : d.buyer_id;
+      await sendPrivate(otherId, { embeds: [dealEmbed(nd, chat)], components: dealButtons(nd, otherId), content: both ? "🤝 ดีลตกลงราคาแล้ว · กรุณาตรวจสอบและเซ็นสัญญา" : "🤝 คู่สัญญายอมรับข้อเสนอปัจจุบันแล้ว กรุณาตรวจสอบดีล" }, true);
+      await updateOwnMessage(nd, both ? "ทั้งสองฝ่ายยอมรับราคาแล้ว · กรุณาเซ็นสัญญา" : "บันทึกการยอมรับของท่านแล้ว · รออีกฝ่ายตอบรับ");
       return true;
     }
     case "cn": {
-      if (![d.buyer_id, d.seller_id].includes(i.user.id)) return i.reply({ content: "ไม่ใช่คู่สัญญาของดีลนี้", flags: 64 });
-      await q("update trade_deals set status='declined',updated_at=datetime('now') where id=?", [id]);
+      if (!isParty) return i.reply({ content: "ไม่ใช่คู่สัญญาของดีลนี้", flags: 64 });
+      if (!["proposed", "counter"].includes(d.status)) return i.reply({ content: "ดีลไม่อยู่ในสถานะที่ปฏิเสธข้อเสนอได้", flags: 64 });
+      await i.deferUpdate();
+      await q("update trade_deals set status='declined',updated_at=datetime('now') where id=? and status in ('proposed','counter')", [id]);
       await logTrade("deal_decline", `ปฏิเสธดีล #${id}`, { dealId: id, actorId: i.user.id });
-      await dm(otherId, { content: `คู่สัญญาปฏิเสธข้อเสนอในดีล #${id}` }, true);
-      await i.update({ embeds: [], components: [], content: `ดีล #${id} ถูกปฏิเสธแล้ว` }).catch(() => {});
+      const nd = (await q("select * from trade_deals where id=?", [id]))[0];
+      const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
+      const otherId = String(d.buyer_id) === String(i.user.id) ? d.seller_id : d.buyer_id;
+      await sendPrivate(otherId, { content: `คู่สัญญาปฏิเสธข้อเสนอในดีล #${id}`, embeds: [dealEmbed(nd, chat)], components: [] }, true);
+      await i.message.edit({ content: `ดีล #${id} ถูกปฏิเสธแล้ว`, embeds: [dealEmbed(nd, chat)], components: [], allowedMentions: { parse: [] } }).catch(() => {});
       return true;
     }
     case "sg": {
-      const say = async p => i.reply({ ...p, flags: 64 }).catch(() => {});
-      await signDeal({ commandName: "commerce", user: i.user, options: { getInteger: () => id, getString: () => null, getNumber: () => null, getBoolean: () => null }, reply: say, followUp: say }, say);
-      await i.update({ components: dealButtons((await q("select * from trade_deals where id=?", [id]))[0]) }).catch(() => {});
+      if (!isParty) return i.reply({ content: "ไม่ใช่คู่สัญญาของดีลนี้", flags: 64 });
+      if (d.status !== "agreed") return i.reply({ content: `ต้องตกลงราคาก่อนจึงเซ็นได้ · สถานะปัจจุบัน: ${DEAL_TH[d.status] || d.status}`, flags: 64 });
+      await i.deferUpdate();
+      await signDeal(fakeCommand(), privateSay);
+      const nd = (await q("select * from trade_deals where id=?", [id]))[0];
+      await updateOwnMessage(nd);
       return true;
     }
     case "ex": {
-      const say = async p => i.reply({ ...p, flags: 64 }).catch(() => {});
-      await execute({ commandName: "commerce", user: i.user, options: { getInteger: () => id, getString: () => null, getNumber: () => null, getBoolean: () => null }, reply: say, followUp: say }, say);
-      await i.update({ components: [] }).catch(() => {});
+      if (String(d.seller_id) !== String(i.user.id)) return i.reply({ content: "เฉพาะผู้ขายเท่านั้นที่ส่งมอบสินค้าได้", flags: 64 });
+      if (d.status !== "signed") return i.reply({ content: "ต้องเซ็นสัญญาครบทั้งสองฝ่ายก่อนส่งมอบ", flags: 64 });
+      await i.deferUpdate();
+      await execute(fakeCommand(), privateSay);
+      const nd = (await q("select * from trade_deals where id=?", [id]))[0];
+      await updateOwnMessage(nd, "ส่งมอบดีลแล้ว");
       return true;
     }
     case "cx": {
-      const say = async p => i.reply({ ...p, flags: 64 }).catch(() => {});
-      await cancel({ commandName: "commerce", user: i.user, options: { getInteger: () => id }, reply: say, followUp: say }, say);
+      if (!isParty) return i.reply({ content: "ไม่ใช่คู่สัญญาของดีลนี้", flags: 64 });
+      if (!["proposed", "counter", "agreed"].includes(d.status)) return i.reply({ content: "ดีลนี้เซ็นสัญญาหรือปิดไปแล้ว จึงยกเลิกด้วยปุ่มนี้ไม่ได้", flags: 64 });
+      await i.deferUpdate();
+      await cancel(fakeCommand(), privateSay);
+      const nd = (await q("select * from trade_deals where id=?", [id]))[0];
+      await updateOwnMessage(nd, "ยกเลิกดีลแล้ว · ไม่มีการเคลื่อนไหวทางการเงิน");
       return true;
     }
+    default:
+      return i.reply({ content: "ไม่รู้จักปุ่มดำเนินการของดีลนี้", flags: 64 });
   }
-  return false;
 }
 
 // ================= รอบอัตโนมัติ (auto channel) =================

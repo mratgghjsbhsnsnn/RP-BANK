@@ -10,6 +10,8 @@ import * as economy from "./economy.js";
 import * as feed from "./feed.js";
 import { isSigned, gateText } from "./contract.js";
 import { deriveBindings } from "./treasury-bind.js";
+import { parseAmount } from "./treasury-amount.js";
+export { parseAmount } from "./treasury-amount.js";
 import * as ledger from "./treasury-ledger.js";
 import { slotNow, fiscalOf, ANI, flowRates, fmtReal, msToNextQuarter } from "./anijin-time.js";
 import { weightedFiscalBenchmarks } from "./fiscal-benchmarks.js";
@@ -64,7 +66,7 @@ export const PAGES = [
     F("infra_year", "งบโครงสร้างพื้นฐาน/ลงทุนรัฐ ต่อปี", "usd", "เช่น 22B"),
     F("note_p6", "หมายเหตุหมวดนี้ (ที่มา/เหตุผล)", "text", "ที่มาของตัวเลข เหตุผล หรือข้อสังเกต")] },
   { id: 7, title: "เงินในคลังและทุนสำรอง", fields: [
-    F("cash_now", "เงินในคลังรัฐตอนนี้ (ระบบปรับตาม GDP)", "usd", "เช่น 30B"),
+    F("cash_now", "ยอดเงินคงเหลือในคลังรัฐปัจจุบัน (รวมงบที่อยู่ในคลัง)", "usd", "เช่น 100,000 ล้าน หรือ 100B"),
     F("fx_reserves", "ทุนสำรองเงินตราต่างประเทศ", "usd", "เช่น 90B"),
     F("gold_tonnes", "ทองคำสำรอง (ตัน)", "num", "เช่น 250"),
     F("wealth_fund", "กองทุนความมั่งคั่งแห่งชาติ", "usd", "เช่น 40B"),
@@ -105,17 +107,6 @@ const num = n => (Number.isFinite(Number(n)) ? String(+Number(n).toPrecision(12)
 export const FIELD_KEYS = FIELDS.map(f => f.key);
 const FIELD_BY = Object.fromEntries(FIELDS.map(f => [f.key, f]));
 
-// แปลงข้อความที่ผู้เล่นพิมพ์เป็นตัวเลข: รองรับ 1,200,000 · 1.5B · 250M · 30k · 2T · ล้าน/พันล้าน/ล้านล้าน/หมื่น/แสน · $ และ %
-const TH = [["ล้านล้าน", 1e12], ["พันล้าน", 1e9], ["หมื่นล้าน", 1e10], ["แสนล้าน", 1e11], ["ล้าน", 1e6], ["แสน", 1e5], ["หมื่น", 1e4], ["พัน", 1e3], ["ร้อย", 1e2]];
-export function parseAmount(raw) {
-  let s = String(raw ?? "").trim().toLowerCase().replace(/[,\s$฿%]/g, "").replace(/usd|ดอลลาร์|เหรียญ|ตัน|คน/g, "");
-  if (!s) return null;
-  let mult = 1;
-  for (const [w, m] of TH) if (s.endsWith(w)) { mult = m; s = s.slice(0, -w.length); break; }
-  if (mult === 1) { const m = s.match(/^(.*?)(k|m|b|t)$/); if (m) { mult = { k: 1e3, m: 1e6, b: 1e9, t: 1e12 }[m[2]]; s = m[1]; } }
-  if (!/^\d*\.?\d+$/.test(s)) return NaN;
-  return Number(s) * mult;
-}
 export function parseField(f, raw) {
   const t = String(raw ?? "").trim();
   if (!t) return { skip: true };                           // เว้นว่าง = ไม่แตะค่าเดิม
@@ -147,10 +138,6 @@ export async function applyBinding(code) {
   const P = d.patch, cols = Object.keys(P), st = [];
   if (cols.length) st.push(`update economies set ${cols.map(k => `${k}=${num(P[k])}`).join(",")} where code=${sq(code)};`);
   for (const a of d.addDebts) st.push(`insert into econ_debts (code,kind,lender,principal,rate,purpose) values (${sq(code)},${sq(a.kind)},NULL,${num(a.principal)},${num(a.rate)},'declared');`);
-  if ("treasury" in P) {
-    const delta = P.treasury - Number(e.treasury || 0);
-    st.push(`insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,by_id,source) values (${sq(code)},'calibrate',${num(Math.abs(delta))},${num(delta)},${num(P.treasury)},'calibrate',${sq("ปรับยอดตามข้อมูล GDP/รายได้ภาษี จากที่รายงาน " + usd(ext.cash_now))},'system','system');`);
-  }
   const stamps = [d.taxFlow && "bound_tax_at=datetime('now')", d.allocFlow && "bound_alloc_at=datetime('now')", d.stock && "bound_stock_at=datetime('now')", d.debts && "bound_debt_at=datetime('now')"].filter(Boolean);
   if (stamps.length) st.push(`update econ_ext set ${stamps.join(",")} where code=${sq(code)};`);
   if (d.changed) st.push(`insert into econ_log (code,kind,amount,detail) values (${sq(code)},'bind',0,${sq(d.notes.join(" | ").slice(0, 900))});`);
@@ -297,7 +284,7 @@ export function reportEmbeds(c, e, debts, ext, world, led = { rows: [], totals: 
       { name: "เงินในคลังและทรัพย์สิน", value: [
         `**เงินคลังสุทธิ (ไม่รวมเงินกู้/เงินพิมพ์) ${usd(e.treasury || 0)}** · เงินสดรวมทุกบัญชี ${usd(e.cash || 0)}`,
         `ทุนสำรองระหว่างประเทศ ${usd(e.reserves || 0)} (${f1(m.resPct)}% GDP)${x.fx_reserves != null ? ` · รายงาน ${usd(x.fx_reserves)}` : ""}`,
-        x.cash_now != null ? `เงินสดในคลังตามที่รายงาน ${usd(x.cash_now)}` : null,
+        x.cash_now != null ? `ยอดที่เจ้าของระบุล่าสุด ${usd(x.cash_now)}` : null,
         x.gold_tonnes != null ? `ทองคำสำรอง ${Number(x.gold_tonnes).toLocaleString("en-US")} ตัน` : null,
         x.wealth_fund != null ? `กองทุนความมั่งคั่ง ${usd(x.wealth_fund)}` : null, x.state_assets != null ? `ทรัพย์สินรัฐอื่นๆ ${usd(x.state_assets)}` : null,
         e.invest_pool > 0 ? `กองทุนลงทุนโครงสร้างพื้นฐาน ${usd(e.invest_pool)}` : null,
@@ -427,17 +414,19 @@ export async function fillPrompt(c, uid, why) {
 export async function moneyPayload(c, why) {
   const ext = await loadExt(c.code), e = await economy.loadEco(c.code);
   const emb = new EmbedBuilder().setColor(COL.gold).setTitle(`💰 กรอกเงินในคลัง · ${c.code}`)
-    .setDescription([why || "ระบบรายงานเงินในคลังต้องการยอดเงินในคลังของประเทศท่านตอนนี้",
-      e ? `ระบบบันทึกเงินคลังสุทธิของท่านไว้ **${usd(e.treasury || 0)}** (GDP ${usd(e.gdp)})` : null,
-      "ยอดที่ท่านรายงานจะถูกคำนวณแล้ว **ปรับเพิ่ม/ลด** ให้สอดคล้องกับ GDP และรายได้ภาษี ก่อนนำไปใช้จริงในเศรษฐกิจ",
-      "กรอกได้: เงินในคลังตอนนี้ · ทุนสำรองเงินตราต่างประเทศ · ทองคำสำรอง · กองทุนความมั่งคั่ง · หมายเหตุ (เว้นว่างช่องที่ไม่ทราบได้)",
-      ext?.cash_now != null ? `ท่านเคยรายงานเงินในคลังไว้ ${usd(ext.cash_now)} (กรอกใหม่ได้ ปีอนิจินละครั้ง = 2 วันจริง)` : "ท่านยังไม่เคยรายงานเงินในคลัง"].filter(Boolean).join("\n"))
+    .setDescription([why || "กรุณาระบุยอดเงินคงเหลือจริงในคลังของประเทศท่าน",
+      e ? `**ยอดเงินในคลังปัจจุบัน:** ${usd(e.treasury || 0)}` : null,
+      ext?.budget_total_year != null ? `งบประมาณรายจ่ายประจำปีที่รายงานไว้: ${usd(ext.budget_total_year)} (ข้อมูลประกอบ ไม่ได้นำมาบวกซ้ำกับยอดคลัง)` : null,
+      "กรอกยอดรวมเงินจริงที่มีอยู่ในคลัง ณ ตอนนี้ โดยรวมเงินงบประมาณประจำปีที่ยังอยู่ในคลังแล้ว",
+      "ระบบจะบันทึกตัวเลขที่กรอกตรงตามจำนวนทันที ไม่ปรับตาม GDP หรือภาษี และแก้ไขได้ทุกเวลาโดยใช้ /treasury money หรือ /treasury fill",
+      "⚠️ **โปรดตรวจสอบข้อมูลให้ครบถ้วนและแน่นอนก่อนบันทึก** เพราะยอดที่กรอกจะกลายเป็นยอดเงินในคลังจริง และการกรอกใหม่จะแทนยอดเดิมทันที",
+      "ตัวอย่าง: 100,000 ล้าน = 100,000,000,000 USD · เว้นช่องที่ไม่ต้องการแก้ไขได้"].filter(Boolean).join("\n\n"))
     .setFooter(foot());
-  return { embeds: [emb], components: [row(new ButtonBuilder().setCustomId("tr:cash").setLabel("💰 กรอกเงินในคลัง").setStyle(ButtonStyle.Success))] };
+  return { embeds: [emb], components: [row(new ButtonBuilder().setCustomId("tr:cash").setLabel("💰 กรอก / แก้ไขยอดเงินในคลัง").setStyle(ButtonStyle.Success))] };
 }
 export const moneyPrompt = async (c, uid, why) => sendPrivate(uid, await moneyPayload(c, why), true);
 
-const PROMPT_VER = "4";         // เปลี่ยนเลขนี้เมื่อแบบกรอกเปลี่ยนมาก → ส่งซ้ำให้ทุกคนที่ยังกรอกไม่ครบอีกหนึ่งรอบ
+const PROMPT_VER = "5";         // เปลี่ยนเลขนี้เมื่อแบบกรอกเปลี่ยนมาก → ส่งซ้ำให้ทุกคนที่ยังกรอกไม่ครบอีกหนึ่งรอบ
 const detailDone = ext => filledCount(ext) >= NUM_KEYS.length * T.doneShare && has_(ext, "tax_total_year") && has_(ext, "budget_total_year");
 export async function sweepPrompts({ force = false } = {}) {
   const res = { owners: 0, noProfile: 0, sentMoney: 0, noExt: 0, sentDm: 0, sentInbox: 0, failed: [], skipped: 0, complete: 0, forced: false };
@@ -517,8 +506,8 @@ export const commands = [
     .addSubcommand(s => s.setName("report").setDescription("ดูรายงานคลังโดยละเอียดของประเทศ")
       .addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงิน (เว้นว่าง = ของท่าน)").setMaxLength(8)))
     .addSubcommand(s => s.setName("world").setDescription("สรุปการคลังของทุกประเทศ"))
-    .addSubcommand(s => s.setName("fill").setDescription("กรอกหรือแก้ข้อมูลการคลัง เช่น เงินในคลัง ภาษีที่เก็บได้ต่อปี"))
-    .addSubcommand(s => s.setName("money").setDescription("กรอกเงินในคลังตอนนี้ (แยกจากแบบกรอกข้อมูลละเอียด)"))
+    .addSubcommand(s => s.setName("fill").setDescription("กรอกหรือแก้ข้อมูลภาษี งบประมาณ และยอดเงินในคลัง"))
+    .addSubcommand(s => s.setName("money").setDescription("กรอกหรือแก้ยอดเงินในคลังตรงตามจริงได้ทุกเวลา"))
     .addSubcommand(s => s.setName("mine").setDescription("ดูข้อมูลการคลังที่ท่านกรอกไว้"))
     .addSubcommand(s => s.setName("draw").setDescription("เบิกงบใช้จ่ายจากเงินคลัง หักทันที (เงินไม่พอจะปฏิเสธ)")
       .addStringOption(amountOpt)
@@ -720,13 +709,19 @@ export async function handle(i, say) {
   return say("ไม่รู้จักคำสั่งนี้");
 }
 
-async function pageModal(code, page, ext, standalone = false) {
+async function pageModal(code, page, ext, standalone = false, currentBalance = null) {
   const p = PAGES.find(x => x.id === page); if (!p) return null;
   const modal = new ModalBuilder().setCustomId(`trm:${standalone ? "c" : ""}${p.id}`).setTitle((standalone ? "กรอกเงินในคลัง" : `คลัง ${p.id}/${PAGES.length}: ${p.title}`).slice(0, 45));
   for (const f of p.fields) {
     const ti = new TextInputBuilder().setCustomId(f.key).setLabel(f.label.slice(0, 45)).setStyle(f.type === "text" ? TextInputStyle.Paragraph : TextInputStyle.Short)
       .setRequired(false).setMaxLength(f.type === "text" ? 500 : 24).setPlaceholder(f.ph.slice(0, 100));
-    if (ext?.[f.key] != null && ext[f.key] !== "") ti.setValue(String(ext[f.key]).slice(0, f.type === "text" ? 500 : 24));
+    if (f.key === "cash_now" && !standalone) {
+      ti.setPlaceholder("กรอกเฉพาะเมื่อต้องการเปลี่ยนยอดเงินจริง (ไม่กรอก = คงยอดเดิม)");
+    } else if (f.key === "cash_now" && standalone && currentBalance != null) {
+      ti.setValue(String(Number(currentBalance)).slice(0, 24));
+    } else if (ext?.[f.key] != null && ext[f.key] !== "") {
+      ti.setValue(String(ext[f.key]).slice(0, f.type === "text" ? 500 : 24));
+    }
     modal.addComponents(row(ti));
   }
   return modal;
@@ -747,8 +742,9 @@ export async function onButton(i, act, arg) {
   const c = await ownCurrency(i.user.id);
   if (!c) return i.reply({ content: "ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์", ...eph });
   if (!(await isSigned(i.user.id))) return i.reply({ content: gateText, ...eph });
-  if (act === "cash") {                                              // ข้อความกรอกเงินในคลัง (แยกเดี่ยว) → ฟอร์มเงินในคลังโดยตรง
-    const modal = await pageModal(c.code, pageOf("cash_now"), await loadExt(c.code), true);
+  if (act === "cash") {                                              // เปิดฟอร์มยอดเงินจริง และอนุญาตให้แก้ซ้ำได้ตลอดเวลา
+    const [ext, current] = await Promise.all([loadExt(c.code), economy.loadEco(c.code)]);
+    const modal = await pageModal(c.code, pageOf("cash_now"), ext, true, current?.treasury ?? 0);
     return i.showModal(modal);
   }
   if (act === "pg" || act === "qk") {                               // pg = ปุ่มเมนูหน้า · qk = ปุ่มลัด (รหัสแยกกันเพราะ Discord ห้ามซ้ำในข้อความเดียว)
@@ -771,16 +767,28 @@ export async function onModal(i) {                                   // trm:<pag
     else if (r.clear) patch[f.key] = null;
     else if (!r.skip) patch[f.key] = r.value;
   }
+  // แบบฟอร์มเงินในคลังแบบเดี่ยวมีไว้ตั้งยอดโดยตรงเท่านั้น: ห้ามตอบว่าสำเร็จเมื่อเว้นว่างหรือกรอกผิด
+  if (standalone && (patch.cash_now == null || errs.length)) {
+    const reason = errs.length ? `ยังไม่ได้บันทึกยอดเงินในคลัง:\n${errs.join("\n")}` : "กรุณาระบุยอดเงินในคลังเป็นตัวเลข เช่น 100,000 ล้าน หรือ 100B หากไม่ต้องการแก้ไขให้ปิดแบบฟอร์มได้เลย";
+    return i.reply({ content: reason, ...eph });
+  }
+  let directBalance = null;
+  if (Object.prototype.hasOwnProperty.call(patch, "cash_now") && patch.cash_now != null) {
+    directBalance = await ledger.setBalance(c.code, patch.cash_now, i.user.id, "เจ้าของประเทศกรอก/แก้ไขยอดเงินในคลังผ่านแบบฟอร์มการคลัง");
+    if (!directBalance.ok) return i.reply({ content: `บันทึกยอดเงินในคลังไม่สำเร็จ: ${directBalance.why}`, ...eph });
+  }
   await saveExt(c.code, i.user.id, patch);
-  const bind = Object.keys(patch).length ? await applyBinding(c.code).catch(err => { console.error("treasury.bind:", err.message); return null; }) : null;
+  const bindingKeys = Object.keys(patch).filter(key => key !== "cash_now");
+  const bind = bindingKeys.length ? await applyBinding(c.code).catch(err => { console.error("treasury.bind:", err.message); return null; }) : null;
   const ext = await loadExt(c.code);
   const next = PAGES.find(x => x.id === page + 1);
-  const bindNote = bind ? `${bind.notes.length ? `\n\n**ระบบคำนวณและปรับให้ตามสูตรเศรษฐกิจ:**\n${bind.notes.join("\n")}` : ""}${bind.skipped.length ? `\n⏳ ${bind.skipped.join(" · ")}` : ""}` : "";
-  const note = `บันทึกหน้า ${p.id} แล้ว (${Object.keys(patch).length} ช่อง)${errs.length ? `\n⚠ ช่องที่ไม่ผ่านและไม่ได้บันทึก:\n${errs.join("\n")}` : ""}${bindNote}${next ? `\nต่อไป: หน้า ${next.id} ${next.title}` : "\nครบทุกหน้าแล้ว ดูรายงานได้ที่ /treasury report"}`;
+  const balanceNote = directBalance ? `\n\n**บันทึกยอดเงินในคลังตรงตามที่กรอก:** ${usd(directBalance.balance)}${directBalance.changed ? ` (เดิม ${usd(directBalance.before)} · ${directBalance.delta >= 0 ? "+" : "−"}${usd(Math.abs(directBalance.delta))})` : " (ยอดไม่เปลี่ยนแปลง)"}\nไม่มีการปรับยอดตาม GDP/ภาษี และสามารถแก้ไขได้ทุกเวลา` : "";
+  const bindNote = bind ? `${bind.notes.length ? `\n\n**ระบบปรับข้อมูลตามสูตรเศรษฐกิจ:**\n${bind.notes.join("\n")}` : ""}${bind.skipped.length ? `\n⏳ ${bind.skipped.join(" · ")}` : ""}` : "";
+  const note = `บันทึกหน้า ${p.id} แล้ว (${Object.keys(patch).length} ช่อง)${errs.length ? `\n⚠ ช่องที่ไม่ผ่านและไม่ได้บันทึก:\n${errs.join("\n")}` : ""}${balanceNote}${bindNote}${next ? `\nต่อไป: หน้า ${next.id} ${next.title}` : "\nครบทุกหน้าแล้ว ดูรายงานได้ที่ /treasury report"}`;
   console.log(`[treasury] ${i.user.tag || i.user.id} กรอก${standalone ? "เงินในคลัง" : "ข้อมูลคลัง"} ${c.code} หน้า ${p.id} (${Object.keys(patch).length} ช่อง)`);
   if (standalone) {                                                  // ตอบสั้นๆ เฉพาะเรื่องเงินในคลัง ไม่ปนรายการแบบละเอียด
     const money = new EmbedBuilder().setColor(COL.up).setTitle(`💰 บันทึกเงินในคลังแล้ว · ${c.code}`)
-      .setDescription(clip4k(`บันทึก ${Object.keys(patch).length} ช่อง${errs.length ? `\n⚠ ช่องที่ไม่ผ่านและไม่ได้บันทึก:\n${errs.join("\n")}` : ""}${bindNote || ""}\n\nข้อมูลการคลังอื่นๆ (ภาษีที่เก็บได้ต่อปี งบประมาณประจำปี ฯลฯ) กรอกต่อได้ที่ /treasury fill`)).setFooter(foot());
+      .setDescription(clip4k(`บันทึก ${Object.keys(patch).length} ช่อง${errs.length ? `\n⚠ ช่องที่ไม่ผ่านและไม่ได้บันทึก:\n${errs.join("\n")}` : ""}${balanceNote}${bindNote || ""}\n\nข้อมูลการคลังอื่นๆ (ภาษีที่เก็บได้ต่อปี งบประมาณประจำปี ฯลฯ) แก้ไขได้ที่ /treasury fill`)).setFooter(foot());
     return i.reply({ embeds: [money], ...eph });
   }
   return i.reply({ embeds: [progressEmbed(c, ext, note)], components: menuButtons(c.code, ext), ...eph });
