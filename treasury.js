@@ -11,6 +11,7 @@ import * as feed from "./feed.js";
 import { isSigned, gateText } from "./contract.js";
 import { deriveBindings } from "./treasury-bind.js";
 import * as ledger from "./treasury-ledger.js";
+import { mayDecideRpSpend } from "./treasury-rp-access.js";
 import { slotNow, fiscalOf, ANI, flowRates, fmtReal, msToNextQuarter } from "./anijin-time.js";
 import { weightedFiscalBenchmarks } from "./fiscal-benchmarks.js";
 
@@ -694,7 +695,7 @@ export const onRpMessage = ledger.onRpMessage;
 async function rpDecide(i, id, ok) {
   const row = await ledger.getPending(id);
   if (!row) return i.reply({ content: "ไม่พบรายการนี้", ...eph });
-  if (i.user.id !== row.user_id && !hasAdmin(i)) return i.reply({ content: "ปุ่มนี้สำหรับเจ้าของรายการเท่านั้น", ...eph });
+  if (!mayDecideRpSpend(row, i.user.id)) return i.reply({ content: "ปุ่มนี้ใช้ได้เฉพาะผู้ที่เขียนข้อความโรลรายการนี้เท่านั้น ผู้ดูแลระบบและสมาชิกคนอื่นกดแทนไม่ได้", ...eph });
   if (!ok) { const r = await ledger.cancelPending(row, i.user.id); return r.ok === false ? i.reply({ content: r.why, ...eph }) : i.update({ embeds: [ledger.pendingEmbeds.cancelled(row)], components: [] }); }
   const r = await ledger.confirmPending(row, i.user.id);
   if (!r.ok) return i.reply({ content: r.why, ...eph });

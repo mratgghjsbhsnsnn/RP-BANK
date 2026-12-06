@@ -1,12 +1,13 @@
 // บัญชีเงินคลัง v5.5: เบิก (draw) · ถอน (withdraw จากทุนสำรอง/กองทุน) · ฝาก (deposit) · โอน (transfer) · ปรับยอดโดยผู้ดูแล · คืนรายการ
 // และ "หักเงินอัตโนมัติทันที" เมื่อผู้เล่นโรลเพลย์ใช้เงินของรัฐ (อ่านข้อความโรลของเจ้าของสกุลเงิน)
 // ยอดคงเหลืออยู่ที่ economies.treasury (เงินคลังสุทธิ) และ cash (เงินสดรวม) · ทุกรายการลง treasury_ledger และกระทบสูตรเศรษฐกิจจริง
-import { q, qBatch, sq, askGemini, dm, sendPrivate, ctx, COL, foot } from "./lib.js";
+import { q, qBatch, sq, askGemini, dm, ctx, COL, foot } from "./lib.js";
 import { randomUUID } from "node:crypto";
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
 import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
 import { localSpendingFlow } from "./economy-accounting.js";
+import { sendRpSpendPrompt } from "./treasury-rp-prompt.js";
 
 const R = RULES.treasury.rp, usd = economy.usd;
 const sqn = v => (v == null ? "NULL" : sq(String(v)));
@@ -239,13 +240,14 @@ async function settle(row, byId) {
 // โรลที่ไม่ได้รับการยืนยัน = ไม่เกิดขึ้น: บันทึกให้ระบบวิเคราะห์เห็น + ติดสัญลักษณ์ + แจ้งในห้อง + ปิดปุ่ม
 async function voidRoll(row, status, why, byId) {
   await q("update treasury_pending set status=?, decided_at=datetime('now'), result=? where id=? and status='pending'", [status, why, row.id]);
-  await eventNote(`[AWB] การโรลของประเทศ ${row.code} ที่ใช้เงิน ${usd(row.amount)} (${row.summary}) ${status === "expired" ? "ไม่ได้รับการยืนยันภายในเวลาที่กำหนด" : "ถูกผู้เล่นยกเลิก"} จึงถือว่า **ไม่เกิดขึ้น ไม่มีผลต่อเศรษฐกิจ** ให้เพิกเฉยข้อความโรลดังกล่าวในการวิเคราะห์`);
+  const reason = status === "expired" ? "ไม่ได้รับการยืนยันภายในเวลาที่กำหนด" : status === "delivery_failed" ? "ระบบส่งข้อความยืนยันในห้องโรลไม่สำเร็จ" : "ถูกผู้เล่นยกเลิก";
+  await eventNote(`[AWB] การโรลของประเทศ ${row.code} ที่ใช้เงิน ${usd(row.amount)} (${row.summary}) ${reason} จึงถือว่า **ไม่เกิดขึ้น ไม่มีผลต่อเศรษฐกิจ** ให้เพิกเฉยข้อความโรลดังกล่าวในการวิเคราะห์`);
   const msg = await fetchMsg(row.channel_id, row.message_id);
   await swapReact(msg, "❌");
-  await msg?.reply({ content: `🚫 การโรลใช้เงินของ **${row.code}** (${usd(row.amount)}) ${status === "expired" ? "ไม่ได้รับการยืนยันภายในเวลาที่กำหนด" : "ถูกยกเลิก"} ถือว่าไม่เกิดขึ้นและไม่มีผล`, allowedMentions: { repliedUser: false } }).catch(() => {});
-  if (status === "expired" && row.prompt_channel_id && row.prompt_message_id) {                // ปิดปุ่มบนข้อความที่ส่งให้กด
+  await msg?.reply({ content: `🚫 การโรลใช้เงินของ **${row.code}** (${usd(row.amount)}) ${reason} ถือว่าไม่เกิดขึ้นและไม่มีผล ไม่มีการหักเงิน`, allowedMentions: { repliedUser: false } }).catch(() => {});
+  if ((status === "expired" || status === "delivery_failed") && row.prompt_channel_id && row.prompt_message_id) {
     const pm = await fetchMsg(row.prompt_channel_id, row.prompt_message_id);
-    await pm?.edit({ embeds: [closedEmbed(row, "⌛ หมดเวลายืนยัน", "โรลนี้ถือว่าไม่เกิดขึ้นและไม่มีผล ไม่มีการหักเงิน", COL.down)], components: [] }).catch(() => {});
+    await pm?.edit({ embeds: [closedEmbed(row, status === "expired" ? "⌛ หมดเวลายืนยัน" : "⚠ ส่งข้อความยืนยันไม่สำเร็จ", "โรลนี้ถือว่าไม่เกิดขึ้นและไม่มีผล ไม่มีการหักเงิน", COL.down)], components: [] }).catch(() => {});
   }
   return { ok: true };
 }
@@ -297,11 +299,17 @@ export async function onRpMessage(m) {
     if (!R.confirm) { const r = await settle(row, m.author.id); return r.ok ? r : r; }       // ปิดโหมดยืนยัน = หักทันที
     await m.react("⏳").catch(() => {});
     const payload = promptPayload(row, e);
-    const sent = await sendPrivate(m.author.id, payload, true);                               // DM → ช่องส่วนตัว (ปุ่มกดแทน DM)
-    let pm = sent.ok ? sent.message : null;
-    if (!pm) pm = await m.reply({ ...payload, content: `<@${m.author.id}> ส่งข้อความส่วนตัวไม่ได้ จึงถามยืนยันที่นี่ (เฉพาะท่านกดได้)`, allowedMentions: { users: [m.author.id], repliedUser: false } }).catch(() => null);
-    if (pm) await q("update treasury_pending set prompt_channel_id=?, prompt_message_id=? where id=?", [pm.channelId || pm.channel?.id || null, pm.id, row.id]);
-    console.log(`[treasury] โรลใช้เงิน ${c.code} ${usd(amt)} รอยืนยัน #${row.id} (${sent.via || "ห้องโรล"})`);
+    const notice = `<@${m.author.id}> ตรวจพบรายการใช้เงินจากข้อความโรลของท่าน กรุณายืนยันหรือยกเลิกภายใน ${R.confirmMinutes} นาที`;
+    const prompt = { ...payload, content: notice, allowedMentions: { users: [String(m.author.id)], repliedUser: false } };
+    // ส่ง Embed ลงในห้อง/เธรดเดียวกับข้อความโรลเสมอ ไม่ส่ง DM เป็นช่องทางหลัก
+    const pm = await sendRpSpendPrompt(m, prompt);
+    if (!pm) {
+      await voidRoll(row, "delivery_failed", "ส่งข้อความยืนยันในห้องโรลไม่สำเร็จ", m.author.id);
+      console.error(`[treasury] ส่งข้อความยืนยันในห้องโรลไม่สำเร็จ ${c.code} (#${row.id}); ไม่มีการหักเงิน`);
+      return { pending: row.id, deliveryFailed: true };
+    }
+    await q("update treasury_pending set prompt_channel_id=?, prompt_message_id=? where id=?", [pm.channelId || pm.channel?.id || m.channelId || null, pm.id, row.id]);
+    console.log(`[treasury] ส่ง Embed ยืนยันในห้องโรล ${c.code} ${usd(amt)} (#${row.id})`);
     return { pending: row.id };
   } catch (err) { console.error("treasury.rp:", err.message); return null; }
 }

@@ -540,7 +540,7 @@ export const SCHEMA = [
      code text not null, user_id text not null,
      channel_id text, message_id text, msg_url text,
      amount real not null, category text, summary text, is_debt integer not null default 0,
-     status text not null default 'pending',   -- pending | confirmed | cancelled | expired
+     status text not null default 'pending',   -- pending | confirmed | cancelled | expired | delivery_failed
      prompt_channel_id text, prompt_message_id text,
      expires_at text, decided_at text, result text,
      created_at text default (datetime('now'))
