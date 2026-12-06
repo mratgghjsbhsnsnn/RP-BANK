@@ -20,7 +20,7 @@ export const SCHEMA = [
      created_at text default (datetime('now')),
      updated_at text
    );`,
-  // ฟอรัมโรลเพลย์แยกประเทศ: หนึ่ง Forum Channel ต่อหนึ่งประเทศในแต่ละเซิร์ฟเวอร์
+  // ตารางเดิมของการผูก Forum แยกประเทศ (เก็บไว้รองรับฐานข้อมูลเก่า; ระบบใหม่ใช้ world_forums + country_forum_threads)
   `create table if not exists country_forums (
      guild_id text not null,
      code text not null,
@@ -32,6 +32,25 @@ export const SCHEMA = [
      unique (guild_id, forum_channel_id)
    );`,
   `create index if not exists ix_country_forums_channel on country_forums(guild_id, forum_channel_id);`,
+  // Forum สถานการณ์โลกหนึ่งห้องต่อเซิร์ฟเวอร์ และกำหนดประเทศเป็นรายกระทู้ย่อย (Thread)
+  `create table if not exists world_forums (
+     guild_id text primary key,
+     forum_channel_id text not null,
+     created_by text not null,
+     created_at text default (datetime('now')),
+     updated_at text default (datetime('now'))
+   );`,
+  `create unique index if not exists ux_world_forums_channel on world_forums(guild_id,forum_channel_id);`,
+  `create table if not exists country_forum_threads (
+     guild_id text not null,
+     thread_id text not null,
+     code text not null,
+     created_by text not null,
+     created_at text default (datetime('now')),
+     updated_at text default (datetime('now')),
+     primary key (guild_id,thread_id)
+   );`,
+  `create index if not exists ix_country_forum_threads_code on country_forum_threads(guild_id,code);`,
   // คลังกลางของสหภาพ แยกจากคลังประเทศสมาชิกอย่างเด็ดขาด
   `create table if not exists union_treasury_accounts (
      union_code text primary key,
@@ -767,6 +786,8 @@ export const SCHEMA = [
 
 // คอลัมน์ใหม่ของตารางเดิม (เพิ่มได้ครั้งเดียว: ถ้ามีอยู่แล้วให้ข้าม)
 const ALTERS = [
+  "alter table union_treasury_sources add column updated_at text",
+  "alter table union_treasury_sources add column updated_by text",
   "alter table currencies add column initial_rate real", // มูลค่าเริ่มต้น ณ วันที่สร้างสกุลเงิน ใช้เป็นพื้นขั้นต่ำถาวร
   "alter table econ_ext add column note_p1 text",
   "alter table econ_ext add column note_p2 text",

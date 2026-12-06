@@ -37,6 +37,15 @@ const group = new SlashCommandSubcommandGroupBuilder().setName("treasury").setDe
     .addStringOption(o => o.setName("name").setDescription("ชื่อแหล่งรายได้ เช่น เงินสมทบกองทุนพัฒนา").setRequired(true).setMaxLength(70))
     .addStringOption(o => o.setName("description").setDescription("รายละเอียดที่มาและเงื่อนไข").setMaxLength(300)))
   .addSubcommand(s => s.setName("source-list").setDescription("ดูแหล่งรายได้ที่สหภาพกำหนดไว้").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8)))
+  .addSubcommand(s => s.setName("source-edit").setDescription("แก้ไขแหล่งรายได้ที่เพิ่มไว้แล้ว").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8))
+    .addIntegerOption(o => o.setName("source_id").setDescription("หมายเลขแหล่งรายได้จาก source-list").setRequired(true).setMinValue(1))
+    .addStringOption(o => o.setName("type").setDescription("ประเภทใหม่").addChoices(...Object.entries(SOURCE_TYPES).map(([value, name]) => ({ name, value }))))
+    .addStringOption(o => o.setName("name").setDescription("ชื่อใหม่").setMaxLength(70))
+    .addStringOption(o => o.setName("description").setDescription("รายละเอียดใหม่ (เว้นว่างเพื่อล้างรายละเอียด)").setMaxLength(300)))
+  .addSubcommand(s => s.setName("source-delete").setDescription("ปิดใช้งานแหล่งรายได้ โดยเก็บประวัติเดิมไว้").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8))
+    .addIntegerOption(o => o.setName("source_id").setDescription("หมายเลขแหล่งรายได้").setRequired(true).setMinValue(1)))
+  .addSubcommand(s => s.setName("source-restore").setDescription("เปิดใช้แหล่งรายได้ที่ปิดไว้").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8))
+    .addIntegerOption(o => o.setName("source_id").setDescription("หมายเลขแหล่งรายได้").setRequired(true).setMinValue(1)))
   .addSubcommand(s => s.setName("income").setDescription("บันทึกรายรับที่สหภาพได้รับจริงจากแหล่งรายได้ที่กำหนด").addStringOption(o => o.setName("code").setDescription("รหัสสกุลเงินสหภาพ").setRequired(true).setMaxLength(8))
     .addIntegerOption(o => o.setName("source_id").setDescription("เลขแหล่งรายได้จาก /union treasury source-list").setRequired(true).setMinValue(1))
     .addNumberOption(o => o.setName("amount").setDescription("จำนวนเงิน USD").setRequired(true).setMinValue(0.01).setMaxValue(1e15))
@@ -184,7 +193,7 @@ export async function handle(i, say) {
     return sayEmbed(say, `สถานะความยินยอมค่าธรรมเนียม · ${code}`, ms.map(m => `**${m.country}** · ${m.member_code || "ยังไม่ผูกรหัสคลังประเทศ"} · ${m.fee_consent && Number(m.fee_amount) === Number(account.fee_amount) ? "ยินยอม" : "ยังไม่ยินยอม"} · <@${m.user_id}>`).join("\n") || "ยังไม่มีสมาชิก");
   }
 
-  if (["source-add", "income", "fee-set", "fee-off", "policy", "spend", "grant"].includes(sub) && !manager) {
+  if (["source-add", "source-edit", "source-delete", "source-restore", "income", "fee-set", "fee-off", "policy", "spend", "grant"].includes(sub) && !manager) {
     return say("การตั้งค่าแหล่งรายได้ ค่าธรรมเนียม และการเบิกเงินกองกลางสงวนไว้สำหรับผู้สร้างสหภาพ");
   }
 
@@ -196,6 +205,44 @@ export async function handle(i, say) {
     const notice = `สหภาพ ${u.name} เพิ่มแหล่งรายได้ **${name}** (${SOURCE_TYPES[type]})${description ? `\nรายละเอียด: ${description}` : ""}\nแหล่งรายได้นี้จะถูกบันทึกเมื่อมีเงินเข้าจริงผ่านคำสั่ง /union treasury income; ไม่ได้หักเงินจากประเทศสมาชิกโดยอัตโนมัติ`;
     await notifyMembers(code, { embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`แจ้งสมาชิก · เพิ่มแหล่งรายได้ ${code}`).setDescription(notice).setFooter(foot())] });
     return say(`เพิ่มแหล่งรายได้ **${name}** แล้ว หมายเลข **#${id}**\nสมาชิกได้รับแจ้งแล้ว หากมีรายรับจริงให้บันทึกด้วย /union treasury income`);
+  }
+
+  if (sub === "source-edit") {
+    const sourceId = i.options.getInteger("source_id");
+    const source = (await q("select * from union_treasury_sources where id=? and union_code=?", [sourceId, code]))[0];
+    if (!source) return say("ไม่พบแหล่งรายได้นี้ในสหภาพดังกล่าว");
+    const type = i.options.getString("type");
+    const nameOption = i.options.getString("name");
+    const descriptionOption = i.options.getString("description");
+    if (!type && nameOption === null && descriptionOption === null) return say("กรุณาระบุอย่างน้อยหนึ่งช่องที่ต้องการแก้ไข: type, name หรือ description");
+    const nextType = type || source.source_type;
+    const nextName = nameOption === null ? source.name : nameOption.trim();
+    const nextDescription = descriptionOption === null ? source.description : (descriptionOption.trim() || null);
+    if (!SOURCE_TYPES[nextType]) return say("ไม่รู้จักประเภทรายได้ที่เลือก");
+    if (!nextName) return say("ชื่อแหล่งรายได้ห้ามเว้นว่าง");
+    await q("update union_treasury_sources set source_type=?,name=?,description=?,updated_at=datetime('now'),updated_by=? where id=? and union_code=?", [nextType, nextName, nextDescription, i.user.id, sourceId, code]);
+    const sent = await notifyMembers(code, { embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`แก้ไขแหล่งรายได้ · ${code}`).setDescription(`แหล่งรายได้ #${sourceId} ได้รับการแก้ไข\n**${source.name}** → **${nextName}**\nประเภท: ${SOURCE_TYPES[nextType]}\nรายละเอียด: ${nextDescription || "ไม่มี"}\n\nรายการรายรับในอดีตยังคงใช้ชื่อและประเภท ณ เวลาที่บันทึก`).setFooter(foot())] });
+    return say(`แก้ไขแหล่งรายได้ #${sourceId} แล้ว · แจ้งสมาชิก ${sent.sent}/${sent.total} คน`);
+  }
+
+  if (sub === "source-delete") {
+    const sourceId = i.options.getInteger("source_id");
+    const source = (await q("select * from union_treasury_sources where id=? and union_code=?", [sourceId, code]))[0];
+    if (!source) return say("ไม่พบแหล่งรายได้นี้ในสหภาพดังกล่าว");
+    if (!Number(source.active)) return say("แหล่งรายได้นี้ปิดใช้งานอยู่แล้ว หากต้องการใช้ใหม่ให้ใช้ source-restore");
+    await q("update union_treasury_sources set active=0,updated_at=datetime('now'),updated_by=? where id=? and union_code=?", [i.user.id, sourceId, code]);
+    const sent = await notifyMembers(code, { content: `สหภาพ ${u.name} ปิดใช้งานแหล่งรายได้ #${sourceId}: ${source.name} แล้ว ประวัติรายการรับเงินเดิมยังคงอยู่` });
+    return say(`ปิดใช้งานแหล่งรายได้ #${sourceId} แล้ว (ไม่ลบประวัติบัญชี) · แจ้งสมาชิก ${sent.sent}/${sent.total} คน`);
+  }
+
+  if (sub === "source-restore") {
+    const sourceId = i.options.getInteger("source_id");
+    const source = (await q("select * from union_treasury_sources where id=? and union_code=?", [sourceId, code]))[0];
+    if (!source) return say("ไม่พบแหล่งรายได้นี้ในสหภาพดังกล่าว");
+    if (Number(source.active)) return say("แหล่งรายได้นี้เปิดใช้งานอยู่แล้ว");
+    await q("update union_treasury_sources set active=1,updated_at=datetime('now'),updated_by=? where id=? and union_code=?", [i.user.id, sourceId, code]);
+    await notifyMembers(code, { content: `สหภาพ ${u.name} เปิดใช้งานแหล่งรายได้ #${sourceId}: ${source.name} อีกครั้ง` });
+    return say(`เปิดใช้งานแหล่งรายได้ #${sourceId} อีกครั้งแล้ว`);
   }
 
   if (sub === "income") {

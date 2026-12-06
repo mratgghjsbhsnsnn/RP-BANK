@@ -74,6 +74,7 @@ export const THAI_COMMAND_NAMES = Object.freeze({
   economy: "เศรษฐกิจ",
   edit: "แก้ไข",
   editcurrency: "แก้ไขสกุลเงิน",
+  "source-edit": "แก้ไขแหล่งรายได้",
   editlog: "ประวัติการแก้ไข",
   emoji: "อีโมจิ",
   end: "จบการทดสอบ",

@@ -252,6 +252,9 @@ const COMMANDS = {
     ledger: { allowed: ["code", "count"], required: ["code"], kind: "read", numeric: { count: [1, 25] } },
     "source-add": { allowed: ["code", "type", "name", "description"], required: ["code", "type", "name"], kind: "write", values: { type: ["donation", "contribution", "membership_fee", "tax_share", "grant", "service", "other"] } },
     "source-list": { allowed: ["code"], required: ["code"], kind: "read" },
+    "source-edit": { allowed: ["code", "source_id", "type", "name", "description"], required: ["code", "source_id"], kind: "write", numeric: { source_id: [1, 1e9] }, values: { type: ["donation", "contribution", "membership_fee", "tax_share", "grant", "service", "other"] } },
+    "source-delete": { allowed: ["code", "source_id"], required: ["code", "source_id"], kind: "write", numeric: { source_id: [1, 1e9] } },
+    "source-restore": { allowed: ["code", "source_id"], required: ["code", "source_id"], kind: "write", numeric: { source_id: [1, 1e9] } },
     income: { allowed: ["code", "source_id", "amount", "purpose"], required: ["code", "source_id", "amount", "purpose"], kind: "write", numeric: { source_id: [1, 1e9], amount: [0.01, 1e15] } },
     donate: { allowed: ["code", "amount", "purpose"], required: ["code", "amount", "purpose"], kind: "write", numeric: { amount: [0.01, 1e15] } },
     "fee-set": { allowed: ["code", "amount"], required: ["code", "amount"], kind: "write", numeric: { amount: [0.01, 1e12] } },
@@ -564,6 +567,12 @@ export function simulateCommandPlan(scenarioId, text, priorSimulation = null) {
       effects.push(`${label}: บันทึกรายรับที่ได้รับจริง ${amount.toLocaleString("en-US")} USD; ยอดสหภาพ ${state.unionBalance.toLocaleString("en-US")} USD. การกำหนด source-add อย่างเดียวไม่สร้างเงิน`);
     } else if (parsed.root === "union" && parsed.sub === "source-add") {
       effects.push(`${label}: เพิ่มประเภทแหล่งรายได้ในทะเบียนเท่านั้น; ยอดคลังยังไม่เปลี่ยนจนกว่าจะมีรายรับจริงหรือบริจาค/จัดเก็บที่ได้รับความยินยอม`);
+    } else if (parsed.root === "union" && parsed.sub === "source-edit") {
+      effects.push(`${label}: แก้ไขข้อมูลแหล่งรายได้ในทะเบียนตาม source_id; ไม่เปลี่ยนยอดคลังและไม่แก้รายการบัญชีในอดีต`);
+    } else if (parsed.root === "union" && parsed.sub === "source-delete") {
+      effects.push(`${label}: ปิดใช้งานแหล่งรายได้ในทะเบียนโดยเก็บประวัติและรายการบัญชีเดิมไว้; ไม่ลบข้อมูลทางการเงินย้อนหลัง`);
+    } else if (parsed.root === "union" && parsed.sub === "source-restore") {
+      effects.push(`${label}: เปิดใช้แหล่งรายได้เดิมอีกครั้ง; ไม่เปลี่ยนยอดคลัง`);
     } else if (parsed.root === "union" && parsed.sub === "grant") {
       const amount = Number(o.amount);
       if (amount > state.unionBalance) effects.push(`${label}: จัดสรรไม่ผ่านเพราะคลังสหภาพมีเงินไม่พอ`);
