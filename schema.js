@@ -337,6 +337,14 @@ export const SCHEMA = [
      user_id text primary key, guild_id text not null, score integer not null,
      total integer not null, thread_id text, training_version text default '', completed_at text default (datetime('now'))
    );`,
+  // ผลการอบรมแยกตามหลักสูตร: mandatory1 + mandatory2 ปลดล็อกระบบ; analysis เป็นทางเลือก
+  `create table if not exists training_course_completions (
+     user_id text not null, guild_id text not null, course_id text not null,
+     score integer not null, total integer not null default 100, thread_id text,
+     training_version text not null, completed_at text default (datetime('now')),
+     primary key (user_id,guild_id,course_id,training_version)
+   );`,
+  `create index if not exists ix_training_course_user on training_course_completions(user_id,guild_id,training_version);`,
   // ยศสมาชิกส่วนกลาง: ถอนเฉพาะยศที่บอทเป็นผู้มอบเท่านั้น
   `create table if not exists shared_role_grants (
      user_id text primary key, granted_at text default (datetime('now'))
@@ -1112,6 +1120,7 @@ async function verifyCriticalSchema() {
     currencies: ["code", "name", "country", "rate", "initial_rate", "owner_id", "kind"],
     training_sessions: ["user_id", "guild_id", "phase", "sim_stage", "scenario_id", "practical_score", "case_scores"],
     training_attempts: ["id", "user_id", "guild_id", "training_version", "scenario_id", "stage", "response_json", "assessment_json", "score"],
+    training_course_completions: ["user_id", "guild_id", "course_id", "score", "total", "training_version", "completed_at"],
     contracts: ["id", "user_id", "code", "version", "status", "payload", "expires_at", "signed_at", "created_at"],
     rate_history: ["id", "code", "rate", "forecast", "reason"],
     meta: ["k", "v"],

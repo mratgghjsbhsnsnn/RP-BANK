@@ -4,7 +4,7 @@ import {
   ChannelType, MessageFlags, ModalBuilder, TextInputBuilder, TextInputStyle,
 } from "discord.js";
 import { q, getMeta, setMeta, foot, askGemini, ctx } from "./lib.js";
-import { requiresTraining } from "./training-policy.js";
+import { requiresTraining, nextMandatoryTrainingCourse, isMandatoryTrainingComplete, isOptionalTrainingCourse } from "./training-policy.js";
 import {
   TRAINING_VERSION, COURSE_CASES, validateCommandPlan, buildReviewPrompt,
   normalizeAssessment, formatAssessment, scoreCourse, simulateCommandPlan, auditWrittenWork, deriveConsequenceEvent, guideForCommands, getSandboxBaseline,
@@ -21,7 +21,13 @@ const input = (id, label, placeholder, min = 200, max = 4000) => new TextInputBu
   .setCustomId(id).setLabel(label).setStyle(TextInputStyle.Paragraph)
   .setPlaceholder(placeholder.slice(0, 100)).setMinLength(min).setMaxLength(max).setRequired(true);
 const parseJSON = value => { try { const x = JSON.parse(String(value || "{}")); return x && typeof x === "object" && !Array.isArray(x) ? x : {}; } catch { return {}; } };
-const courseLabel = session => session.course_type === "supplemental" ? "หลักสูตรเสริมระดับสูง" : "หลักสูตรเต็มภาคปฏิบัติ";
+const courseLabel = session => ({
+  mandatory1: "การอบรมครั้งที่ 1 · การบริหารและสวมบทบาท RP",
+  mandatory2: "การอบรมครั้งที่ 2 · การแก้ปัญหาเศรษฐกิจและค่าเงิน",
+  analysis: "การอบรมครั้งที่ 3 · การวิเคราะห์ขั้นสูง (เลือกเรียน)",
+  supplemental: "หลักสูตรเสริมระดับสูง",
+  full: "หลักสูตรเต็มภาคปฏิบัติ",
+}[session.course_type] || "หลักสูตรฝึกปฏิบัติ");
 
 function sessionData(session) { return parseJSON(session.sample_text); }
 function caseScores(session) { return parseJSON(session.case_scores); }
@@ -168,65 +174,185 @@ async function ensurePassedRole(guild) {
   await setMeta("training_passed_role_id", role.id);
   return role;
 }
+async function saveCourseCompletion(session, score) {
+  await q(`insert or replace into training_course_completions
+    (user_id,guild_id,course_id,score,total,thread_id,training_version,completed_at)
+    values (?,?,?,?,100,?,?,datetime('now'))`, [
+    String(session.user_id), String(session.guild_id), String(session.course_type),
+    Math.round(score), String(session.thread_id), VERSION,
+  ]);
+}
+
 async function completeTraining(i, session, score) {
-  const cases = casesFor(session);
+  await saveCourseCompletion(session, score);
+
+  // ครั้งที่ 1 ผ่านแล้วต้องไปครั้งที่ 2 ต่อ ยังไม่ปลดล็อกระบบ
+  if (session.course_type === "mandatory1") {
+    session.course_type = "mandatory2";
+    session.step = 0;
+    session.phase = "task1";
+    session.sim_stage = 0;
+    session.sample_text = null;
+    session.feedback_text = null;
+    session.scenario_id = COURSE_CASES("mandatory2")[0].id;
+    session.exam_index = 0;
+    session.exam_score = 0;
+    session.practical_score = 0;
+    session.case_scores = "{}";
+    await refreshPanel(session);
+    await i.followUp({
+      content: `คุณผ่านการอบรมครั้งที่ 1 ด้วยคะแนน **${Math.round(score)}/100** แล้ว แต่ระบบยังไม่ปลดล็อกคำสั่ง เพราะครั้งที่ 2 เป็นภาคบังคับเช่นกัน
+
+เริ่มการอบรมครั้งที่ 2 ต่อในห้องเดิมได้เลย`,
+      flags: MessageFlags.Ephemeral,
+    }).catch(() => {});
+    return;
+  }
+
+  // ครั้งที่ 3 เป็นหลักสูตรเลือกเรียน: บันทึกผลแยก และไม่แตะสถานะปลดล็อกระบบ
+  if (isOptionalTrainingCourse(session.course_type)) {
+    await q("update training_sessions set status='passed',phase='passed',training_version=?,practical_score=?,updated_at=datetime('now') where user_id=? and guild_id=?", [
+      VERSION, Math.round(score), String(session.user_id), String(session.guild_id),
+    ]);
+    session.phase = "passed";
+    session.status = "passed";
+    session.practical_score = Math.round(score);
+    await i.message.edit({ embeds: embedsFor(session), components: [], allowedMentions: { parse: [] } }).catch(() => {});
+    await i.followUp({
+      content: `คุณผ่านการอบรมครั้งที่ 3 (หลักสูตรวิเคราะห์ขั้นสูงที่เลือกเรียน) ด้วยคะแนน **${Math.round(score)}/100** แล้ว
+
+ผลนี้ถูกบันทึกเป็นประวัติหลักสูตรเสริม ไม่เปลี่ยนสิทธิ์การใช้งาน RP-BANK และผู้ที่ยังไม่เรียนหลักสูตรนี้ก็ยังเล่นได้ตามปกติ`,
+      flags: MessageFlags.Ephemeral,
+    }).catch(() => {});
+    return;
+  }
+
+  // ครั้งที่ 2 ผ่านครบทั้งภาคบังคับ จึงบันทึกสถานะปลดล็อกระบบ
   await q("insert or replace into training_completions (user_id,guild_id,score,total,thread_id,training_version,completed_at) values (?,?,?,?,?,?,datetime('now'))", [
     String(session.user_id), String(session.guild_id), Math.round(score), 100, String(session.thread_id), VERSION,
   ]);
   await q("update training_sessions set status='passed',phase='passed',training_version=?,practical_score=?,updated_at=datetime('now') where user_id=? and guild_id=?", [
     VERSION, Math.round(score), String(session.user_id), String(session.guild_id),
   ]);
-  session.phase = "passed"; session.practical_score = Math.round(score);
+  session.phase = "passed"; session.status = "passed"; session.practical_score = Math.round(score);
   let roleText = "";
   try {
     const role = await ensurePassedRole(i.guild);
     const member = await i.guild.members.fetch(session.user_id);
-    if (!member.roles.cache.has(role.id)) await member.roles.add(role, "ผ่านการประเมินสมรรถนะ RP-BANK รุ่นปัจจุบัน");
+    if (!member.roles.cache.has(role.id)) await member.roles.add(role, "ผ่านการอบรมภาคบังคับครั้งที่ 1 และ 2 ของ RP-BANK");
     roleText = `\nได้รับยศ <@&${role.id}> แล้ว`;
   } catch (error) {
     console.error("[training] มอบยศผู้ผ่านการอบรมไม่สำเร็จ:", error?.stack || error);
     roleText = "\nระบบบันทึกผลผ่านแล้ว แต่ยังมอบยศไม่ได้ กรุณาตรวจสิทธิ์จัดการยศของบอท";
   }
   await i.message.edit({ embeds: embedsFor(session), components: [], allowedMentions: { parse: [] } }).catch(() => {});
-  await i.followUp({ content: `ยินดีด้วย คุณผ่าน${courseLabel(session)}ด้วยคะแนน **${Math.round(score)}/100** จาก ${cases.length} กรณีศึกษา คำสั่ง RP-BANK ถูกปลดล็อกแล้ว${roleText}`, flags: MessageFlags.Ephemeral }).catch(() => {});
+  await i.followUp({ content: `ยินดีด้วย คุณผ่านการอบรมภาคบังคับทั้งครั้งที่ 1 และ 2 ด้วยคะแนน **${Math.round(score)}/100** ระบบปลดล็อกคำสั่ง RP-BANK แล้ว${roleText}\n\nการอบรมครั้งที่ 3 เป็นหลักสูตรวิเคราะห์ขั้นสูงแบบเลือกเรียน สามารถเริ่มได้ด้วย \`/learn course:analysis\` หรือข้ามได้โดยไม่มีผลต่อการใช้งาน`, flags: MessageFlags.Ephemeral }).catch(() => {});
 }
 
 export function isTrainingExempt() { return false; }
-export function requiresTrainingForUser(commandName, userId, passed) { return requiresTraining(commandName, userId, passed); }
-export async function isAccessBlocked(commandName, userId) {
-  if (!requiresTraining(commandName, userId, false)) return false;
-  return !(await hasPassed(userId));
+export function requiresTrainingForUser(commandName, userId, mandatoryPassed) { return requiresTraining(commandName, userId, mandatoryPassed); }
+
+async function creditLegacyMandatoryCompletion(userId, guildId) {
+  if (!userId) return;
+  const [legacy] = await q("select guild_id,score,total,thread_id,training_version from training_completions where user_id=? limit 1", [String(userId)]);
+  if (!legacy || legacy.training_version === VERSION) return;
+  const targetGuild = String(guildId || legacy.guild_id || "");
+  if (!targetGuild) return;
+  // ผู้ที่เคยผ่านหลักสูตรบังคับรุ่นก่อนจะได้รับเครดิตย้อนหลังให้ครั้งที่ 1 และ 2
+  // ไม่บังคับผู้เล่นเดิมให้สอบซ้ำเพียงเพราะเราแยกหลักสูตรออกเป็นสองส่วน
+  for (const courseId of ["mandatory1", "mandatory2"]) {
+    await q(`insert or ignore into training_course_completions
+      (user_id,guild_id,course_id,score,total,thread_id,training_version,completed_at)
+      values (?,?,?,?,?,?,?,datetime('now'))`, [
+      String(userId), targetGuild, courseId, Math.round(Number(legacy.score) || 78),
+      Number(legacy.total) || 100, legacy.thread_id || null, VERSION,
+    ]);
+  }
+  // ทำเครื่องหมายว่าบัญชีเดิมถูกย้ายสถานะแล้ว เพื่อไม่ต้องเขียน D1 ซ้ำทุกคำสั่ง
+  await q("update training_completions set training_version=? where user_id=?", [VERSION, String(userId)]);
 }
-export async function hasPassed(userId) {
+
+async function getCompletedCourses(userId, guildId) {
+  await creditLegacyMandatoryCompletion(userId, guildId);
+  const rows = await q("select course_id from training_course_completions where user_id=? and guild_id=? and training_version=?", [
+    String(userId), String(guildId), VERSION,
+  ]);
+  return rows.map(row => String(row.course_id));
+}
+
+export async function hasPassed(userId, guildId) {
   if (!userId) return false;
-  return !!(await q("select 1 as ok from training_completions where user_id=? and training_version=? limit 1", [String(userId), VERSION]))[0];
+  if (guildId) {
+    const completed = await getCompletedCourses(userId, guildId);
+    return isMandatoryTrainingComplete(completed);
+  }
+  // ปุ่ม DM ไม่มี guildId; ตรวจผลผ่านภาคบังคับที่ผูกกับเซิร์ฟเวอร์ใดก็ได้ของผู้ใช้
+  await creditLegacyMandatoryCompletion(userId, null);
+  const rows = await q("select guild_id,course_id from training_course_completions where user_id=? and training_version=?", [
+    String(userId), VERSION,
+  ]);
+  const byGuild = new Map();
+  for (const row of rows) {
+    const guild = String(row.guild_id || "");
+    if (!byGuild.has(guild)) byGuild.set(guild, []);
+    byGuild.get(guild).push(String(row.course_id));
+  }
+  return [...byGuild.values()].some(isMandatoryTrainingComplete);
+}
+
+export async function isAccessBlocked(commandName, userId, guildId) {
+  if (!requiresTraining(commandName, userId, false)) return false;
+  return !(await hasPassed(userId, guildId));
 }
 
 export const commands = [
-  new SlashCommandBuilder().setName("learn").setDescription("เริ่มหลักสูตรฝึกปฏิบัติและสอบสมรรถนะ RP-BANK"),
+  new SlashCommandBuilder().setName("learn").setDescription("เริ่ม/เรียนต่อหลักสูตรบังคับ หรือเลือกเรียนหลักสูตรวิเคราะห์")
+    .addStringOption(option => option.setName("course").setDescription("เลือกหลักสูตรที่ต้องการ")
+      .setRequired(false)
+      .addChoices(
+        { name: "ภาคบังคับครั้งที่ 1–2 (เริ่มหรือเรียนต่อ)", value: "mandatory" },
+        { name: "ครั้งที่ 3 · วิเคราะห์ขั้นสูง (เลือกเรียน)", value: "analysis" },
+      )),
 ];
 
 export async function handle(i, say) {
   if (i.commandName !== "learn") return false;
   if (!i.guild || !i.guildId) return say("หลักสูตรอบรมต้องเริ่มจากเซิร์ฟเวอร์หลักของ RP-BANK");
-  if (await hasPassed(i.user.id)) {
+
+  const requested = i.options.getString("course") || "mandatory";
+  const completed = await getCompletedCourses(i.user.id, i.guildId);
+  const mandatoryPassed = isMandatoryTrainingComplete(completed);
+  if (requested === "analysis" && !mandatoryPassed) {
+    return say("หลักสูตรครั้งที่ 3 เป็นหลักสูตรเลือกเรียน แต่ต้องผ่านภาคบังคับครั้งที่ 1 และ 2 ก่อนจึงจะเริ่มได้ ขณะนี้คุณยังต้องเรียนภาคบังคับให้ครบ ระบบยังไม่ปลดล็อกคำสั่งจนกว่าจะผ่านครั้งที่ 2");
+  }
+  if (requested === "mandatory" && mandatoryPassed) {
     try {
       const role = await ensurePassedRole(i.guild);
       const member = await i.guild.members.fetch(i.user.id);
-      if (!member.roles.cache.has(role.id)) await member.roles.add(role, "ซ่อมการมอบยศผู้ผ่านหลักสูตรสมรรถนะ RP-BANK");
-      return say(`คุณผ่านหลักสูตรสมรรถนะฉบับปัจจุบันแล้ว คำสั่ง RP-BANK พร้อมใช้งาน และตรวจยศ <@&${role.id}> ให้แล้ว`);
+      if (!member.roles.cache.has(role.id)) await member.roles.add(role, "ซ่อมการมอบยศผู้ผ่านหลักสูตรบังคับ RP-BANK");
+      return say(`คุณผ่านการอบรมภาคบังคับครั้งที่ 1 และ 2 แล้ว คำสั่ง RP-BANK พร้อมใช้งาน\n\nครั้งที่ 3 เป็นหลักสูตรวิเคราะห์ขั้นสูงแบบเลือกเรียน จะเรียนหรือไม่เรียนก็ได้ ใช้ \`/learn course:analysis\` เพื่อสมัครเรียน`);
     } catch (error) {
       console.error("[training] ซ่อมยศผู้ผ่านการอบรมไม่สำเร็จ:", error?.message || error);
-      return say("คุณผ่านหลักสูตรฉบับปัจจุบันแล้วและใช้คำสั่งได้ แต่ยังมอบยศไม่สำเร็จ กรุณาตรวจสิทธิ์จัดการยศและลำดับยศของบอท");
+      return say("คุณผ่านภาคบังคับครั้งที่ 1 และ 2 แล้วและใช้คำสั่งได้ แต่ยังมอบยศไม่สำเร็จ กรุณาตรวจสิทธิ์จัดการยศและลำดับยศของบอท");
     }
+  }
+
+  if (requested === "analysis") {
+    const [done] = await q("select 1 as ok from training_course_completions where user_id=? and guild_id=? and course_id='analysis' and training_version=? limit 1", [
+      String(i.user.id), String(i.guildId), VERSION,
+    ]);
+    if (done) return say("คุณผ่านหลักสูตรวิเคราะห์ขั้นสูงครั้งที่ 3 แล้ว หลักสูตรนี้เป็นทางเลือกและไม่มีผลต่อสิทธิ์ใช้งาน RP-BANK");
   }
 
   let existing = await getSession(i.user.id, i.guildId);
   if (existing) {
-    const prior = (await q("select 1 as ok from training_completions where user_id=? limit 1", [String(i.user.id)]))[0];
-    if (existing.training_version !== VERSION) {
+    if (requested === "analysis" && ["mandatory1", "mandatory2"].includes(existing.course_type)) {
+      return say("คุณยังมีหลักสูตรภาคบังคับที่เรียนไม่จบ กรุณาเรียนครั้งที่ 1 และ 2 ให้ผ่านก่อน หลักสูตรครั้งที่ 3 เป็นหลักสูตรเลือกเรียนและไม่สามารถใช้แทนภาคบังคับได้");
+    }
+    if (existing.training_version !== VERSION || (requested === "mandatory" && existing.course_type === "analysis")) {
+      const nextRequired = nextMandatoryTrainingCourse(completed);
       existing.training_version = VERSION;
-      existing.course_type = prior ? "supplemental" : "full";
+      existing.course_type = requested === "analysis" ? "analysis" : (nextRequired || "mandatory2");
       existing.phase = "task1"; existing.step = 0; existing.sim_stage = 0;
       existing.sample_text = null; existing.feedback_text = null; existing.exam_index = 0; existing.exam_score = 0;
       existing.scenario_id = COURSE_CASES(existing.course_type)[0].id; existing.practical_score = 0; existing.case_scores = "{}";
@@ -243,9 +369,12 @@ export async function handle(i, say) {
       } else {
         await oldMessage.edit({ embeds: embedsFor(existing), components: componentsFor(existing), allowedMentions: { parse: [] } });
       }
-      return say(`คุณมีหลักสูตรที่ยังเรียนไม่จบอยู่แล้ว ดำเนินการต่อได้ที่ ${oldThread}`);
+      return say(`คุณมีหลักสูตรที่ยังเรียนไม่จบอยู่แล้ว ดำเนินการต่อได้ที่ ${oldThread}\n${courseLabel(existing)} · ${COURSE_CASES(existing.course_type).length} กรณีศึกษา`);
     }
   }
+
+  const courseType = requested === "analysis" ? "analysis" : nextMandatoryTrainingCourse(completed);
+  if (!courseType) return say("คุณผ่านหลักสูตรบังคับครั้งที่ 1 และ 2 แล้ว ระบบพร้อมใช้งาน หลักสูตรครั้งที่ 3 เป็นทางเลือก");
 
   let parent = null;
   if (process.env.TRAINING_CHANNEL_ID) parent = await i.guild.channels.fetch(process.env.TRAINING_CHANNEL_ID).catch(() => null);
@@ -255,14 +384,12 @@ export async function handle(i, say) {
   }
   let thread;
   try {
-    thread = await parent.threads.create({ name: `อบรมสมรรถนะ RP-BANK · ${i.user.username}`.slice(0, 100), type: ChannelType.PrivateThread, invitable: false, autoArchiveDuration: 10080, reason: `ห้องอบรมสมรรถนะสำหรับ ${i.user.id}` });
+    thread = await parent.threads.create({ name: `${courseType === "analysis" ? "อบรมเลือกเรียนวิเคราะห์" : courseType === "mandatory1" ? "อบรมบังคับครั้งที่ 1" : "อบรมบังคับครั้งที่ 2"} · ${i.user.username}`.slice(0, 100), type: ChannelType.PrivateThread, invitable: false, autoArchiveDuration: 10080, reason: `ห้องอบรม ${courseType} สำหรับ ${i.user.id}` });
     await thread.members.add(i.user.id);
   } catch (error) {
     console.error("[training] สร้าง Private Thread ไม่สำเร็จ:", error?.stack || error);
     return say("สร้างห้องอบรมส่วนตัวไม่สำเร็จ กรุณาตรวจสิทธิ์สร้างและจัดการห้องส่วนตัวของบอท แล้วลองใหม่");
   }
-  const prior = (await q("select 1 as ok from training_completions where user_id=? limit 1", [String(i.user.id)]))[0];
-  const courseType = prior ? "supplemental" : "full";
   const firstCase = COURSE_CASES(courseType)[0];
   const session = {
     user_id: String(i.user.id), guild_id: String(i.guildId), thread_id: String(thread.id), message_id: null,
@@ -277,7 +404,8 @@ export async function handle(i, say) {
   const message = await thread.send({ embeds: embedsFor(session), components: componentsFor(session), allowedMentions: { parse: [] } });
   session.message_id = message.id;
   await q("update training_sessions set message_id=? where user_id=? and guild_id=?", [message.id, session.user_id, session.guild_id]);
-  return say(`สร้างห้องอบรมส่วนตัวแล้ว: ${thread}\n${courseLabel(session)} · ${COURSE_CASES(courseType).length} กรณีศึกษา · แต่ละกรณีมีงานเขียน 2 รอบและเหตุการณ์แทรกกลาง`);
+  const prefix = courseType === "analysis" ? "หลักสูตรครั้งที่ 3 เป็นทางเลือก ไม่กระทบสิทธิ์การเล่น" : "ภาคบังคับ ต้องผ่านทั้งครั้งที่ 1 และ 2 จึงปลดล็อกคำสั่ง";
+  return say(`สร้างห้องอบรมส่วนตัวแล้ว: ${thread}\n${courseLabel(session)} · ${COURSE_CASES(courseType).length} กรณีศึกษา · ${prefix} · แต่ละกรณีมีงานเขียน 2 รอบและเหตุการณ์แทรกกลาง`);
 }
 
 function verifyPanel(i, session) {

@@ -1,6 +1,6 @@
 // เครื่องมือหลักสูตรสมรรถนะ: ข้อมูลสถานการณ์ เกณฑ์ตรวจ และตัวตรวจคำสั่งจริง
 // เนื้อหาสถานการณ์เป็นโลกจำลองเพื่อการฝึก ไม่ใช่การคาดการณ์เศรษฐกิจของประเทศจริง
-export const TRAINING_VERSION = "2026.12.05-competency-6";
+export const TRAINING_VERSION = "2026.12.06-competency-course-gates-1";
 
 const makeCase = (id, title, role, briefing, data, constraints, shock, deliverables, referenceCommands, roleplayTask = null, stage2RoleplayTask = null) => ({
   id, title, role, briefing, data, constraints, shock, deliverables, referenceCommands,
@@ -152,7 +152,25 @@ export const SUPPLEMENTAL_CASES = [
   ),
 ];
 
-export const COURSE_CASES = courseType => courseType === "supplemental" ? SUPPLEMENTAL_CASES : FULL_CASES;
+// หลักสูตรครั้งที่ 1: การบริหาร/สวมบทบาท RP ตามปกติ
+export const MANDATORY_ONE_CASES = ["routine-government-cycle", "union-fiscal-compact"]
+  .map(id => FULL_CASES.find(item => item.id === id)).filter(Boolean);
+
+// หลักสูตรครั้งที่ 2: การแก้ปัญหาเศรษฐกิจ การคลัง หนี้ และค่าเงิน
+export const MANDATORY_TWO_CASES = FULL_CASES.filter(item =>
+  !["routine-government-cycle", "union-fiscal-compact"].includes(item.id));
+
+// หลักสูตรครั้งที่ 3: การวิเคราะห์ขั้นสูง เป็นหลักสูตรเลือกเรียน
+export const OPTIONAL_ANALYSIS_CASES = SUPPLEMENTAL_CASES;
+
+export const COURSE_CASES = courseType => {
+  if (courseType === "mandatory1") return MANDATORY_ONE_CASES;
+  if (courseType === "mandatory2") return MANDATORY_TWO_CASES;
+  if (courseType === "analysis") return OPTIONAL_ANALYSIS_CASES;
+  // รองรับ session เก่าระหว่างการย้ายรุ่น
+  if (courseType === "supplemental") return SUPPLEMENTAL_CASES;
+  return FULL_CASES;
+};
 
 // คู่มือย่อของคำสั่งที่ตรวจเทียบกับ SlashCommandBuilder ใน economy.js, treasury.js และ union-treasury.js
 // ข้อความนี้เป็นคู่มือผู้เรียน ไม่ใช่ schema สำหรับ register คำสั่งซ้ำอีกชุดหนึ่ง
