@@ -366,7 +366,7 @@ async function execute(i, say) {
   const d = (await q("select * from trade_deals where id=? and seller_id=?", [id, i.user.id]))[0];
   if (!d) return say("ดีลนี้ไม่ใช่ของท่านในฐานะผู้ขาย");
   if (d.status !== "signed") return say(`ต้องเซ็นสัญญาครบก่อนส่งมอบ · สถานะ: ${DEAL_TH[d.status]}`);
-  const flow = await economy.applyTradeFlow(d.seller_code, d.buyer_code, d.total_usd);
+  const flow = await economy.applyTradeFlow(d.seller_code, d.buyer_code, d.total_usd, { ref: `deal:${d.id}` });
   if (flow.error) return say(flow.error);
   await q("update trade_deals set status='executed',exec_at=datetime('now'),updated_at=datetime('now') where id=?", [id]);
   await q("update trade_listings set qty_sold=qty_sold+?,updated_at=datetime('now') where id=? and status='active'", [d.qty, d.listing_id]);

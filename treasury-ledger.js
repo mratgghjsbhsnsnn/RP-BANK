@@ -151,7 +151,7 @@ export async function payDown(code, amount) {
   return paid;
 }
 export const recent = async (code, n = 10) => q("select * from treasury_ledger where code=? order by id desc limit ?", [String(code).toUpperCase(), Math.min(25, n)]);
-export const yearTotals = async code => (await q("select kind, coalesce(sum(amount),0) as s, count(*) as n from treasury_ledger where code=? and created_at>=datetime('now','-48 hour') group by kind", [String(code).toUpperCase()]));
+export const yearTotals = async code => (await q("select kind,category,coalesce(sum(amount),0) as s,count(*) as n from treasury_ledger where code=? and created_at>=datetime('now','-48 hour') group by kind,category", [String(code).toUpperCase()]));
 
 // ================= หักอัตโนมัติจากการโรลที่ใช้เงิน =================
 const UNITS = [["ล้านล้าน", 1e12], ["พันล้าน", 1e9], ["หมื่นล้าน", 1e10], ["แสนล้าน", 1e11], ["ล้าน", 1e6], ["แสน", 1e5], ["หมื่น", 1e4], ["พัน", 1e3], ["trillion", 1e12], ["billion", 1e9], ["million", 1e6], ["thousand", 1e3], ["tn", 1e12], ["bn", 1e9], ["mn", 1e6], ["t", 1e12], ["b", 1e9], ["m", 1e6], ["k", 1e3]];

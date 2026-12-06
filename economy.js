@@ -14,6 +14,8 @@ import { bindEnv, deriveBindings } from "./treasury-bind.js";
 import * as feed from "./feed.js";
 import { pairBlock, isSigned, gateText } from "./contract.js";
 import { calculateInterestFlows, moneySupplyAfter, reservesAfterFlows, tickCycleComplete, quarterLedgerEntries } from "./economy-accounting.js";
+import { weightedFiscalBenchmarks } from "./fiscal-benchmarks.js";
+import { fiscalQuarterPlan } from "./fiscal-model.js";
 
 const EC = RULES.economy;
 const eph = { flags: 64 };
@@ -73,10 +75,17 @@ export function stepEconomy(src, debtsIn, env = {}) {
   const infraPct = e.spend * e.a_infra / 100, eduPct = e.spend * e.a_edu / 100, healthPct = e.spend * e.a_health / 100, welfarePct = e.spend * e.a_welfare / 100;
 
   // --- เงินสด: รายได้ − รายจ่าย − ดอกเบี้ย
-  const rev = quarter * (e.tax / 100) * (0.85 + 0.15 * e.stab / 100), exp = quarter * (e.spend / 100);
+  // รายรับและรายจ่ายจริงใช้แผนการคลังรายไตรมาสจากยอดรายปี/ค่าเฉลี่ยต่อหัว
+  // ถ้าเรียก stepEconomy โดยตรงในการทดสอบหรือเครื่องมือเก่า จะยังใช้สูตร GDP เดิมเป็น fallback
+  const rev = Number.isFinite(Number(env.taxRevenueQ)) ? Math.max(0, Number(env.taxRevenueQ))
+    : quarter * (e.tax / 100) * (0.85 + 0.15 * e.stab / 100);
+  const otherRev = Number.isFinite(Number(env.otherRevenueQ)) ? Math.max(0, Number(env.otherRevenueQ)) : 0;
+  const totalRev = rev + otherRev;
+  const exp = Number.isFinite(Number(env.governmentSpendingQ)) ? Math.max(0, Number(env.governmentSpendingQ))
+    : quarter * (e.spend / 100);
   // ดอกเบี้ยในประเทศหมุนกลับสู่ผู้ถือพันธบัตร; ดอกเบี้ยต่างประเทศเป็นเงินไหลออก
   const { interestQ, domesticInterestQ, externalInterestQ, interestCirculation, lenderIncome } = calculateInterestFlows(debts);
-  let cash = e.cash + rev - exp - interestQ;
+  let cash = e.cash + totalRev - exp - interestQ;
   const adds = [], changed = new Map();
   let forced = 0;
   const rt0 = RT[e.rating] || RT.BBB;
@@ -94,7 +103,7 @@ export function stepEconomy(src, debtsIn, env = {}) {
     if (paid > 0) notes.push(`เงินคงคลังเหลือเฟือ นำไปไถ่ถอนหนี้ในประเทศ ${usd(paid)}`);
   }
   const printedQ = (e.printed_q || 0) + forced, printPct = printedQ / e.gdp * 100;
-  const deficitPct = (exp + interestQ - rev) * 4 / e.gdp * 100;
+  const deficitPct = (exp + interestQ - totalRev) * 4 / e.gdp * 100;
 
   // --- การเติบโต (ต่อปี)
   const investBoost = clamp(20 * (e.invest_pool / e.gdp), 0, 3);
@@ -123,10 +132,10 @@ export function stepEconomy(src, debtsIn, env = {}) {
   const agri = Math.max(2, e.agri - shift), serv = e.serv + (e.agri - agri) * 0.7, ind = 100 - agri - serv;
 
   // v5.0 คลังสุทธิของรัฐบาล (เงินจากรายได้จริง ไม่รวมเงินกู้และเงินพิมพ์): สะสมดุลรายได้−รายจ่าย−ดอกเบี้ยเป็นรายไตรมาส
-  const treasury = Math.max(0, (e.treasury || 0) + rev - exp - interestQ);
+  const treasury = Math.max(0, (e.treasury || 0) + totalRev - exp - interestQ);
   const out = {
     ...e, pop: e.pop * (1 + pg / 400), gdp: gdp1, agri, ind, serv, growth: g, infl, unemp, stab, cash,
-    reserves, money: moneySupplyAfter({ money: e.money, growth: g, inflation: infl, printed: printedQ, taxRevenue: rev, governmentSpending: exp, interestCirculation }), invest_pool: e.invest_pool * 0.9, shock: e.shock * 0.75,
+    reserves, money: moneySupplyAfter({ money: e.money, growth: g, inflation: infl, printed: printedQ, taxRevenue: totalRev, governmentSpending: exp, interestCirculation }), invest_pool: e.invest_pool * 0.9, shock: e.shock * 0.75,
     printed_q: 0, printed_total: (e.printed_total || 0) + forced, trade_bal: tb, ticks: (e.ticks || 0) + 1,
     treasury, tax_year: (e.tax_year || 0) + rev, tariff_year: e.tariff_year || 0, export_year: e.export_year || 0, import_year: e.import_year || 0,
     spend_year: (e.spend_year || 0) + exp, interest_year: (e.interest_year || 0) + interestQ,
@@ -142,7 +151,7 @@ export function stepEconomy(src, debtsIn, env = {}) {
   let pct = clamp(0.6 * (score - (e.score || 0)), -1.5, 1.5);
   if (infl > 20) pct -= Math.min(2, (infl - 20) * 0.03);
   out.score = score;
-  return { e: out, adds, changed, lenderIncome, forced, rev, exp, interestQ, domesticInterestQ, externalInterestQ, interestCirculation, printPct, pct: +pct.toFixed(3), notes, reserveCrisis, potential, deficitPct };
+  return { e: out, adds, changed, lenderIncome, forced, rev, otherRev, totalRev, exp, spendingBreakdownQ: Array.isArray(env.spendingBreakdownQ) ? env.spendingBreakdownQ : null, interestQ, domesticInterestQ, externalInterestQ, interestCirculation, printPct, pct: +pct.toFixed(3), notes, reserveCrisis, potential, deficitPct };
 }
 
 // ================= ข้อมูลในฐานข้อมูล =================
@@ -256,6 +265,8 @@ export async function tick({ force = false } = {}) {
     const rates = new Map((await q("select code,rate,locked from currencies")).map(r => [r.code, r]));
     const press = new Map((await q("select code,coalesce(sum(units),0) as u from pressures where status='active' group by code").catch(() => [])).map(r => [r.code, Number(r.u)]));
     const extMap = new Map((await q("select * from econ_ext").catch(() => [])).map(r => [r.code, r]));
+    // ค่าเฉลี่ยถ่วงน้ำหนักต่อหัวจากทุกประเทศ เป็นฐานให้ประเทศที่ยังไม่ได้กรอกรายรับ/รายจ่าย
+    const fiscalBenchmarks = weightedFiscalBenchmarks(es.map(row => ({ ...row, ...(extMap.get(row.code) || {}) })));
     const completedRows = await q("select code from economy_tick_runs where cycle_key=?", [day]);
     const completed = new Set(completedRows.map(r => r.code));
     const processable = es.filter(e => rates.has(e.code));
@@ -272,12 +283,16 @@ export async function tick({ force = false } = {}) {
       const code = sq(e.code), cycle = sq(day);
       const guard = `not exists (select 1 from economy_tick_runs where code=${code} and cycle_key=${cycle})`;
       const ext = extMap.get(e.code);
-      // ข้อมูลภาษี/งบที่เคยรายงานจะค่อยๆ ปรับโมเดลให้อัตโนมัติทุกไตรมาส
-      // ภายใต้เพดานการเปลี่ยนต่อรอบและ cooldown เดิมของ deriveBindings
+      // ข้อมูลภาษี/งบที่รายงานใช้เป็นฐานกระแสเงินสดรายไตรมาสด้วย และยังปรับสมมติฐานนโยบายผ่าน deriveBindings ตามเพดานเดิม
       const binding = deriveBindings(e, ext, byCode.get(e.code) || []);
       const current = { ...e, ...binding.patch };
       const fxPct = e.rate_prev > 0 ? (cur.rate / e.rate_prev - 1) * 100 : 0;
-      const r = stepEconomy(current, byCode.get(e.code) || [], { fxPct, pressure: press.get(e.code) || 0, ...bindEnv(ext, current) });
+      const fiscal = fiscalQuarterPlan({ economy: current, ext: ext || {}, benchmarks: fiscalBenchmarks });
+      const r = stepEconomy(current, byCode.get(e.code) || [], {
+        fxPct, pressure: press.get(e.code) || 0, ...bindEnv(ext, current),
+        taxRevenueQ: fiscal.taxRevenueQ, otherRevenueQ: fiscal.otherRevenueQ, governmentSpendingQ: fiscal.governmentSpendingQ,
+        spendingBreakdownQ: fiscal.spendingBreakdownQ,
+      });
       r.e.rate_prev = cur.rate; r.e.last_tick = day; r.e.flags = e.flags;
 
       const statements = [];
@@ -302,8 +317,9 @@ export async function tick({ force = false } = {}) {
           (code,kind,amount,signed,balance_after,category,purpose,by_id,source,ref,circulation)
           select ${code},${sq(entry.kind)},${num(entry.amount)},${num(entry.signed)},${num(entry.balance)},${sq(entry.category)},${sq(entry.purpose)},'SYSTEM','system',${ref},${num(entry.circulation)} where ${guard};`);
       };
-      for (const entry of quarterLedgerEntries({ treasury: current.treasury, taxRevenue: r.rev, governmentSpending: r.exp,
-        domesticInterest: r.domesticInterestQ, externalInterest: r.externalInterestQ })) ledgerRow(entry);
+      for (const entry of quarterLedgerEntries({ treasury: current.treasury, taxRevenue: r.rev, otherIncome: r.otherRev,
+        otherIncomeBreakdown: fiscal.otherRevenueBreakdownQ, governmentSpending: r.exp,
+        spendingBreakdown: r.spendingBreakdownQ, domesticInterest: r.domesticInterestQ, externalInterest: r.externalInterestQ })) ledgerRow(entry);
 
       statements.push(`insert into econ_history (code,day,gdp,pop,growth,infl,unemp,debt,reserves,rating,stab)
         select ${code},${cycle},${num(r.e.gdp)},${num(r.e.pop)},${num(r.e.growth)},${num(r.e.infl)},${num(r.e.unemp)},
@@ -698,13 +714,20 @@ export async function applyTradeFlow(sellerCode, buyerCode, totalUsd, opts = {})
   if (!s || !b) return { error: "ไม่พบข้อมูลเศรษฐกิจของประเทศคู่ค้า (ทั้งสองฝ่ายต้องตั้งค่าด้วย /economy setup ก่อนทำสัญญา)" };
   if ((b.cash || 0) < totalUsd) return { error: `เงินคงคลังของ ${buyerCode} ไม่พอชำระมูลค่า ${usd(totalUsd)} (มี ${usd(b.cash || 0)}) ลดจำนวนหรือเพิ่มรายได้ก่อนทำสัญญา` };
   const tariff = totalUsd * tariffPct / 100, fee = totalUsd * feePct / 100, sellerNet = totalUsd - fee;
-  const st = [
-    `update economies set cash=coalesce(cash,0)+${num(sellerNet)},reserves=coalesce(reserves,0)+${num(totalUsd * reserveShare / 100)},export_year=coalesce(export_year,0)+${num(totalUsd)} where code=${sq(sellerCode)};`,
-    `update economies set cash=coalesce(cash,0)-${num(totalUsd)},treasury=coalesce(treasury,0)+${num(tariff)},tariff_year=coalesce(tariff_year,0)+${num(tariff)},import_year=coalesce(import_year,0)+${num(totalUsd)} where code=${sq(buyerCode)};`,
-    logSQL(sellerCode, "trade_export", totalUsd, `ส่งออกขายสินค้าให้ ${buyerCode} · ค่าธรรมเนียมกลาง AWB ${usd(fee)} (${feePct}%)`),
-    logSQL(buyerCode, "trade_import", totalUsd, `นำเข้าจาก ${sellerCode} · ศุลกากรขาเข้า ${usd(tariff)} (${tariffPct}%) เข้าคลังรัฐ`),
-  ];
-  await q(st.join("\n"));
+  const ref = `trade:${String(opts.ref || `${sellerCode}:${buyerCode}:${Date.now()}`).slice(0, 120)}`;
+  const [prior] = await q("select id from treasury_ledger where ref=?", [ref]);
+  if (prior) return { error: "ธุรกรรมการค้านี้ถูกบันทึกเข้าบัญชีแล้ว ระบบไม่ทำรายการซ้ำ" };
+  const buyerTreasury = Number(b.treasury || 0);
+  // ทุกผลของการส่งมอบการค้าและรายรับศุลกากรลง D1 batch เดียว ป้องกันยอดเงินกับบัญชีไม่ตรงกัน
+  await qBatch([
+    `update economies set cash=coalesce(cash,0)+${num(sellerNet)},reserves=coalesce(reserves,0)+${num(totalUsd * reserveShare / 100)},export_year=coalesce(export_year,0)+${num(totalUsd)} where code=${sq(sellerCode)} and not exists (select 1 from treasury_ledger where ref=${sq(ref)});`,
+    `update economies set cash=coalesce(cash,0)-${num(totalUsd)},treasury=coalesce(treasury,0)+${num(tariff)},tariff_year=coalesce(tariff_year,0)+${num(tariff)},import_year=coalesce(import_year,0)+${num(totalUsd)} where code=${sq(buyerCode)} and not exists (select 1 from treasury_ledger where ref=${sq(ref)});`,
+    `insert into econ_log (code,kind,amount,detail) select ${sq(sellerCode)},'trade_export',${num(totalUsd)},${sq(`ส่งออกขายสินค้าให้ ${buyerCode} · ค่าธรรมเนียมกลาง AWB ${usd(fee)} (${feePct}%)`)} where not exists (select 1 from treasury_ledger where ref=${sq(ref)});`,
+    `insert into econ_log (code,kind,amount,detail) select ${sq(buyerCode)},'trade_import',${num(totalUsd)},${sq(`นำเข้าจาก ${sellerCode} · ศุลกากรขาเข้า ${usd(tariff)} (${tariffPct}%) เข้าคลังรัฐ`)} where not exists (select 1 from treasury_ledger where ref=${sq(ref)});`,
+    `insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,by_id,source,ref,circulation)
+      select ${sq(buyerCode)},'customs_income',${num(tariff)},${num(tariff)},${num(buyerTreasury + tariff)},'customs',${sq(`ศุลกากรนำเข้าจาก ${sellerCode} · มูลค่าการค้า ${usd(totalUsd)}`)},'SYSTEM','commerce',${sq(ref)},${num(-tariff)}
+      where not exists (select 1 from treasury_ledger where ref=${sq(ref)});`,
+  ]);
   return { ok: true, total: totalUsd, tariff, fee, sellerNet, reserveAdd: totalUsd * reserveShare / 100, tariffPct, feePct };
 }
 

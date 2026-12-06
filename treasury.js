@@ -2,7 +2,7 @@
 //  - คำนวณจากข้อมูลประเทศที่ระบบให้กรอกไว้แล้ว (/economy setup) + ข้อมูลการคลังละเอียดที่ผู้เล่นกรอกเพิ่ม (/treasury fill เช่น ภาษีที่เก็บได้ต่อปี)
 //  - โพสต์อัตโนมัติลงช่องหัวข้อ "treasury" (ตั้งด้วย /autochannel · ถ้าไม่ตั้งจะส่งไปช่อง "economy")
 //  - ส่งแบบกรอกให้เจ้าของสกุลเงินที่ยังไม่กรอกซ้ำเป็นระยะ และผู้ดูแลสั่งส่งใหม่ทันทีได้ (/treasury remind)
-//  ตัวเลขรายปีที่ผู้เล่นรายงานใช้เทียบและค่อยๆ ปรับสมมติฐานภาษี/รายจ่าย ส่วนรอบเงินจริงยังคิดจากโมเดล GDP
+//  ตัวเลขรายปีที่ผู้เล่นรายงานเป็นฐานกระแสเงินสดจริงรายไตรมาส; ข้อมูลที่ขาดใช้ค่าเฉลี่ยต่อประชากรและโมเดล GDP สำรอง
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, PermissionFlagsBits } from "discord.js";
 import { q, sq, getMeta, setMeta, dm, sendPrivate, COL, foot, sleep, today, ADMIN, eph, hasAdmin } from "./lib.js";
 import { RULES } from "./rules.js";
@@ -14,11 +14,14 @@ import * as ledger from "./treasury-ledger.js";
 import { mayDecideRpSpend } from "./treasury-rp-access.js";
 import { slotNow, fiscalOf, ANI, flowRates, fmtReal, msToNextQuarter } from "./anijin-time.js";
 import { weightedFiscalBenchmarks } from "./fiscal-benchmarks.js";
+import { annualFiscalEstimate, FISCAL_CATEGORY_LABELS, FISCAL_REVENUE_LABELS } from "./fiscal-model.js";
 
 const T = RULES.treasury;
+const TAX_REPORT_KEYS = ["tax_personal_year", "tax_corp_year", "tax_vat_year", "tax_property_year"];
 const usd = economy.usd, people = economy.people;
 const f1 = n => Number(n).toFixed(1);
 const sg = n => (n >= 0 ? "+" : "") + f1(n);
+const fiscalSourceMark = source => source === "reported" ? "📝" : source === "combined" ? "📝+🧮" : "🧮";
 const row = (...b) => new ActionRowBuilder().addComponents(...b);
 
 // ================= ชุดข้อมูลที่ผู้เล่นกรอกเพิ่ม (หน้าละ 5 ช่อง ตามข้อจำกัดของ Discord) =================
@@ -163,12 +166,15 @@ async function ownCurrency(uid) {
 // ================= คำนวณรายงาน =================
 async function worldStats() {
   const es = await q(`select e.code,e.gdp,e.pop,e.tax,e.spend,e.stab,coalesce(e.treasury,0) as treasury,
-    x.tax_total_year,x.budget_total_year from economies e left join econ_ext x on x.code=e.code`);
+    x.tax_total_year,x.tax_personal_year,x.tax_corp_year,x.tax_vat_year,x.tax_property_year,x.budget_total_year,
+    x.edu_year,x.health_year,x.infra_year,x.budget_capex_year,x.defense_year,x.pension_year,x.subsidy_year,x.salary_year,x.aid_out_year
+    from economies e left join econ_ext x on x.code=e.code`);
   const fiscal = weightedFiscalBenchmarks(es);
-  return { n: es.length, taxRank: [...es].map(e => ({ code: e.code, v: e.tax_total_year != null ? Number(e.tax_total_year) : Number(e.tax || 0) / 100 * Number(e.gdp || 0) * (0.85 + 0.15 * (Number(e.stab) || 0) / 100) })).sort((a, b) => b.v - a.v), trRank: [...es].map(e => ({ code: e.code, v: e.treasury })).sort((a, b) => b.v - a.v),
+  return { n: es.length, taxRank: [...es].map(e => ({ code: e.code, v: annualFiscalEstimate(e, e, fiscal).taxAnnual })).sort((a, b) => b.v - a.v), trRank: [...es].map(e => ({ code: e.code, v: e.treasury })).sort((a, b) => b.v - a.v),
     avgTaxPct: es.length ? es.reduce((a, e) => a + e.tax, 0) / es.length : 0, avgSpendPct: es.length ? es.reduce((a, e) => a + e.spend, 0) / es.length : 0,
     taxPerCapita: fiscal.taxPerCapita, spendPerCapita: fiscal.spendPerCapita,
-    fiscalCountries: fiscal.countries, taxReported: fiscal.taxReported, spendReported: fiscal.spendReported };
+    fiscalCountries: fiscal.countries, taxReported: fiscal.taxReported, spendReported: fiscal.spendReported,
+    population: fiscal.population, gdpTotal: fiscal.gdpTotal, taxToGdpPct: fiscal.taxToGdpPct, spendToGdpPct: fiscal.spendToGdpPct };
 }
 const rankOf = (arr, code) => { const i = arr.findIndex(x => x.code === code); return i < 0 ? "-" : `${i + 1}/${arr.length}`; };
 
@@ -179,13 +185,17 @@ export function computeReport(c, e, debts, ext, world) {
   const taxModel = e.tax / 100 * gdp * (0.85 + 0.15 * (Number(e.stab) || 0) / 100), spendModel = e.spend / 100 * gdp;
   const taxYtd = e.tax_year || 0, tariffYtd = e.tariff_year || 0;
   const tariffAnn = tariffYtd * 4 / quarter;
-  const taxAnn = x.tax_total_year ?? taxModel;
-  const spendAnn = x.budget_total_year ?? spendModel;
+  const fiscal = annualFiscalEstimate(e, x, world || {});
+  const taxAnn = fiscal.taxAnnual;
+  const spendAnn = fiscal.spendAnnual;
   const customsAnn = x.customs_year ?? tariffAnn;
   const otherRev = ["resource_year", "soe_year", "fees_year", "aid_in_year"].reduce((a, k) => a + (x[k] || 0), 0);
   const revTotal = taxAnn + customsAnn + otherRev;
   const interestAnn = x.interest_year ?? m.interest;
-  const alloc = { edu: spendAnn * e.a_edu / 100, health: spendAnn * e.a_health / 100, infra: spendAnn * e.a_infra / 100, def: spendAnn * e.a_def / 100, welfare: spendAnn * e.a_welfare / 100, admin: spendAnn * e.a_admin / 100 };
+  const allocBreakdown = Object.fromEntries(fiscal.spendingBreakdown.map(item => [item.category, item]));
+  const alloc = { edu: allocBreakdown.edu?.amount || 0, health: allocBreakdown.health?.amount || 0, infra: allocBreakdown.infra?.amount || 0,
+    def: allocBreakdown.defense?.amount || 0, welfare: allocBreakdown.welfare?.amount || 0, admin: allocBreakdown.admin?.amount || 0, other: allocBreakdown.other?.amount || 0,
+    sources: allocBreakdown, taxSource: fiscal.taxSource, spendSource: fiscal.spendSource, otherRevenueSource: fiscal.otherRevenueSource };
   const primary = revTotal - spendAnn, balance = primary - interestAnn;
   const modelBalance = taxModel - spendModel - m.interest + tariffAnn;
   const annualDef = Math.max(0, -balance);
@@ -193,7 +203,9 @@ export function computeReport(c, e, debts, ext, world) {
   const imports = x.imports_year ?? (e.import_year ? e.import_year * 4 / quarter : 0);
   const resMonths = imports > 0 ? (x.fx_reserves ?? e.reserves) / (imports / 12) : null;
   const assets = (e.treasury || 0) + (e.reserves || 0) + (x.wealth_fund || 0) + (x.state_assets || 0);
-  const variance = x.tax_total_year != null && taxModel > 0 ? (x.tax_total_year / taxModel - 1) * 100 : null;
+  const variance = (x.tax_total_year != null || TAX_REPORT_KEYS.some(k => x[k] != null)) && taxModel > 0 ? (taxAnn / taxModel - 1) * 100 : null;
+  const eduPctGdp = gdp > 0 ? alloc.edu / gdp * 100 : 0;
+  const eduPctBudget = spendAnn > 0 ? alloc.edu / spendAnn * 100 : 0;
   const warns = [];
   if (revTotal > 0 && interestAnn / revTotal > 0.25) warns.push(`ภาระดอกเบี้ยกินรายได้รัฐ ${f1(interestAnn / revTotal * 100)}%`);
   if (-balance / gdp * 100 > 6) warns.push(`ขาดดุลรวมสูง ${f1(-balance / gdp * 100)}% GDP`);
@@ -204,12 +216,15 @@ export function computeReport(c, e, debts, ext, world) {
   if (variance != null && Math.abs(variance) > 35) warns.push(`ภาษีที่รายงานต่างจากที่ระบบคำนวณ (${sg(variance)}%) มาก ควรชี้แจงที่มา`);
   if (e.tax > 45) warns.push(`ภาระภาษีสูง ${f1(e.tax)}% GDP เสี่ยงต่อความไม่พอใจและการหนีภาษี`);
   if (x.rate_vat != null && x.rate_corp != null && x.tax_total_year == null) warns.push("ระบุอัตราภาษีแล้วแต่ยังไม่ระบุยอดภาษีที่เก็บได้ต่อปี");
+  // UNESCO Education 2030 uses 4–6% GDP and/or 15–20% of public expenditure as reference ranges.
+  // Warn only when both lower reference checks are missed; this is a diagnostic, not a forced minimum.
+  if (eduPctGdp < 4 && eduPctBudget < 15) warns.push(`งบการศึกษาต่ำกว่าจุดอ้างอิง UNESCO ทั้งสองด้าน (${f1(eduPctGdp)}% GDP · ${f1(eduPctBudget)}% ของงบรัฐ)`);
   const filled = filledCount(ext);
-  return { m, rt, gdp, pop, quarter, taxModel, spendModel, spendAnn, taxYtd, tariffYtd, tariffAnn, taxAnn, customsAnn, otherRev, revTotal, interestAnn, alloc, primary, balance,
+  return { m, rt, gdp, pop, quarter, taxModel, spendModel, spendAnn, taxYtd, tariffYtd, tariffAnn, taxAnn, customsAnn, otherRev, revTotal, interestAnn, alloc, eduPctGdp, eduPctBudget, otherRevenueSource: fiscal.otherRevenueSource, primary, balance,
     modelBalance, runwayQ, imports, resMonths, assets, variance, warns, filled, total: NUM_KEYS.length, notesFilled: notesCount(ext), notesTotal: NOTE_KEYS.length, world };
 }
 
-export const KIND_TH = { fx_reserve_in: "เงินตราต่างประเทศเข้าทุนสำรอง", fx_intervention: "ซื้อคืนค่าเงิน/ดูดซับสภาพคล่อง", tax_income: "รายรับภาษีอัตโนมัติ", budget_spend: "รายจ่ายงบรัฐ", interest_payment: "จ่ายดอกเบี้ย", interest_domestic: "จ่ายดอกเบี้ยในประเทศ (หมุนกลับตลาด)", interest_external: "จ่ายดอกเบี้ยต่างประเทศ (เงินไหลออก)", draw: "เบิกงบ", withdraw: "ถอนเข้าคลัง", deposit: "ฝากออกจากคลัง", transfer_out: "โอนออก", transfer_in: "โอนเข้า", rp_spend: "หักจากโรล", calibrate: "ปรับยอดตามข้อมูล", credit: "ผู้ดูแลเพิ่มยอด", debit: "ผู้ดูแลหักยอด", refund: "คืนรายการ" };
+export const KIND_TH = { fx_reserve_in: "เงินตราต่างประเทศเข้าทุนสำรอง", fx_intervention: "ซื้อคืนค่าเงิน/ดูดซับสภาพคล่อง", tax_income: "รายรับภาษีอัตโนมัติ", other_income: "รายรับอื่นอัตโนมัติ", customs_income: "รายรับศุลกากร", budget_spend: "รายจ่ายงบรัฐ", interest_payment: "จ่ายดอกเบี้ย", interest_domestic: "จ่ายดอกเบี้ยในประเทศ (หมุนกลับตลาด)", interest_external: "จ่ายดอกเบี้ยต่างประเทศ (เงินไหลออก)", draw: "เบิกงบ", withdraw: "ถอนเข้าคลัง", deposit: "ฝากออกจากคลัง", transfer_out: "โอนออก", transfer_in: "โอนเข้า", rp_spend: "หักจากโรล", calibrate: "ปรับยอดตามข้อมูล", credit: "ผู้ดูแลเพิ่มยอด", debit: "ผู้ดูแลหักยอด", refund: "คืนรายการ" };
 const line = (label, v) => `${label} ${v}`;
 const decl = (v, model) => v == null ? "" : ` · ผู้เล่นรายงาน **${usd(v)}**${model > 0 ? ` (${sg((v / model - 1) * 100)}% จากที่คำนวณ)` : ""}`;
 
@@ -233,29 +248,30 @@ export function reportEmbeds(c, e, debts, ext, world, led = { rows: [], totals: 
   const byKind = Object.keys(economy.KIND_TH).map(k => [k, economy.debtSum(debts, d => d.kind === k)]).filter(([, v]) => v > 0);
   const wAvg = m.debt > 0 ? debts.filter(d => d.status !== "repaid").reduce((a, d) => a + d.principal * d.rate, 0) / m.debt : 0;
   const e1 = new EmbedBuilder().setColor(R.balance >= 0 ? COL.up : COL.down).setTitle(`รายงานคลัง (1/2): รายรับ–รายจ่าย · ${head}`)
-    .setDescription(`ไตรมาส ${R.quarter}/4 ของปีงบประมาณ · ตัวเลขเป็น USD ต่อปี · คำนวณจากข้อมูลประเทศและนโยบายในระบบ${x.tax_total_year != null || ext ? " + ข้อมูลที่ผู้เล่นรายงาน" : ""}`)
+    .setDescription(`ไตรมาส ${R.quarter}/4 ของปีงบประมาณ · ตัวเลขเป็น USD ต่อปี · รายรับ/รายจ่ายประมวลผลและลงบัญชีทุกไตรมาส · 📝 ข้อมูลที่ผู้เล่นกรอก · 🧮 ระบบคำนวณจากประชากร/ค่าเฉลี่ย/นโยบาย${x.tax_total_year != null || ext ? " + ข้อมูลที่ผู้เล่นรายงาน" : ""}`)
     .addFields(
       { name: "ขนาดเศรษฐกิจ", value: [`GDP **${usd(R.gdp)}** · ประชากร ${people(R.pop)}`, `รายได้ต่อหัว ${usd(m.pc)}/ปี · โต ${sg(e.growth)}% · เงินเฟ้อ ${f1(e.infl)}% · ว่างงาน ${f1(e.unemp)}%`, `ภาค: เกษตร ${f1(e.agri)}% · อุตสาหกรรม ${f1(e.ind)}% · บริการ ${f1(e.serv)}%`].join("\n") },
       { name: "รายรับรัฐ (ต่อปี)", value: [
-        `ภาษีที่ระบบคำนวณ (${f1(e.tax)}% GDP) **${usd(R.taxModel)}**${decl(x.tax_total_year, R.taxModel)}`,
-        `ภาษีสะสมปีนี้ (ไตรมาส ${R.quarter}/4) ${usd(R.taxYtd)} → ประมาณการทั้งปี ${usd(R.taxYtd * 4 / R.quarter)}`,
+        `ภาษีฐานรายปี **${usd(R.taxAnn)}** ${R.alloc.taxSource === "reported" ? "📝 ฐานจากยอดรวมที่ผู้เล่นกรอก" : R.alloc.taxSource === "reported_breakdown" ? "📝 รวมจากรายการภาษีที่กรอก" : "🧮 ระบบคำนวณตามค่าเฉลี่ยต่อหัว"}`,
+        `เทียบสูตรภาษีตาม GDP (${f1(e.tax)}% GDP) ${usd(R.taxModel)} · ยอดที่รับจริงสะสมปีนี้ ${usd(R.taxYtd)} (ไตรมาส ${R.quarter}/4)`,
         `ภาษีเฉลี่ยต่อหัว ${usd(R.taxAnn / Math.max(1, R.pop))}/ปี · ค่าเฉลี่ยถ่วงน้ำหนักทุกประเทศ ${usd(world?.taxPerCapita || 0)}/คน/ปี`,
         `กรอบภาษีตามประชากรที่ค่าเฉลี่ยระบบ ≈ ${usd((world?.taxPerCapita || 0) * R.pop)}/ปี · ประเทศที่ใช้ยอดรายงานจริง ${world?.taxReported || 0}/${world?.fiscalCountries || 0}`,
         `ศุลกากร ${usd(R.customsAnn)} (สะสมปีนี้ ${usd(R.tariffYtd)})${x.customs_year != null ? " · ตามที่รายงาน" : ""}`,
-        R.otherRev > 0 ? `รายได้อื่น ${usd(R.otherRev)} (ทรัพยากร ${usd(x.resource_year || 0)} · รัฐวิสาหกิจ ${usd(x.soe_year || 0)} · ค่าธรรมเนียม ${usd(x.fees_year || 0)} · ช่วยเหลือรับ ${usd(x.aid_in_year || 0)})` : "รายได้อื่น: ยังไม่ได้รายงาน",
+        R.otherRevenueSource === "reported" ? `รายได้อื่น ${usd(R.otherRev)} 📝 (ทรัพยากร ${usd(x.resource_year || 0)} · รัฐวิสาหกิจ ${usd(x.soe_year || 0)} · ค่าธรรมเนียม ${usd(x.fees_year || 0)} · ช่วยเหลือรับ ${usd(x.aid_in_year || 0)}) · ระบบทยอยเข้าคลังทุกไตรมาส` : "รายได้อื่น: ยังไม่ได้รายงาน (ไม่มีการนำยอดที่ไม่กรอกมาสร้างเอง)",
         `**รวมรายรับ ${usd(R.revTotal)}** (${f1(R.revTotal / R.gdp * 100)}% GDP · ${usd(R.revTotal / Math.max(1, R.pop))}/หัว)`].join("\n").slice(0, 1020) },
       { name: "โครงสร้างภาษีที่รายงาน", value: (x.tax_personal_year != null || x.tax_corp_year != null || x.tax_vat_year != null || x.tax_property_year != null)
         ? [x.tax_personal_year != null && `บุคคลธรรมดา ${usd(x.tax_personal_year)}`, x.tax_corp_year != null && `นิติบุคคล ${usd(x.tax_corp_year)}`, x.tax_vat_year != null && `VAT/ภาษีขาย ${usd(x.tax_vat_year)}`, x.tax_property_year != null && `ทรัพย์สิน ${usd(x.tax_property_year)}`].filter(Boolean).join(" · ")
           + `\nอัตรา: เงินได้ ${x.rate_income != null ? f1(x.rate_income) + "%" : "-"} · นิติบุคคล ${x.rate_corp != null ? f1(x.rate_corp) + "%" : "-"} · VAT ${x.rate_vat != null ? f1(x.rate_vat) + "%" : "-"}`
         : "ยังไม่ได้รายงานแยกประเภท (ใช้ /treasury fill)" },
       { name: "รายจ่ายรัฐ (ต่อปี)", value: [
-        `**รวม ${usd(R.spendAnn)}** (${f1(R.spendAnn / R.gdp * 100)}% GDP · ${usd(R.spendAnn / Math.max(1, R.pop))}/หัว)${x.budget_total_year != null ? ` · ระบบคำนวณ ${usd(R.spendModel)}` : ""}`,
+        `**รวม ${usd(R.spendAnn)}** (${f1(R.spendAnn / R.gdp * 100)}% GDP · ${usd(R.spendAnn / Math.max(1, R.pop))}/หัว) ${fiscalSourceMark(R.alloc.spendSource === "reported" ? "reported" : R.alloc.spendSource === "combined_model" ? "combined" : "system")} ${R.alloc.spendSource === "reported" ? "ผู้เล่นกรอก" : R.alloc.spendSource === "combined_model" ? "ใช้ยอดบางส่วนและระบบเติมส่วนต่าง" : "ระบบคำนวณจากค่าเฉลี่ยต่อหัว"}`,
         `รายจ่ายเฉลี่ยต่อหัว ${usd(R.spendAnn / Math.max(1, R.pop))}/ปี · ค่าเฉลี่ยถ่วงน้ำหนักทุกประเทศ ${usd(world?.spendPerCapita || 0)}/คน/ปี`,
         `กรอบรายจ่ายตามประชากรที่ค่าเฉลี่ยระบบ ≈ ${usd((world?.spendPerCapita || 0) * R.pop)}/ปี · ประเทศที่ใช้ยอดรายงานจริง ${world?.spendReported || 0}/${world?.fiscalCountries || 0}`,
         `รายจ่ายสะสมปีนี้ ${usd(e.spend_year || 0)} · ดอกเบี้ยที่จ่ายสะสม ${usd(e.interest_year || 0)} (อัปเดตทุก 12 ชั่วโมงจริง)`,
-        `การศึกษา ${usd(R.alloc.edu)}${x.edu_year != null ? ` (รายงาน ${usd(x.edu_year)})` : ""} · สาธารณสุข ${usd(R.alloc.health)}${x.health_year != null ? ` (รายงาน ${usd(x.health_year)})` : ""}`,
-        `โครงสร้างพื้นฐาน ${usd(R.alloc.infra)}${x.infra_year != null ? ` (รายงาน ${usd(x.infra_year)})` : ""} · กลาโหม ${usd(R.alloc.def)}${x.defense_year != null ? ` (รายงาน ${usd(x.defense_year)})` : ""}`,
-        `สวัสดิการ ${usd(R.alloc.welfare)} · บริหาร ${usd(R.alloc.admin)}`,
+        `การศึกษา ${usd(R.alloc.edu)} ${fiscalSourceMark(R.alloc.sources.edu?.source)} · สาธารณสุข ${usd(R.alloc.health)} ${fiscalSourceMark(R.alloc.sources.health?.source)}`,
+        `โครงสร้างพื้นฐาน ${usd(R.alloc.infra)} ${fiscalSourceMark(R.alloc.sources.infra?.source)} · กลาโหม ${usd(R.alloc.def)} ${fiscalSourceMark(R.alloc.sources.defense?.source)}`,
+        `สวัสดิการ ${usd(R.alloc.welfare)} ${fiscalSourceMark(R.alloc.sources.welfare?.source)} · บริหาร ${usd(R.alloc.admin)} ${fiscalSourceMark(R.alloc.sources.admin?.source)}`,
+        `รายจ่ายอื่น ${usd(R.alloc.other)} ${fiscalSourceMark(R.alloc.sources.other?.source)} · การศึกษา ${f1(R.eduPctGdp)}% GDP / ${f1(R.eduPctBudget)}% งบรัฐ (UNESCO อ้างอิง 4–6% GDP หรือ 15–20% งบรัฐ)`,
         `ดอกเบี้ยหนี้ ${usd(R.interestAnn)}/ปี${x.interest_year != null ? " (ตามที่รายงาน)" : ""} (${f1(R.revTotal > 0 ? R.interestAnn / R.revTotal * 100 : 0)}% ของรายรับ)`,
         `ดอกเบี้ยในประเทศหมุนกลับสู่ตลาด; ดอกเบี้ยต่างประเทศหักจากเงินหมุนเวียนและทุนสำรอง`].join("\n").slice(0, 1020) },
       { name: "รายจ่ายประจำที่รายงาน", value: (x.salary_year != null || x.pension_year != null || x.subsidy_year != null || x.aid_out_year != null)
@@ -305,7 +321,7 @@ export function reportEmbeds(c, e, debts, ext, world, led = { rows: [], totals: 
       { name: "การค้าและเงินทุนต่างประเทศ", value: [`ส่งออกสะสมปีนี้ ${usd(e.export_year || 0)} · นำเข้า ${usd(e.import_year || 0)} · ดุลสะสม ${usd((e.export_year || 0) - (e.import_year || 0))}`,
         (x.exports_year != null || x.imports_year != null) ? `รายงาน: ส่งออก ${usd(x.exports_year || 0)}/ปี · นำเข้า ${usd(x.imports_year || 0)}/ปี` : null,
         (x.fdi_year != null || x.remit_year != null || x.tourism_year != null) ? `FDI ${usd(x.fdi_year || 0)} · เงินโอนแรงงาน ${usd(x.remit_year || 0)} · ท่องเที่ยว ${usd(x.tourism_year || 0)}` : null].filter(Boolean).join("\n").slice(0, 1020) },
-      { name: "บัญชีเคลื่อนไหวเงินคลัง (48 ชม.จริง = 1 ปีอนิจิน)", value: (led.totals.length ? led.totals.map(r => `${KIND_TH[r.kind] || r.kind} ${usd(r.s)} (${r.n} รายการ)`).join(" · ") + "\n" : "") + (led.rows.length ? led.rows.slice(0, 5).map(r => `#${r.id} ${KIND_TH[r.kind] || r.kind} ${r.signed >= 0 ? "+" : "−"}${usd(Math.abs(r.signed))}${r.counter ? ` (${r.counter})` : ""}${r.purpose ? ` · ${String(r.purpose).slice(0, 40)}` : ""}${r.source === "rp" ? " · หักจากโรล" : ""}`).join("\n") : "ยังไม่มีรายการเคลื่อนไหว (/treasury draw · withdraw · transfer)") },
+      { name: "บัญชีเคลื่อนไหวเงินคลัง (48 ชม.จริง = 1 ปีอนิจิน)", value: (led.totals.length ? led.totals.map(r => `${KIND_TH[r.kind] || r.kind}${r.kind === "budget_spend" && FISCAL_CATEGORY_LABELS[r.category] ? ` · ${FISCAL_CATEGORY_LABELS[r.category]}` : r.kind === "other_income" && FISCAL_REVENUE_LABELS[r.category] ? ` · ${FISCAL_REVENUE_LABELS[r.category]}` : ""} ${usd(r.s)} (${r.n} รายการ)`).join(" · ") + "\n" : "") + (led.rows.length ? led.rows.slice(0, 5).map(r => `#${r.id} ${KIND_TH[r.kind] || r.kind}${r.kind === "budget_spend" && FISCAL_CATEGORY_LABELS[r.category] ? ` · ${FISCAL_CATEGORY_LABELS[r.category]}` : r.kind === "other_income" && FISCAL_REVENUE_LABELS[r.category] ? ` · ${FISCAL_REVENUE_LABELS[r.category]}` : ""} ${r.signed >= 0 ? "+" : "−"}${usd(Math.abs(r.signed))}${r.counter ? ` (${r.counter})` : ""}${r.purpose ? ` · ${String(r.purpose).slice(0, 40)}` : ""}${r.source === "rp" ? " · หักจากโรล" : ""}`).join("\n") : "ยังไม่มีรายการเคลื่อนไหว (/treasury draw · withdraw · transfer)") },
       { name: "เครดิตเรตติ้งและข้อสังเกตอัตโนมัติ", value: `เรตติ้ง **${R.rt.rating}**\n${R.warns.length ? R.warns.map(w => "⚠ " + w).join("\n") : "ไม่พบความเสี่ยงเด่นชัดของการคลัง"}`.slice(0, 1020) })
     .setFooter({ text: `ผู้เล่นรายงานแล้ว: ตัวเลข ${R.filled}/${R.total} ช่อง · หมายเหตุ ${R.notesFilled}/${R.notesTotal} ช่อง${R.filled < R.total ? " · เพิ่มได้ด้วย /treasury fill (เช่น ภาษีที่เก็บได้ต่อปี)" : ""}` });
   const nts = noteLines(x);
@@ -327,20 +343,32 @@ async function embedsFor(code) {
 
 // ================= สรุปทุกประเทศ =================
 export async function summaryEmbeds() {
-  const es = await q("select e.code,e.gdp,e.pop,e.tax,e.spend,e.cash,coalesce(e.treasury,0) as treasury,e.rating,e.tax_year,c.country from economies e left join currencies c on c.code=e.code order by e.gdp desc");
+  const es = await q(`select e.code,e.gdp,e.pop,e.tax,e.spend,e.stab,e.cash,coalesce(e.treasury,0) as treasury,e.rating,e.tax_year,e.tariff_year,e.ticks,c.country,
+    x.tax_total_year,x.tax_personal_year,x.tax_corp_year,x.tax_vat_year,x.tax_property_year,x.budget_total_year,
+    x.edu_year,x.health_year,x.infra_year,x.budget_capex_year,x.defense_year,x.pension_year,x.subsidy_year,x.salary_year,x.aid_out_year,
+    x.resource_year,x.soe_year,x.fees_year,x.aid_in_year,x.customs_year
+    from economies e left join currencies c on c.code=e.code left join econ_ext x on x.code=e.code order by e.gdp desc`);
   if (!es.length) return [];
+  const benchmarks = weightedFiscalBenchmarks(es);
   const debts = await q("select code,sum(principal) as d, sum(principal*rate) as ir from econ_debts where status='active' group by code");
   const dm_ = new Map(debts.map(r => [r.code, r]));
-  const lines = es.map(e => {
+  const rows = es.map(e => {
+    const fiscal = annualFiscalEstimate(e, e, benchmarks);
     const d = Number(dm_.get(e.code)?.d || 0), ir = Number(dm_.get(e.code)?.ir || 0) / 100;
-    const bal = (e.tax - e.spend) / 100 * e.gdp - ir;
-    return `**${e.code}** ${e.rating} · คลังสุทธิ ${usd(e.treasury)} · รายรับ ${usd(e.tax / 100 * e.gdp)}/ปี · ดุล ${sg(bal / e.gdp * 100)}% GDP · หนี้ ${f1(d / e.gdp * 100)}%`;
+    const quarter = ((Number(e.ticks) || 0) % 4) || 4;
+    const customs = e.customs_year ?? Number(e.tariff_year || 0) * 4 / quarter;
+    const revenue = fiscal.taxAnnual + fiscal.otherRevenueAnnual + customs;
+    const balance = revenue - fiscal.spendAnnual - ir;
+    return { code: e.code, rating: e.rating, treasury: e.treasury, gdp: e.gdp, debt: d,
+      revenue, spending: fiscal.spendAnnual, balance, tax: fiscal.taxAnnual };
   });
-  const tot = es.reduce((a, e) => ({ gdp: a.gdp + e.gdp, tr: a.tr + e.treasury, rev: a.rev + e.tax / 100 * e.gdp }), { gdp: 0, tr: 0, rev: 0 });
+  const lines = rows.map(r =>
+    `**${r.code}** ${r.rating} · คลังสุทธิ ${usd(r.treasury)} · รายรับ ${usd(r.revenue)}/ปี · รายจ่าย ${usd(r.spending)}/ปี · ดุล ${sg(r.balance / Math.max(1, r.gdp) * 100)}% GDP · หนี้ ${f1(r.debt / Math.max(1, r.gdp) * 100)}%`);
+  const tot = rows.reduce((a, r) => ({ gdp: a.gdp + Number(r.gdp || 0), tr: a.tr + Number(r.treasury || 0), rev: a.rev + r.revenue, spend: a.spend + r.spending }), { gdp: 0, tr: 0, rev: 0, spend: 0 });
   const out = []; const per = 15;
   for (let k = 0; k < lines.length; k += per) {
     const emb = new EmbedBuilder().setColor(COL.blue).setTitle(k === 0 ? `รายงานเงินในคลังทั่วโลก · ${today()}` : `รายงานเงินในคลังทั่วโลก (ต่อ ${k / per + 1})`).setDescription(lines.slice(k, k + per).join("\n"));
-    if (k === 0) emb.addFields({ name: "รวมทั้งโลก", value: `${es.length} ประเทศ · GDP ${usd(tot.gdp)} · คลังสุทธิรวม ${usd(tot.tr)} · รายรับภาษีรวม ${usd(tot.rev)}/ปี` });
+    if (k === 0) emb.addFields({ name: "รวมทั้งโลก", value: `${es.length} ประเทศ · GDP ${usd(tot.gdp)} · คลังสุทธิรวม ${usd(tot.tr)} · รายรับรวม ${usd(tot.rev)}/ปี · รายจ่ายรวม ${usd(tot.spend)}/ปี` });
     out.push(emb);
   }
   out[out.length - 1].setFooter({ text: "รายงานละเอียดรายประเทศ: /treasury report · กรอกข้อมูลเพิ่ม: /treasury fill" }).setTimestamp();
@@ -372,7 +400,7 @@ const menuButtons = (code, ext) => {
 };
 const clip4k = s => String(s).slice(0, 4000);
 const progressEmbed = (c, ext, note = "") => new EmbedBuilder().setColor(COL.gold).setTitle(`ข้อมูลการคลังเพิ่มเติม · ${c.code}`)
-  .setDescription(clip4k(`${note ? note + "\n\n" : ""}**ตัวเลข ${filledCount(ext)}/${NUM_KEYS.length} ช่อง** · **หมายเหตุ ${notesCount(ext)}/${NOTE_KEYS.length} ช่อง** (นับแยกกัน)\nกรอกเฉพาะที่ทราบ ช่องไหนเว้นว่างได้ (เว้นว่าง = ไม่แก้ค่าเดิม · พิมพ์ - = ลบค่าเดิม) · พิมพ์ตัวเลขได้หลายแบบ เช่น 250B, 1.2T, 35000000, 5พันล้าน ทุกยอดเป็นดอลลาร์ต่อปี\n\n` + PAGES.map(p => { const nf = p.fields.filter(f => f.type !== "text"), tf = p.fields.filter(f => f.type === "text"); return `${p.id}. ${p.title}: ${nf.length ? `ตัวเลข ${nf.filter(f => has_(ext, f.key)).length}/${nf.length}` : ""}${nf.length && tf.length ? " · " : ""}${tf.length ? `หมายเหตุ ${tf.filter(f => has_(ext, f.key)).length}/${tf.length}` : ""}`; }).join("\n")))
+  .setDescription(clip4k(`${note ? note + "\n\n" : ""}**ตัวเลข ${filledCount(ext)}/${NUM_KEYS.length} ช่อง** · **หมายเหตุ ${notesCount(ext)}/${NOTE_KEYS.length} ช่อง** (นับแยกกัน)\nกรอกเฉพาะที่ทราบ ช่องไหนเว้นว่างได้ (เว้นว่าง = ไม่แก้ค่าเดิม · พิมพ์ - = ลบค่าเดิม) · ตัวเลขทุกยอดเป็นดอลลาร์ต่อปี เช่น 250B, 1.2T, 35000000\n**ระบบจะรับภาษีและรายได้อื่นเข้าคลัง รวมถึงทยอยจ่ายงบประมาณทุกไตรมาส** ช่องที่ไม่กรอกจะใช้ค่าเฉลี่ยต่อประชากรและสัดส่วนนโยบายเป็นฐานคำนวณ\n\n` + PAGES.map(p => { const nf = p.fields.filter(f => f.type !== "text"), tf = p.fields.filter(f => f.type === "text"); return `${p.id}. ${p.title}: ${nf.length ? `ตัวเลข ${nf.filter(f => has_(ext, f.key)).length}/${nf.length}` : ""}${nf.length && tf.length ? " · " : ""}${tf.length ? `หมายเหตุ ${tf.filter(f => has_(ext, f.key)).length}/${tf.length}` : ""}`; }).join("\n")))
   .setFooter(foot());
 export async function fillPrompt(c, uid, why) {
   const ext = await loadExt(c.code);
@@ -623,7 +651,7 @@ export async function handle(i, say) {
     const c = await actor(i, say, { sign: false }); if (!c) return;
     const rows = await ledger.recent(c.code, i.options.getInteger("count") || 10);
     if (!rows.length) return say(`ยังไม่มีรายการเคลื่อนไหวของ ${c.code}`);
-    return say(opEmbed(`บัญชีเงินคลัง · ${c.code}`, rows.map(r => `**#${r.id}** ${KIND_TH[r.kind] || r.kind} ${r.signed >= 0 ? "+" : "−"}${usd(Math.abs(r.signed))} → คงเหลือ ${usd(r.balance_after || 0)}${r.counter ? ` · ${r.counter}` : ""}${r.purpose ? `\n   ${String(r.purpose).slice(0, 70)}` : ""}${r.source === "rp" ? " · หักจากโรล" : ""}${Number(r.circulation) > 0 ? ` · คืนสู่ตลาด +${usd(r.circulation)}` : Number(r.circulation) < 0 ? ` · ดูดออกจากตลาด ${usd(r.circulation)}` : ""}${r.refunded ? " · คืนแล้ว" : ""} · ${r.created_at} UTC`).join("\n")));
+    return say(opEmbed(`บัญชีเงินคลัง · ${c.code}`, rows.map(r => `**#${r.id}** ${KIND_TH[r.kind] || r.kind}${r.kind === "budget_spend" && FISCAL_CATEGORY_LABELS[r.category] ? ` · ${FISCAL_CATEGORY_LABELS[r.category]}` : r.kind === "other_income" && FISCAL_REVENUE_LABELS[r.category] ? ` · ${FISCAL_REVENUE_LABELS[r.category]}` : ""} ${r.signed >= 0 ? "+" : "−"}${usd(Math.abs(r.signed))} → คงเหลือ ${usd(r.balance_after || 0)}${r.counter ? ` · ${r.counter}` : ""}${r.purpose ? `\n   ${String(r.purpose).slice(0, 70)}` : ""}${r.source === "rp" ? " · หักจากโรล" : ""}${Number(r.circulation) > 0 ? ` · คืนสู่ตลาด +${usd(r.circulation)}` : Number(r.circulation) < 0 ? ` · ดูดออกจากตลาด ${usd(r.circulation)}` : ""}${r.refunded ? " · คืนแล้ว" : ""} · ${r.created_at} UTC`).join("\n")));
   }
   if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
   if (sub === "credit" || sub === "debit") {
