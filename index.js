@@ -1615,13 +1615,16 @@ const watchedSources = async g => {
     if (String(ch.topic || "").startsWith("AWB-TICKET:")) continue;
     const ids = [ch.id, ch.parentId].filter(Boolean);
     if (ids.some(id => ignore.has(id))) continue;
-    if (!countryForums.isMappedForum(g.id, ch.id) && !ids.some(id => watch.has(id))) continue;
+    const isWorldForum = ch.type === ChannelType.GuildForum && countryForums.isMappedForum(g.id, ch.id);
+    if (!isWorldForum && !ids.some(id => watch.has(id))) continue;
     if (ch.type !== ChannelType.GuildForum) add(ch, ch.name);
-    try {                                                           // เธรดในห้อง (ทั้งที่เปิดอยู่และที่ปิดแล้ว)
-      for (const t of (await ch.threads.fetchActive()).threads.values()) add(t, ch.name);
+    try {                                                           // Forum หลัก: อ่านทุกกระทู้ย่อย แต่ติดป้ายประเทศแยกตาม Thread
+      for (const t of (await ch.threads.fetchActive()).threads.values())
+        add(t, isWorldForum ? countryForums.sourceLabel(g.id, t) : ch.name);
       let before; for (let k = 0; k < 10; k++) {
         const r = await ch.threads.fetchArchived({ type: "public", limit: 100, before });
-        for (const t of r.threads.values()) add(t, ch.name);
+        for (const t of r.threads.values())
+          add(t, isWorldForum ? countryForums.sourceLabel(g.id, t) : ch.name);
         if (!r.hasMore || !r.threads.size) break; before = [...r.threads.values()].at(-1).id;
       }
     } catch (e) { console.warn("[reanalysis] เธรดของห้อง", ch.name, String(e.message).slice(0, 80)); }
@@ -1675,8 +1678,8 @@ const buildHelpEmbed = (includeAdmin = false) => new EmbedBuilder().setColor(COL
             { name: "คำสั่งสำหรับผู้ดูแลระบบ", value: "`/watch` ห้องที่ใช้เป็นแหล่งข้อมูล · `/analyze` วิเคราะห์ทันที\n`/audit run` `/audit rollback` ตรวจสอบและย้อนกลับ\n`/rep` ยืนยันผู้แทน · `/contract` สัญญา\n`/setrate` `/delcurrency` `/addreal` `/announce` `/autochannel`\n`/event state|multi|all|rate|toggle|status` เหตุการณ์ทั่วไป · `/event bubble` วิเคราะห์และเสนอเหตุการณ์ฟองสบู่แตกจากการแข็งค่าต่อเนื่อง\n`/reconcile` ตรวจและปรับยอดค่าเงินจากประวัติทั้งหมด (ไม่รีเซ็ตค่าเริ่มต้น) · `/resetrate` รีเซ็ตอัตราเป็นค่าเริ่มต้น\n`/test` โหมดทดสอบ (start/status/reset/end)\n`/audit deleterun` ลบผลเฉพาะรอบ · `/goldadmin` ควบคุมระบบทองคำ\n`/resetall` รีเซ็ตทั้งระบบเป็นสถานะเริ่มต้นจริง\n`/roles sync` ให้ยศทุกสกุลเงินทีเดียว · `/roles member role:@สมาชิก` ตั้งยศส่วนกลางอัตโนมัติให้เจ้าของสกุลเงินและสมาชิกสหภาพ · `/roles status|auto|clear|member-clear`\n`/บัญชี ตรวจสอบ|รายการ` ดูบัญชีและเจ้าของ · `/บัญชี ประวัติ` ดูประวัติการโอน · `/บัญชี โอนย้าย` บังคับโอนเจ้าของพร้อมบันทึกเหตุผล · `/บัญชี แจ้งเตือน` ตั้งค่า DM แทนผู้ใช้\n`/bubblecheck` ระบบลับ (ตอบเฉพาะผู้สั่ง ไม่แจ้งผู้เล่น): `review` `pop` `trim` ลดค่าเงินแบบเนียน · `trims` `untrim` `crisis` `resolve` `recover` (กู้คืนจากระบบฟองสบู่เก่า) `log` `list`" },
           ] : []),
           { name: "ระบบทองคำ", value: "`/gold price` ราคาทองในสกุลเงินที่เลือก (บาท/กรัม/ออนซ์/กิโลกรัม) · `/gold market` ภาพรวมตลาด · `/gold history` กราฟ\nราคาโลกเป็นข้อมูลจริง ส่วนต่างราคาท้องถิ่นระบบสุ่มตามสกุลเงินและสถานการณ์โลก" },
-          { name: "สกุลเงินรวมและคลังสหภาพ", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` จัดการประเทศสมาชิก · `/union propose` `/union votes` `/union cohesion`\nคลังกลาง: `/union treasury info|ledger` ดูยอดและบัญชี · `source-add|source-list|income` กำหนด/บันทึกรายได้ · `donate` สมาชิกบริจาคจากคลังประเทศ · `fee-set` กำหนดหรือแก้ค่าธรรมเนียม (เมื่อแก้จะขอความยินยอมสมาชิกใหม่) · `fee-consent|fee-status|fee-off` จัดการความยินยอม/ปิดการเก็บ · `policy` กำหนดหรือแก้หลักเกณฑ์ใช้เงินได้ทุกเวลา · `spend` ใช้เงินโครงการร่วม · `grant` สนับสนุนคลังประเทศสมาชิก\nคลังสหภาพแยกจากคลังประเทศ และจะแจ้งสมาชิกเมื่อมีการตั้งแหล่งเงิน รับเงิน หรือใช้จ่าย" },
-          { name: "ฟอรัมสวมบทบาทแยกประเทศ", value: "สร้าง Forum Channel แยกประเทศใน Discord ก่อน แล้วใช้ `/rpforum set code:รหัสประเทศ forum:ห้องฟอรัม` เพื่อผูกห้อง · `/rpforum list` ดูการผูก · `/rpforum remove` ยกเลิก\nบอทจะอ่านโพสต์และข้อความในเธรดของฟอรัมนั้น พร้อมระบุประเทศต้นทางอัตโนมัติ ไม่ต้องเพิ่ม `/watch` แยก" },
+          { name: "สกุลเงินรวมและคลังสหภาพ", value: "`/union create` `/union info` `/union list` `/union settings` `/union leave`\n`/union member add|edit|remove|list` จัดการประเทศสมาชิก · `/union propose` `/union votes` `/union cohesion`\nคลังกลาง: `/union treasury info|ledger` ดูยอดและบัญชี · `source-add|source-list|source-edit|source-delete|source-restore|income` เพิ่ม/แก้ไข/ปิด/กู้คืนแหล่งรายได้และบันทึกรายได้ · `donate` สมาชิกบริจาคจากคลังประเทศ · `fee-set` กำหนดหรือแก้ค่าธรรมเนียม (เมื่อแก้จะขอความยินยอมสมาชิกใหม่) · `fee-consent|fee-status|fee-off` จัดการความยินยอม/ปิดการเก็บ · `policy` กำหนดหรือแก้หลักเกณฑ์ใช้เงินได้ทุกเวลา · `spend` ใช้เงินโครงการร่วม · `grant` สนับสนุนคลังประเทศสมาชิก\nคลังสหภาพแยกจากคลังประเทศ และจะแจ้งสมาชิกเมื่อมีการตั้งแหล่งเงิน รับเงิน หรือใช้จ่าย" },
+          { name: "Forum สถานการณ์โลก", value: "ใช้ Forum Channel ใหญ่เพียงห้องเดียว แล้วสร้างกระทู้ย่อยแยกประเทศภายในห้องนั้น ตั้งค่าด้วย `/rpforum set forum:#สถานการณ์โลก` · ใส่รหัสประเทศในชื่อกระทู้ เช่น `[ZRF] สถานการณ์ซาเรเฟีย` เพื่อให้แยกอัตโนมัติ หรือเข้าไปในกระทู้นั้นแล้วใช้ `/rpforum bind code:ZRF` · `/rpforum list` ดูการผูก · `/rpforum unbind` ยกเลิกการผูกกระทู้ · `/rpforum remove` ยกเลิก Forum หลัก\nบอทอ่านแยกเป็นรายกระทู้ ไม่เหมารวมทุกประเทศเป็นประเทศเดียว กระทู้ที่ไม่รู้ประเทศจะถูกระบุว่าเป็นสถานการณ์โลกที่ยังไม่ระบุประเทศ" },
           { name: "จัดการข้อมูลของท่าน", value: "`/editcurrency` แก้ชื่อ รหัส หรือประเทศ · `/editlog` ประวัติการแก้ไข\nยศสกุลเงินมอบอัตโนมัติ (สกุลเงินรวมมียศ \"สมาชิก ชื่อสกุลเงิน\" ด้วย)\n`/transfer` โอนเจ้าของ · `/alert add|list|remove` แจ้งเตือนเมื่อราคาถึงเป้าหมาย" },
           { name: "เลือกหลายสกุลเงิน", value: "`/rate` `/events` `/gold price` รองรับหลายสกุล เช่น `THB,JPY` หรือ `ALL` `RP` `UNION` `MINE` และ `ALL -THB` เพื่อยกเว้น พิมพ์แล้วบอทจะแนะนำรหัสให้" })
         .setFooter(foot());
@@ -1789,7 +1792,7 @@ async function finishStartup() {
   try {
     await loadWatch();
     await countryForums.refresh();
-    console.log(`พร้อมใช้งาน: ${bot.user.tag} | ห้องที่อ่าน ${watch.size} | ฟอรัมประเทศ ${countryForums.mappingCount()} | ยกเว้น ${ignore.size}`);
+    console.log(`พร้อมใช้งาน: ${bot.user.tag} | ห้องที่อ่าน ${watch.size} | Forum สถานการณ์โลก ${countryForums.mappingCount()} | ยกเว้น ${ignore.size}`);
   } catch (e) { console.error("เชื่อมฐานข้อมูลไม่สำเร็จ:", e.message); }
   setTimeout(G(ensureDaily), 45000);
   setTimeout(G(roles.autoSyncAll), 60000);                        // ให้ยศย้อนหลังครบทุกสกุลเงินเองเมื่อบอทเริ่มทำงาน
@@ -1838,10 +1841,14 @@ bot.on(Events.MessageCreate, async m => {
     tracked.set(m.id, true);
     noteMember(m.author, m.member?.displayName);
     treasury.onRpMessage(m).catch(e => console.error("[treasury] ประมวลผลข้อความโรลไม่สำเร็จ:", e?.stack || e));
-    const sourceName = forumContext
-      ? `${forumContext.country || forumContext.code} (${forumContext.code}) · ${m.channel.name}`
-      : (th && m.channel.parent?.type !== ChannelType.GuildForum ? m.channel.parent?.name : m.channel.name) || "?";
-    const sourceText = forumContext ? `[ประเทศ ${forumContext.country || forumContext.code} (${forumContext.code})] ${text}` : text;
+    const sourceName = forumContext?.code
+      ? `ประเทศ ${forumContext.country || forumContext.code} (${forumContext.code}) · ${m.channel.name}`
+      : forumContext?.isWorld
+        ? `สถานการณ์โลก · ยังไม่ระบุประเทศ · ${m.channel.name || "Forum สถานการณ์โลก"}`
+        : (th && m.channel.parent?.type !== ChannelType.GuildForum ? m.channel.parent?.name : m.channel.name) || "?";
+    const sourceText = forumContext?.code
+      ? `[ประเทศ ${forumContext.country || forumContext.code} (${forumContext.code})] ${text}`
+      : forumContext?.isWorld ? `[สถานการณ์โลก / ยังไม่ระบุประเทศ] ${text}` : text;
     buf.push([sourceName, m.member?.displayName || m.author.username,
       sourceText.slice(0, 1000), m.author.id, m.id, m.reference?.messageId || null, m.channelId]);
   } catch (e) {
