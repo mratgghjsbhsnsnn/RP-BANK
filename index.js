@@ -1215,12 +1215,7 @@ async function onCommand(i) {
       const path = [n, group, sub].filter(Boolean).join(" ");
       return await say(`ไม่พบคำสั่งย่อย /${path} ในรุ่นปัจจุบัน คำสั่งนี้ยังไม่ได้ดำเนินการ (CMD_SUBCOMMAND_NOT_REGISTERED) กรุณาแจ้งผู้ดูแลให้ซิงก์คำสั่งกับ Discord ใหม่`);
     }
-    // ทุกบัญชีรวมถึงผู้ดูแลต้องผ่านการอบรมภาคบังคับครั้งที่ 1 และ 2 ก่อนใช้คำสั่งอื่น; ครั้งที่ 3 เป็นทางเลือก
-    if (await training.isAccessBlocked(n, i.user.id, i.guildId)) {
-      return say({ embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("ต้องผ่านการอบรมภาคบังคับก่อนใช้งาน")
-        .setDescription("บัญชีของท่านยังไม่ผ่านการอบรมภาคบังคับครั้งที่ 1 และ 2 จึงยังใช้คำสั่งอื่นไม่ได้\n\nเริ่มต้นหรือเรียนต่อด้วย **/learn** โดยต้องผ่านทั้งสองหลักสูตรตามลำดับ เมื่อผ่านครั้งที่ 2 ระบบจะปลดล็อกคำสั่งทั้งหมด\n\n**การอบรมครั้งที่ 3 · วิเคราะห์ขั้นสูง เป็นหลักสูตรเลือกเรียน** จะเรียนหรือข้ามก็ได้ และไม่มีผลต่อสิทธิ์การใช้งาน")
-        .setFooter(foot())] });
-    }
+    // การอบรมทุกหลักสูตรเป็นทางเลือก ไม่ใช้ล็อกคำสั่งหรือการเล่น
     if (n === "serveradmin") {
       const result = await serverAccess.handle(i, say, CMD_JSON);
       const outcome = commandHandlerOutcome(result, responseIssued);
@@ -1647,7 +1642,7 @@ const G_ALWAYS = fn => (...a) => (!databaseReady ? undefined : invokeScheduled(f
 
 // คู่มือการใช้งานระบบ (ใช้ทั้ง /help และช่องอัตโนมัติหัวข้อ guide)
 const buildHelpEmbed = (includeAdmin = false) => new EmbedBuilder().setColor(COL.blue).setTitle("คู่มือการใช้งานระบบ AWB (ธนาคารโลกอนิจิน)")
-        .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ\nผู้ใช้ทั่วไปต้องผ่านการอบรมภาคบังคับครั้งที่ 1 และ 2 ก่อนจึงใช้คำสั่งอื่นได้ (ครั้งที่ 3 เป็นหลักสูตรเลือกเรียน)")
+        .setDescription("ระบบกำหนดและเผยแพร่อัตราแลกเปลี่ยนของสกุลเงินในโลกโรลเพลย์ โดยอ้างอิงดอลลาร์สหรัฐ (USD) เป็นสกุลเงินกลาง ระบบวิเคราะห์สถานการณ์และปรับอัตราแลกเปลี่ยนทุก 1 ชั่วโมง และเมื่อผู้ดูแลระบบสั่งการ\nการอบรมทุกหลักสูตรเป็นทางเลือก ไม่กระทบสิทธิ์ใช้งานคำสั่ง")
         .addFields(
           { name: "คำสั่งสำหรับผู้ใช้งาน", value: "`/createcurrency` ยื่นคำขอเปิดสกุลเงิน\n`/mycurrency` ข้อมูลสกุลเงิน สถิติ และสถานะสัญญา\n`/rate` อัตราแลกเปลี่ยนและแนวโน้ม\n`/convert` แปลงสกุลเงิน\n`/market` ภาวะตลาด\n`/situation` บันทึกสถานการณ์หรือประกาศ\n`/audit code` ตรวจสอบเหตุผลของการเปลี่ยนแปลง\n`/events` เหตุการณ์ล่าสุด · `/notify` การแจ้งเตือน" },
           { name: "ข้อมูลตลาดเชิงลึกและบริการผู้ใช้", value: "`/currencies` รายชื่อสกุลเงินพร้อมประเทศ · `/top` อันดับแข็งค่า/อ่อนค่า\n`/history` ประวัติและกราฟ · `/compare` เปรียบเทียบหลายสกุล · `/export` ไฟล์ CSV\n`/watchlist` รายการโปรด · `/alert` แจ้งเตือนราคา · `/whatif` จำลองมูลค่า\n`/phases` เฟสที่กำลังปรับ · `/news` ข่าวที่ใช้วิเคราะห์ · `/status` สถานะระบบ\n`/audit why` เหตุผลและที่มาของการเปลี่ยนแปลง · `/dispute submit` ยื่นข้อสงสัยหรืออุทธรณ์" },
@@ -1861,15 +1856,7 @@ bot.on(Events.InteractionCreate, async i => {
         return await i.reply(payload).catch(() => {});
       }
     }
-    // ตรวจให้ปุ่ม เมนู และแบบฟอร์มอื่นใช้ได้ต่อเมื่อผ่านการอบรมบังคับครั้งที่ 1 และ 2
-    // ครั้งที่ 3 เป็นหลักสูตรเลือกเรียน ไม่อยู่ในด่านสิทธิ์; ปุ่มและแบบฟอร์ม /learn ใช้เรียนต่อได้
-    const isInteractive = i.isButton?.() || i.isStringSelectMenu?.() || i.isModalSubmit?.();
-    const isLearningAction = String(i.customId || "").startsWith("learn:");
-    if (isInteractive && !isLearningAction && await training.isAccessBlocked("interaction", i.user?.id, i.guildId)) {
-      const payload = { content: "ต้องผ่านการอบรมภาคบังคับครั้งที่ 1 และ 2 ก่อนจึงจะใช้ปุ่ม เมนู หรือแบบฟอร์มของระบบได้ หลักสูตรครั้งที่ 3 เป็นทางเลือก", ...eph };
-      if (i.deferred || i.replied) return await i.followUp(payload).catch(() => {});
-      return await i.reply(payload).catch(() => {});
-    }
+    // ปุ่ม เมนู และแบบฟอร์มใช้งานได้ตามสิทธิ์ปกติ การอบรมไม่ใช่เงื่อนไขเข้าถึง
 
     // ระหว่างวิเคราะห์ใหม่ทั้งระบบ: ทุกคำสั่ง ปุ่ม เมนู ปิดหมด (เหลือเฉพาะ /reanalyze)
     if (ra.isBusy() && !(i.isChatInputCommand?.() && ["reanalyze", "serveradmin"].includes(i.commandName))) {

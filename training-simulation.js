@@ -1,6 +1,6 @@
 // เครื่องมือหลักสูตรสมรรถนะ: ข้อมูลสถานการณ์ เกณฑ์ตรวจ และตัวตรวจคำสั่งจริง
 // เนื้อหาสถานการณ์เป็นโลกจำลองเพื่อการฝึก ไม่ใช่การคาดการณ์เศรษฐกิจของประเทศจริง
-export const TRAINING_VERSION = "2026.12.06-competency-course-gates-1";
+export const TRAINING_VERSION = "2026.12.06-competency-all-training-optional-1";
 
 const makeCase = (id, title, role, briefing, data, constraints, shock, deliverables, referenceCommands, roleplayTask = null, stage2RoleplayTask = null) => ({
   id, title, role, briefing, data, constraints, shock, deliverables, referenceCommands,
