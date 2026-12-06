@@ -878,9 +878,9 @@ ${JSON.stringify(rubric)}
 export function formatAssessment(assessment, title = "ผลตรวจจากคณะกรรมการ AI") {
   const labels = {
     diagnosis: "การวินิจฉัยปัญหา", evidence: "การใช้ข้อมูล", policy: "คุณภาพนโยบาย",
-    fiscal: "ความสมจริงทางการคลัง", commands: "ความถูกต้องของคำสั่ง", implementation: "การนำไปปฏิบัติ", roleplay: "การสวมบทบาทและเอกสาร RP",
+    fiscal: "ความสมจริงทางการคลัง", commands: "ความถูกต้องของคำสั่ง", implementation: "การนำไปปฏิบัติ",
     adaptation: "การปรับแผนตามเหตุการณ์", consistency: "ความสอดคล้องด้านการเงิน", stakeholders: "การเจรจาผู้มีส่วนได้เสีย",
-    delivery: "แผนดำเนินงาน", roleplay: "การเจรจา/สวมบทบาทรอบสอง", metrics: "ตัวชี้วัดและเงื่อนไขเตือนภัย", accountability: "การสื่อสารและตรวจสอบได้",
+    delivery: "แผนดำเนินงาน", roleplay: "การสวมบทบาท เอกสาร RP และการเจรจา", metrics: "ตัวชี้วัดและเงื่อนไขเตือนภัย", accountability: "การสื่อสารและตรวจสอบได้",
   };
   const rows = Object.entries(assessment.dimensions).map(([key, item]) => `• ${labels[key] || key}: ${item.score}/${item.max}${item.evidence ? ` — ${item.evidence}` : ""}`);
   const errors = assessment.criticalErrors.length ? `\n\n**ข้อผิดพลาดร้ายแรง**\n${assessment.criticalErrors.map(x => `• ${x}`).join("\n")}` : "";

@@ -99,17 +99,28 @@ const liteMode = () => { d1Roll(); return d1.limited || d1.writes >= D1_WRITE_LI
 const d1Report = () => { d1Roll(); return { ...d1, limitW: D1_WRITE_LIMIT, limitR: D1_READ_LIMIT, lite: liteMode(), top: [...d1.by].map(([k, v]) => ({ k, ...v })).sort((a, b) => (b.r + b.w * 50) - (a.r + a.w * 50)).slice(0, 12) }; };
 
 const D1_REQUEST_TIMEOUT_MS = Math.max(3000, Math.min(20000, Number(E.D1_REQUEST_TIMEOUT_MS) || 10000));
-const D1_API_URL = `https://api.cloudflare.com/client/v4/accounts/${E.CF_ACCOUNT}/d1/database/${E.CF_DB}/query`;
+// ค่า env ที่คัดลอกมาจากแดชบอร์ดมักมีช่องว่าง/ขึ้นบรรทัดใหม่/เครื่องหมายคำพูดติดมา ซึ่งทำให้ Cloudflare ตอบ 400/404 (D1_HTTP_ERROR)
+const cleanEnv = v => String(v ?? "").trim().replace(/^(["'])(.*)\1$/s, "$2").trim();
+const CF = { account: cleanEnv(E.CF_ACCOUNT), db: cleanEnv(E.CF_DB), token: cleanEnv(E.CF_TOKEN).replace(/^Bearer\s+/i, "") };
+export const d1ConfigProblems = () => [
+  !CF.account && "CF_ACCOUNT", !CF.db && "CF_DB", !CF.token && "CF_TOKEN",
+].filter(Boolean);
+const D1_API_URL = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(CF.account)}/d1/database/${encodeURIComponent(CF.db)}/query`;
 const d1Delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const d1SqlLabel = sql => String(sql || "").trim().replace(/\s+/g, " ").slice(0, 90);
 
 async function d1Request(body, sqlLabel, { readOnly = false, attempt = 0 } = {}) {
   const startedAt = Date.now();
+  const missingConfig = d1ConfigProblems();
+  if (missingConfig.length) {
+    d1.errors++;
+    throw makeD1Error(`ยังไม่ได้ตั้งค่า environment variable: ${missingConfig.join(", ")}`, { code: "D1_CONFIG_ERROR", details: missingConfig.join(",") });
+  }
   let response;
   try {
     response = await fetch(D1_API_URL, {
       method: "POST",
-      headers: { Authorization: `Bearer ${E.CF_TOKEN}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${CF.token}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(D1_REQUEST_TIMEOUT_MS),
     });
@@ -134,6 +145,10 @@ async function d1Request(body, sqlLabel, { readOnly = false, attempt = 0 } = {})
   try {
     payload = await response.json();
   } catch (cause) {
+    if (readOnly && (response.status === 429 || response.status >= 500) && attempt < 1) {
+      await d1Delay(500);
+      return d1Request(body, sqlLabel, { readOnly, attempt: attempt + 1 });
+    }
     d1.errors++;
     const unknown = !readOnly && response.status >= 500;
     throw makeD1Error("D1 returned an unreadable response", {
@@ -150,7 +165,8 @@ async function d1Request(body, sqlLabel, { readOnly = false, attempt = 0 } = {})
     d1.errors++;
     if (/exceed|limit|quota|too many/i.test(details)) d1.limited = true;
     const code = response.status === 401 || response.status === 403 ? "D1_AUTH_ERROR"
-      : response.status === 429 ? "D1_RATE_LIMIT" : "D1_HTTP_ERROR";
+      : response.status === 429 ? "D1_RATE_LIMIT"
+      : response.status === 404 ? "D1_NOT_FOUND" : "D1_HTTP_ERROR";
     const elapsed = Date.now() - startedAt;
     console.error(`[D1 HTTP error] ${response.status} ${elapsed}ms ${sqlLabel} | ${details}`);
     throw makeD1Error(`D1 HTTP ${response.status}: ${details}`, {

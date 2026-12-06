@@ -46,7 +46,8 @@ import * as treasury from "./treasury.js";
 import * as bw from "./bubblewatch.js";              // v5.2 ฟองสบู่ลับสนิท: สอบ 20+ · เปราะบาง 40–50 · ราคาสูงเกิน 50 เริ่มมีแวว/60 แตกทันที · ลดค่าเงินลับ
 import { isRegisteredSubcommand, commandHandlerOutcome, findUnroutedCommands } from "./command-routing.js";
 import { externalSupport, exceptionalMoveAllowed } from "./rp-analysis.js";
-import { REGION, d1Report, liteMode, loadAiModels } from "./lib.js";
+import { REGION, d1Report, liteMode, loadAiModels, d1ConfigProblems } from "./lib.js";
+import { makeD1Error } from "./d1-utils.js";
 import { RULES } from "./rules.js";
 import { localizeCommandJSON } from "./command-locales.js";
 import { ADMIN_ONLY_COMMANDS, applyCommandVisibility } from "./command-visibility.js";
@@ -464,12 +465,12 @@ async function processRun(run) {
     const slice = todo.slice(k, k + 8), codes = new Set(slice.map(c => c.code));
     if (run.replay) await replayProgress(run, "กำลังคำนวณผลกระทบต่อค่าเงิน", `ประเมินสกุลเงินลำดับ ${k + 1}–${Math.min(k + slice.length, todo.length)} จาก ${todo.length} สกุลเงิน`);
     const rel = issues.filter(s => !(s.affected || []).length || [...(s.affected || []), ...(s.related || [])].some(a => codes.has(String(a).toUpperCase())));
+    const relP = rel.map(s => ({ ...s, panel: s.panel ? { direct: s.panel.direct, spillover: s.panel.spill, horizon: s.panel.hz, red_team: s.panel.rt } : undefined }));
     try {
       let out = [];
       if (rel.length) {
         if (ai) await sleep(replayStrict ? 1200 : 7000);  // ใช้จังหวะสั้นลงเฉพาะงานย้อนหลัง; ระบบปกติไม่เปลี่ยน
         ai = true;
-        const relP = rel.map(s => ({ ...s, panel: s.panel ? { direct: s.panel.direct, spillover: s.panel.spill, horizon: s.panel.hz, red_team: s.panel.rt } : undefined }));
         // แนบข้อมูลเศรษฐกิจที่มีอยู่จริงให้ AI ไม่ต้องเดาตัวเลขมหภาค
         const codesInBatch = slice.map(c => c.code);
         const marks = codesInBatch.map(() => "?").join(",");
@@ -1079,6 +1080,7 @@ async function sendContract(uid, code, payload) {
   code = normalizeCurrencyCode(code);
   let ct;
   const payloadText = payload ? JSON.stringify(payload) : null;
+  const kind = payload?.kind === "union" ? "union" : "rp";
   if (payload) {
     // ปลดคำขอหมดอายุของเจ้าของก่อนจองใหม่; ดัชนี UNIQUE ใน D1 เป็นตัวตัดสิน
     // ไม่ใช้ SELECT ก่อน INSERT เป็นกลไกป้องกันหลัก เพราะคำขอสองชุดอาจผ่าน SELECT พร้อมกันได้
@@ -1088,7 +1090,6 @@ async function sendContract(uid, code, payload) {
         and not exists (select 1 from currencies c
           where upper(c.code)=upper(contracts.code) and c.owner_id=contracts.user_id)`, [uid]);
 
-    const kind = payload.kind === "union" ? "union" : "rp";
     if (kind === "rp") {
       const [mine] = await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", [uid]);
       if (mine) return { id: null, sent: false, msg: { content: `ท่านมีสกุลเงินประเทศ ${mine.code} อยู่แล้ว (หนึ่งบัญชีต่อหนึ่งสกุลเงินประเทศ)` } };
@@ -1691,16 +1692,47 @@ bot.once(Events.ClientReady, async () => {
     addBotOwners(o?.members ? [...o.members.values()].map(m => m.user?.id || m.id).concat([o.ownerId]) : [o?.id]);
     console.log(`[perms] เจ้าของแอป: ${permConfig().appOwners.join(", ") || "-"}`);
   } catch (e) { console.error("[perms] ดึงเจ้าของแอปไม่สำเร็จ:", e.message); }
+  if (!(await connectDatabase())) { scheduleDatabaseRetry(); return; }   // ห้ามปล่อยให้คำสั่งทำงานกับ schema ที่ migrate ไม่ครบ; ลองใหม่เองโดยไม่ต้อง restart
+  await finishStartup();
+});
+
+// เริ่มระบบฐานข้อมูล: ตรวจ env ก่อน แล้ว migrate; คืน true เมื่อพร้อม
+let databaseRetryTimer = null, databaseRetryCount = 0;
+const dbErrorCode = e => e?.code || e?.cause?.code || "DB_STARTUP_NOT_READY";
+async function connectDatabase() {
+  databaseStartupError = null;
   try {
+    const missing = d1ConfigProblems();
+    if (missing.length) throw makeD1Error(`ยังไม่ได้ตั้งค่า environment variable: ${missing.join(", ")}`, { code: "D1_CONFIG_ERROR" });
     await ensureSchema();
     databaseReady = true;
+    databaseRetryCount = 0;
     console.log("[startup] ฐานข้อมูลผ่านการตรวจสอบ เปิดรับคำสั่งแล้ว");
+    return true;
   } catch (e) {
     databaseStartupError = e;
+    if (!e.code && e.cause?.code) e.code = e.cause.code;
     databaseReady = false;
-    console.error("[startup] ฐานข้อมูลยังไม่พร้อม จึงระงับคำสั่งและงานอัตโนมัติ:", e?.stack || e?.message || e);
-    return; // ห้ามปล่อยให้คำสั่งทำงานกับ schema ที่ migrate ไม่ครบ
+    console.error(`[startup] ฐานข้อมูลยังไม่พร้อม (${dbErrorCode(e)}) จึงระงับคำสั่งและงานอัตโนมัติ:`, e?.stack || e?.message || e);
+    if (e?.details) console.error("[startup] รายละเอียดจาก D1:", e.details);
+    return false;
   }
+}
+function scheduleDatabaseRetry() {
+  const code = dbErrorCode(databaseStartupError);
+  // ข้อผิดพลาดจากการตั้งค่า (env/สิทธิ์ token/ไม่พบฐานข้อมูล) แก้ได้เฉพาะที่ host จึงลองห่างขึ้น; ข้อผิดพลาดชั่วคราวลองถี่กว่า
+  const slow = ["D1_CONFIG_ERROR", "D1_AUTH_ERROR", "D1_NOT_FOUND"].includes(code);
+  const wait = Math.min(slow ? 300000 : 120000, 15000 * 2 ** Math.min(databaseRetryCount, 4));
+  databaseRetryCount++;
+  clearTimeout(databaseRetryTimer);
+  databaseRetryTimer = setTimeout(async () => {
+    if (await connectDatabase()) { await finishStartup(); return; }
+    scheduleDatabaseRetry();
+  }, wait);
+  databaseRetryTimer.unref?.();
+  console.log(`[startup] จะลองเชื่อมฐานข้อมูลอีกครั้งใน ${Math.round(wait / 1000)} วินาที (ครั้งที่ ${databaseRetryCount})`);
+}
+async function finishStartup() {
   try {
     if (!E.GUILD_ID) throw new Error("ไม่ได้กำหนด GUILD_ID ซึ่งเป็นเซิร์ฟเวอร์หลักของระบบ");
     const json = COMMANDS_WITH_VISIBILITY.map(c => localizeCommandJSON(c.toJSON()));
@@ -1749,7 +1781,7 @@ bot.once(Events.ClientReady, async () => {
   setTimeout(G(events.tick), 90000);
   setTimeout(G(contractMod.autoRollout), 150000);                 // ส่งสัญญาฉบับใหม่ให้ทุกคนย้อนหลังครั้งเดียวหลังอัปเกรด
   setTimeout(G(phases.tick), 20000);
-});
+}
 bot.on(Events.GuildCreate, g => {
   if (guildRegistryReady) handleGuildJoin(g);
   else pendingGuildEvents.push({ type: "join", guild: g });
@@ -1836,7 +1868,7 @@ bot.on(Events.InteractionCreate, async i => {
 
     // ป้องกันคำสั่ง/ปุ่มที่ค้างอยู่ใน Discord จากการเข้าถึงตารางระหว่าง migration
     if (!databaseReady) {
-      const trace = databaseStartupError?.code || "DB_STARTUP_NOT_READY";
+      const trace = dbErrorCode(databaseStartupError);
       const payload = { content: `ระบบฐานข้อมูลยังไม่พร้อม จึงยังดำเนินการนี้ไม่ได้ (รหัส: ${trace}) กรุณาแจ้งผู้ดูแลระบบ`, allowedMentions: { parse: [] } };
       if (i.deferred || i.replied) return await i.editReply(payload).catch(() => {});
       return await i.reply({ ...payload, ...eph }).catch(() => {});
@@ -1957,7 +1989,7 @@ http.createServer((req, res) => {
     const ready = databaseReady && bot.isReady();
     res.statusCode = ready ? 200 : 503;
     res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify({ ready, databaseReady, discordReady: bot.isReady() }));
+    res.end(JSON.stringify({ ready, databaseReady, discordReady: bot.isReady(), databaseError: databaseReady ? null : (databaseStartupError ? dbErrorCode(databaseStartupError) : null) }));
     return;
   }
   res.statusCode = 200;

@@ -1,3 +1,10 @@
+## RP-BANK 5.0.27 — แก้ D1_HTTP_ERROR
+
+1. แทนที่ไฟล์ทั้งชุด รัน `npm ci` แล้ว Restart บอต
+2. ตรวจ `.env`/Environment ของ host: `CF_ACCOUNT` = Cloudflare Account ID, `CF_DB` = D1 Database ID (UUID, ไม่ใช่ชื่อฐานข้อมูล), `CF_TOKEN` = API Token ที่มีสิทธิ์ D1 Edit
+3. ดู Log บรรทัด `[D1 HTTP error]` และ `[startup] ฐานข้อมูลยังไม่พร้อม (รหัส)`: 401/403 = token/สิทธิ์ผิด · 404 = Account ID หรือ Database ID ผิด · 400 = ดูรายละเอียด SQL ที่ Log แสดง · 429/5xx = ชั่วคราว บอทจะลองใหม่เอง
+4. สำรอง D1 ก่อน Deploy ตามปกติ
+
 ## RP-BANK 5.0.24 — All training optional
 
 1. สำรอง Cloudflare D1 ก่อน Deploy ทุกครั้ง
