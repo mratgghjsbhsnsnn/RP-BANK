@@ -250,12 +250,45 @@ function overviewEmbed(c, e, debts) {
 
 // ================= ตัวตั้งเวลารายวัน (ไตรมาส) =================
 let ticking = false;
+const MAX_CATCHUP_QUARTERS = 8;   // บอตดับ/ฐานข้อมูลล่ม: ย้อนประมวลผลไตรมาสที่ตกหล่นได้สูงสุดกี่ไตรมาส (ไตรมาสละ 12 ชั่วโมงจริง)
+// รหัสไตรมาสที่ยังไม่เคยประมวลผลหลัง priorDay จนถึงก่อนไตรมาสปัจจุบัน เรียงจากเก่าไปใหม่ (ฟังก์ชันล้วน ทดสอบได้)
+export function missedQuarterKeys(priorDay, now = new Date(), max = MAX_CATCHUP_QUARTERS) {
+  if (!priorDay) return [];
+  const current = slotNow(now), keys = [];
+  for (let k = 1; k <= max + 1; k++) {
+    const key = slotNow(new Date(now.getTime() - k * 12 * 3600e3));
+    if (key === current || keys.includes(key)) continue;
+    if (key <= String(priorDay)) break;
+    keys.push(key);
+  }
+  return keys.reverse().slice(-max);
+}
 export async function tick({ force = false } = {}) {
   if (ticking) return { skipped: "busy" };
   ticking = true;
   try {
     if (!(await economyOn())) return { skipped: "off" };
     const day = slotNow(); // ไตรมาสอนิจิน 12 ชั่วโมงจริง
+    const total = { n: 0, moved: 0, failed: [], caughtUp: 0 };
+    // ย้อนทำไตรมาสที่ตกหล่น (เช่น บอตหรือฐานข้อมูลล่ม) ตามลำดับก่อนไตรมาสปัจจุบัน ไม่เช่นนั้นภาษีและรายจ่ายช่วงนั้นหายไปถาวร
+    if (!force) {
+      for (const key of missedQuarterKeys(await getMeta("eco_day"))) {
+        const r = await runCycle(key, { quiet: true, catchUp: true });
+        if (r.error) throw new Error(r.error);
+        total.n += r.n || 0; total.caughtUp += r.n || 0; total.failed.push(...(r.failed || []));
+        if (r.failed?.length) break;   // ไตรมาสนี้ยังไม่ครบ: ห้ามข้ามไปไตรมาสถัดไปเพราะยอดคลังต้องต่อเนื่อง
+      }
+    }
+    if (total.failed.length) return total;
+    const r = await runCycle(day, { force });
+    if (r.skipped) return total.n ? { ...total, skipped: r.skipped } : r;
+    return { ...total, n: total.n + (r.n || 0), moved: r.moved || 0, failed: r.failed || [] };
+  } catch (e) { console.error("economy.tick:", e.message); return { error: e.message }; }
+  finally { ticking = false; }
+}
+
+async function runCycle(day, { force = false, quiet = false, catchUp = false } = {}) {
+  try {
     const priorDay = await getMeta("eco_day");
     const es = await q("select * from economies");
     if (!es.length) { await setMeta("eco_day", day); return { n: 0 }; }
@@ -275,11 +308,14 @@ export async function tick({ force = false } = {}) {
     // eco_day อย่างเดียวไม่ใช่หลักฐานว่ารอบครบ: รุ่นเก่าอาจเขียน marker ก่อนจบ หรือค้างตอนจัดเฟส/จ่ายดอกเบี้ย
     if (tickCycleComplete({ force, priorDay, day, processableCodes: processable.map(e => e.code), completedCodes: completed,
       pendingPayments: pendingPaymentCount?.n || 0, pendingPhases: pendingPhaseCount?.n || 0 })) return { skipped: "done" };
-    const results = [];
+    const results = [], failed = [];
 
     for (const e of es) {
       const cur = rates.get(e.code);
       if (!cur || completed.has(e.code)) continue;
+      // ย้อนไตรมาสเฉพาะประเทศที่เคยเดินรอบมาแล้วและยังไม่ถึงไตรมาสนั้น (ประเทศที่เพิ่งตั้งค่าไม่ถูกย้อนเก็บภาษีก่อนเกิด)
+      if (catchUp && (!e.last_tick || String(e.last_tick) >= day)) continue;
+      try {
       const code = sq(e.code), cycle = sq(day);
       const guard = `not exists (select 1 from economy_tick_runs where code=${code} and cycle_key=${cycle})`;
       const ext = extMap.get(e.code);
@@ -356,6 +392,11 @@ export async function tick({ force = false } = {}) {
       // D1 batch เป็น transaction: หากเขียนข้อมูลส่วนใดไม่สำเร็จ จะไม่ทำเครื่องหมายว่ารอบนี้เสร็จ
       await qBatch(statements);
       results.push({ e, r, cur, old: e.rating });
+      } catch (err) {
+        // ประเทศหนึ่งล้มเหลวต้องไม่ทำให้ประเทศอื่นไม่ได้รับภาษี/ถูกหักรายจ่าย; batch เป็น transaction จึงไม่มีข้อมูลค้างครึ่งทาง
+        failed.push(e.code);
+        console.error(`[economy] ประมวลผลไตรมาส ${day} ของ ${e.code} ไม่สำเร็จ (${err?.code || "ERROR"}):`, err?.message || err);
+      }
     }
 
     // รวมดอกเบี้ยที่ประเทศผู้กู้จ่ายให้ประเทศผู้ให้กู้ หลังบันทึกเศรษฐกิจทุกประเทศแล้ว
@@ -374,7 +415,7 @@ export async function tick({ force = false } = {}) {
     const pendingPhases = await q("select * from economy_tick_runs where cycle_key=? and phase_done=0", [day]);
     for (const item of pendingPhases) {
       try {
-        if (!item.locked && Math.abs(Number(item.pct) || 0) >= 0.03) {
+        if (!catchUp && !item.locked && Math.abs(Number(item.pct) || 0) >= 0.03) {
           await phases.scheduleSrc(`econ:${item.code}:${day}`, item.code, Number(item.pct), "ปัจจัยพื้นฐานทางเศรษฐกิจ", "เศรษฐกิจ");
           moved++;
         }
@@ -383,13 +424,12 @@ export async function tick({ force = false } = {}) {
     }
     if (moved) await phases.tick().catch(() => {});
     await loadProfiled(true);
-    await notifyAndReport(results, day).catch(err => console.error("economy.notifyAndReport:", err.message));
+    if (!quiet) await notifyAndReport(results, day).catch(err => console.error("economy.notifyAndReport:", err.message));
     // ตราประจำรอบเขียนหลังประมวลผลครบเท่านั้น หาก D1 ล้มกลางทาง รอบถัดไปจะทำต่อเฉพาะประเทศที่ยังไม่สำเร็จ
-    await setMeta("eco_day", day);
-    console.log(`[economy] ไตรมาสของ ${day}: ${results.length} ประเทศ ปรับค่าเงิน ${moved}`);
-    return { n: results.length, moved };
-  } catch (e) { console.error("economy.tick:", e.message); return { error: e.message }; }
-  finally { ticking = false; }
+    if (!failed.length) await setMeta("eco_day", day);
+    console.log(`[economy] ไตรมาสของ ${day}${catchUp ? " (ย้อนหลัง)" : ""}: ${results.length} ประเทศ ปรับค่าเงิน ${moved}${failed.length ? ` · ล้มเหลว ${failed.join(",")}` : ""}`);
+    return { n: results.length, moved, failed };
+  } catch (e) { console.error("economy.cycle:", e.message); return { error: e.message }; }
 }
 
 async function notifyAndReport(results, day) {
