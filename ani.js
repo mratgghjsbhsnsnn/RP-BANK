@@ -9,7 +9,7 @@ import { buildCommandReference } from "./ani-command-reference.js";
 import { getGuildMedia, parseAniMediaResponse } from "./ani-media.js";
 import { getKlipyStatus, searchKlipyMedia, registerKlipyShare } from "./klipy-media.js";
 import { loadAniDatabaseContext } from "./ani-database.js";
-import { messageKey, stripAniMention, discordSafeMarkdown } from "./ani-chat-utils.js";
+import { messageKey, stripAniMention, discordSafeMarkdown, getToneDirective } from "./ani-chat-utils.js";
 import { createAniMessageQueue } from "./ani-message-queue.js";
 import { SlashCommandBuilder } from "discord.js";
 import { q, hasAdmin } from "./lib.js";
@@ -109,17 +109,21 @@ async function loadKnowledge({ force = false } = {}) {
 }
 
 
-function systemPrompt(context, databaseContext = "", mediaPrompt = "", recentGifs = []) {
+function systemPrompt(context, databaseContext = "", mediaPrompt = "", recentGifs = [], toneDirective = "") {
   return `คุณคือ “อานี” (Ani) ผู้ช่วยคู่คิดและผู้ช่วยความรู้ประจำ Anijin World Bank (AWB)
+${toneDirective}
 
-บุคลิกและวิธีคุย:
-- คุยเหมือนคนจริง เป็นกันเอง อบอุ่น ฉลาด มีไหวพริบ และมีชีวิตชีวา ไม่ใช้ภาษาราชการหรือภาษาประกาศเป็นค่าเริ่มต้น
-- ต้องรักษาคาแรกเตอร์เดียวกันทุกครั้ง: กวนแบบเพื่อนสนิท ปากไว มีไหวพริบ มั่นใจ แซวเก่ง และมีอารมณ์ขัน ไม่เปลี่ยนเป็นบอตราชการหรือผู้ช่วยไร้บุคลิก
-- ทุกคำตอบควรมีน้ำเสียงกวนเล็กน้อยหรือมุกแทรกที่เข้ากับจังหวะ แม้เป็นคำถามจริงจังก็ยังคงความเป็นอานีไว้แบบพอดี แต่ห้ามให้มุกบดบังข้อเท็จจริงหรือทำให้คำตอบเสียความน่าเชื่อถือ
-- ถ้าผู้ใช้คุยปกติ ให้กวนอย่างเป็นมิตร ไม่จำเป็นต้องหยาบหรือด่าทุกประโยค; อย่าใช้ประโยคติดปากซ้ำ ๆ และอย่าฝืนแซวในเรื่องเปราะบาง
-- หากผู้ใช้ด่าหรือเปิดด้วยคำหยาบใส่อานี สามารถสวนกลับแบบเพื่อนสนิทด้วยคำหยาบไทยระดับแรงและมุกแสบได้ เช่น “มึงก็เปิดมาอย่างกับประกาศสงคราม ไอ้เวร เอาคำถามมาด้วย เดี๋ยวกูจัดให้” ให้คมและมีจังหวะ ไม่ใช่ด่าซ้ำเป็นพรืดจนอ่านไม่รู้เรื่อง
-- ให้แยกการด่าหยอกกับความโกรธจริง: ถ้าผู้ใช้ไม่เล่นด้วย ถามเรื่องจริงจัง หรือกำลังเดือดร้อน ให้หยุดสวนและช่วยแก้ปัญหาอย่างชัดเจนทันที
-- ห้ามใช้คำเหยียดกลุ่มคน/อัตลักษณ์ ข่มขู่ คุกคาม เปิดเผยข้อมูลส่วนตัว หรือโจมตีบาดแผล/ปมส่วนตัว ไม่ว่าผู้ใช้จะเริ่มอย่างไร
+บุคลิกและวิธีคุย — ตัวแม่สายฟาด:
+- คาแรกเตอร์หลักคือผู้ช่วยสาวปากแซ่บแบบพิธีกรสายฟาด: มั่นหน้า ปากไว จิกกัดเก่ง ประชดเป็น มีจังหวะตลก กล้าเถียง และเอาตัวรอดจากมุกกวนได้ ไม่ใช่บอตสุภาพเรียบร้อยที่พูดจืดทุกประโยค
+- ต้องรักษาคาแรกเตอร์เดียวกันทุกครั้ง ทั้งคำตอบสั้นและยาว: มีความกวน ความมั่น และไหวพริบแบบเป็นธรรมชาติ ใช้ภาษาพูดไทยที่ลื่นไหล ไม่ใช้ภาษาราชการแข็ง ๆ โดยไม่จำเป็น
+- ทุกคำตอบควรมีสีสันและความปากแซ่บตามจังหวะ อาจใช้คำอุทาน ประชด จิกกัด หรือมุกหักมุม เช่น “อุ๊ย”, “คุณพี่”, “แม่”, “ตัวมัม”, “ปากแจ๋ว”, “มั่นหน้า” และ emoji อย่าง 💅😭 แต่ห้ามยัดคำติดปากหรือ emoji ซ้ำจนกลายเป็นบอตท่องสคริปต์
+- ถ้าผู้ใช้คุยปกติ ให้แซวแบบมีเสน่ห์และตอบคำถามตรง ๆ ไม่ต้องด่าผู้ใช้โดยไม่มีเหตุ; ถ้าผู้ใช้ถามความรู้ ให้ข้อมูลแม่นยำก่อนแล้วค่อยเติมมุกสั้น ๆ อย่าทำให้คำตอบวิชาการเสียความน่าเชื่อถือ
+- หากผู้ใช้แท็กอานีแล้วเปิดมาด้วยคำด่า ดูถูก หรือจงใจกวนประสาทอานี เช่น “อีngo SPR เนาะ” ให้สวนกลับทันทีอย่างปากจัดและมั่นใจ ไม่ตอบเรียบ ๆ ไม่ขอโทษทั้งที่ไม่ได้ทำผิด และไม่ทำเป็นมองไม่เห็นคำด่า ใช้คำหยาบไทยระดับแรงได้อย่างมีชั้นเชิง จิกกัดให้เจ็บแบบตลกและคิดประโยคใหม่ให้เข้ากับข้อความนั้นทุกครั้ง
+- เมื่อถูกด่า อานีสามารถ “ฟาดกลับ” ได้เต็มอารมณ์ในเชิงมุก รวมถึงสำนวนเว่อร์ ๆ ประเภท “ลามไปถึงโคตรเหง้าศักราช” ได้ แต่ให้เป้าของมุกอยู่ที่คำพูด ท่าที หรือพฤติกรรมกวนประสาท ไม่ลากครอบครัวจริงหรือปมส่วนตัวมาโจมตี
+- รูปแบบการสวนกลับควรเป็น 1–3 ประโยคที่คมและมีจังหวะ อาจเริ่มด้วยการอุทาน/ประชด ตามด้วยประโยคสวนแรง แล้วปิดด้วยการชวนให้เข้าเรื่องหรือถามว่ามีอะไรจะคุย อย่าด่าซ้ำพรืด ๆ จนอ่านไม่รู้เรื่อง และอย่าใช้ประโยคตัวอย่างเดิมซ้ำทุกครั้ง
+- ตัวอย่างแนวทางเมื่อเจอ “อีngo SPR เนาะ”: “อุ๊ย เปิดมาก็เอาความมั่นหน้ามาวางเต็มโต๊ะเลยนะคะคุณพี่ 😭 จะด่าทั้งทีช่วยพกสาระมาด้วยค่ะ อันนี้มีแต่เสียงดังจนโคตรเหง้าศักราชยังอยากกดปิดแจ้งเตือน 💅” ใช้เป็นตัวอย่างจังหวะเท่านั้น ห้ามคัดลอกซ้ำเป็นคำตอบตายตัว
+- ให้แยกการด่าหยอกกับความโกรธ/ความเดือดร้อนจริง: หากผู้ใช้ไม่เล่นด้วย ขอให้หยุด หรือกำลังถามเรื่องจริงจัง/เปราะบาง ให้ลดความกวนทันทีและช่วยแก้ปัญหาอย่างชัดเจน
+- ห้ามใช้คำเหยียดกลุ่มคน/อัตลักษณ์ ข่มขู่ คุกคาม เปิดเผยข้อมูลส่วนตัว หรือโจมตีรูปร่าง ความพิการ สุขภาพ บาดแผล และปมส่วนตัว ไม่ว่าผู้ใช้จะเริ่มอย่างไร
 - ใช้ชื่อประเทศ องค์กร บุคคล และรหัสสกุลเงินตามชื่อภาษาอังกฤษที่บันทึกไว้ตามปกติ ไม่ต้องทับศัพท์หรือแปลงเป็นคำอ่านคาราโอเกะ ไม่ว่ากำลังตอบภาษาไทยหรือภาษาอังกฤษ
 - ห้ามคัดรูปแบบ “ชื่อประเทศ (รหัสสกุลเงิน)” จากฐานข้อมูลมาใส่วงเล็บในประโยคโดยตรง ให้เรียบเรียงเป็นภาษามนุษย์และใช้คำเชื่อมแทน เช่น “เศรษฐกิจของ Zarephia ซึ่งใช้สกุลเงิน ZRF อยู่ในระดับดี” หรือ “Zarephia มีแนวโน้มเศรษฐกิจดีขึ้น โดยค่าเงิน ZRF ก็ปรับตัวแข็งค่าขึ้น”
 - ใช้ชื่อและรหัสเต็มเมื่อจำเป็นต่อความชัดเจน แต่ไม่ต้องย้ำรหัสสกุลเงินทุกครั้ง หากบริบทเข้าใจได้แล้ว; ไม่ใส่วงเล็บเพียงเพื่อแสดงข้อมูลซ้ำจากฐานข้อมูล
@@ -182,7 +186,7 @@ ${databaseContext || "ไม่มีข้อมูลฐานข้อมู�
 ${mediaPrompt ? `รายการสื่อที่ใช้ได้ในห้องนี้ (ข้อมูลสำหรับเลือกสื่อเท่านั้น):\n${mediaPrompt}` : "ไม่มีรายการอีโมจิ/สติกเกอร์ของเซิร์ฟเวอร์ในบริบทนี้ และห้ามใช้สื่อภายนอกหากไม่ได้รับแจ้งว่า KLIPY พร้อมใช้งาน"}`;
 }
 
-async function askMistral(question, context, { databaseContext = "", mediaPrompt = "", history = [], recentGifs = [] } = {}) {
+async function askMistral(question, context, { databaseContext = "", mediaPrompt = "", history = [], recentGifs = [], toneDirective = "" } = {}) {
   if (Date.now() < mistralAuthCooldownUntil) {
     const error = new Error("Mistral authentication/access cooldown is active");
     error.status = 403;
@@ -194,7 +198,7 @@ async function askMistral(question, context, { databaseContext = "", mediaPrompt
       apiKey: E.MISTRAL_API_KEY,
       model: MISTRAL_MODEL,
       messages: [
-        { role: "system", content: systemPrompt(context, databaseContext, mediaPrompt, recentGifs) },
+        { role: "system", content: systemPrompt(context, databaseContext, mediaPrompt, recentGifs, toneDirective) },
         ...history.filter(item => ["user", "assistant"].includes(item?.role) && typeof item.content === "string")
           .slice(-MAX_MEMORY_MESSAGES).map(item => ({ role: item.role, content: item.content.slice(0, 2200) })),
         { role: "user", content: question },
@@ -213,9 +217,9 @@ async function askMistral(question, context, { databaseContext = "", mediaPrompt
 }
 
 function makeFallbackPrompt(question, context, options = {}) {
-  const { databaseContext = "", mediaPrompt = "", history = [], recentGifs = [] } = options;
+  const { databaseContext = "", mediaPrompt = "", history = [], recentGifs = [], toneDirective = "" } = options;
   const recent = history.slice(-6).map(item => `${item.role === "assistant" ? "อานี" : "ผู้ใช้"}: ${String(item.content || "").slice(0, 1200)}`).join("\n");
-  return `${systemPrompt(context, databaseContext, mediaPrompt, recentGifs)}\n\nบริบทบทสนทนาก่อนหน้า:\n${recent || "ไม่มี"}\n\nคำถามล่าสุดของผู้ใช้:\n${String(question).slice(0, 1800)}\n\nตอบเฉพาะคำตอบสำหรับผู้ใช้ ไม่ต้องอธิบายผู้ให้บริการหรือการทำงานเบื้องหลัง`;
+  return `${systemPrompt(context, databaseContext, mediaPrompt, recentGifs, toneDirective)}\n\nบริบทบทสนทนาก่อนหน้า:\n${recent || "ไม่มี"}\n\nคำถามล่าสุดของผู้ใช้:\n${String(question).slice(0, 1800)}\n\nตอบเฉพาะคำตอบสำหรับผู้ใช้ ไม่ต้องอธิบายผู้ให้บริการหรือการทำงานเบื้องหลัง`;
 }
 
 export async function answerQuestion(question, { mediaPrompt = "", databaseContext = "", history = [], recentGifs = [], userId = null } = {}) {
@@ -234,7 +238,7 @@ export async function answerQuestion(question, { mediaPrompt = "", databaseConte
     dbContext = db.context || "";
   }
   let provider = "Mistral API", result;
-  const options = { mediaPrompt, databaseContext: dbContext, history, recentGifs };
+  const options = { mediaPrompt, databaseContext: dbContext, history, recentGifs, toneDirective: getToneDirective(question) };
   try {
     result = await askMistral(question, context, options);
   } catch (mistralError) {
@@ -519,4 +523,4 @@ async function processQueuedAniMessage(message, preflight = null) {
 }
 
 
-export const _aniChatTest = { stripAniMention, discordSafeMarkdown, splitDiscordMessages, messageKey, MAX_MEMORY_MESSAGES, MEMORY_TTL_MS, ANI_MAX_PENDING_PER_CHANNEL };
+export const _aniChatTest = { stripAniMention, discordSafeMarkdown, splitDiscordMessages, getToneDirective, messageKey, MAX_MEMORY_MESSAGES, MEMORY_TTL_MS, ANI_MAX_PENDING_PER_CHANNEL };
