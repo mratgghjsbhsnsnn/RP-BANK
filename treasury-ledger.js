@@ -22,28 +22,60 @@ export async function setBalance(code, target, by, purpose = "เจ้าขอ
   if (!code || !Number.isFinite(target) || target < 0 || target > 1e18) {
     return { ok: false, why: "ยอดเงินในคลังต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป และไม่เกิน 1e18 USD" };
   }
-  const e = await economy.loadEco(code);
-  if (!e) return { ok: false, why: `${code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ (/economy setup)` };
-  const before = Number(e.treasury || 0);
-  const delta = target - before;
-  if (Math.abs(delta) < 0.005) return { ok: true, changed: false, before, balance: target, delta: 0 };
-  const detail = String(purpose || "เจ้าของประเทศแก้ไขยอดเงินในคลัง").slice(0, 300);
-  await qBatch([
-    `update economies set treasury=${num(target)}, cash=max(0,coalesce(cash,0)+${num(delta)}) where code=${sq(code)};`,
-    `insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,by_id,source)
-      values (${sq(code)},'calibrate',${num(Math.abs(delta))},${num(delta)},${num(target)},'calibrate',${sq(detail)},${sq(String(by || "system"))},'manual');`,
-    `insert into econ_log (code,kind,amount,detail) values (${sq(code)},'treasury_set',${num(delta)},${sq(detail)});`,
-  ]);
-  return { ok: true, changed: true, before, balance: target, delta };
+  return withCurrencyWriteLock(code, async () => {
+    const e = await economy.loadEco(code);
+    if (!e) return { ok: false, why: `${code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ (/economy setup)` };
+    const before = Number(e.treasury || 0);
+    const delta = target - before;
+    if (Math.abs(delta) < 0.005) return { ok: true, changed: false, before, balance: target, delta: 0 };
+    const detail = String(purpose || "เจ้าของประเทศแก้ไขยอดเงินในคลัง").slice(0, 300);
+    await qBatch([
+      `update economies set treasury=${num(target)}, cash=max(0,coalesce(cash,0)+${num(delta)}) where code=${sq(code)};`,
+      `insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,by_id,source)
+        values (${sq(code)},'calibrate',${num(Math.abs(delta))},${num(delta)},${num(target)},'calibrate',${sq(detail)},${sq(String(by || "system"))},'manual');`,
+      `insert into econ_log (code,kind,amount,detail) values (${sq(code)},'treasury_set',${num(delta)},${sq(detail)});`,
+    ]);
+    return { ok: true, changed: true, before, balance: target, delta };
+  });
 }
 
-export async function ownCurrency(uid) {
-  return (await q("select code,country,name,owner_id from currencies where owner_id=? and coalesce(kind,'rp')='rp' order by created_at limit 1", [uid]))[0] || null;
+export async function ownCurrency(uid, preferredCode = null) {
+  // ผู้แทนที่ได้รับการยืนยันมีสิทธิ์ดำเนินบทบาทแทนเจ้าของ แต่ต้องไม่เดาประเทศเมื่อผู้ใช้เป็นผู้แทนหลายประเทศ
+  const rows = await q(`select c.code,c.country,c.name,c.owner_id
+    from currencies c
+    where coalesce(c.kind,'rp')='rp'
+      and (c.owner_id=? or exists (select 1 from representatives r where r.code=c.code and r.user_id=?))
+    order by case when c.owner_id=? then 0 else 1 end, c.created_at`, [uid, uid, uid]);
+  if (preferredCode) return rows.find(c => String(c.code).toUpperCase() === String(preferredCode).toUpperCase()) || null;
+  const owned = rows.filter(c => String(c.owner_id) === String(uid));
+  if (owned.length === 1) return owned[0];
+  if (owned.length > 1) return null;
+  const represented = rows.filter(c => String(c.owner_id) !== String(uid));
+  return represented.length === 1 ? represented[0] : null;
 }
 
-// รายการเดียว: ปรับเงินคลัง + บันทึกบัญชี (+ ผลต่อเศรษฐกิจกรณีรายจ่าย) ในคำสั่ง SQL ชุดเดียว
-export async function postEntry({ code, kind, signed, category = null, purpose = "", counter = null, by = "", source = "cmd", ref = null, overdraft = false, sets = "", spend = false }) {
+// คุมธุรกรรมรายสกุลเงินใน process เดียวกันไม่ให้คำสั่งหลายรายการอ่านยอดเก่าแล้วเขียนทับกัน
+const currencyWriteLocks = new Map();
+async function withCurrencyWriteLock(code, work) {
+  const key = String(code || "").trim().toUpperCase();
+  const previous = currencyWriteLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const tail = previous.then(() => gate);
+  currencyWriteLocks.set(key, tail);
+  await previous;
+  try { return await work(); }
+  finally {
+    release();
+    if (currencyWriteLocks.get(key) === tail) currencyWriteLocks.delete(key);
+  }
+}
+
+// รายการเดียว: ปรับเงินคลัง + บันทึกบัญชี (+ ผลต่อเศรษฐกิจกรณีรายจ่าย) ใน D1 batch transaction
+async function postEntryUnlocked({ code, kind, signed, category = null, purpose = "", counter = null, by = "", source = "cmd", ref = null, overdraft = false, sets = "", spend = false }) {
   code = String(code).toUpperCase();
+  signed = Number(signed);
+  if (!Number.isFinite(signed)) return { ok: false, why: "จำนวนเงินของธุรกรรมไม่ถูกต้อง" };
   const e = await economy.loadEco(code);
   if (!e) return { ok: false, why: `${code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ (/economy setup)` };
   if (ref && (await q("select id from treasury_ledger where ref=?", [ref])).length) return { ok: false, dup: true, why: "รายการนี้ถูกบันทึกแล้ว" };
@@ -51,33 +83,83 @@ export async function postEntry({ code, kind, signed, category = null, purpose =
   let newBal = want, shortfall = 0;
   if (want < 0) {
     if (!overdraft) return { ok: false, why: `เงินคลังสุทธิไม่พอ (มี ${usd(bal)} ต้องการ ${usd(-signed)}) · กู้ได้ที่ /economy borrow`, short: -want, before: bal };
-    shortfall = -want; newBal = 0;                                   // ขาดเงิน: ออกพันธบัตรในประเทศชดเชยอัตโนมัติ (ตรงกับกลไกคลังขาดเงินของระบบ)
+    shortfall = -want; newBal = 0;
   }
   const st = [];
   let upd = `treasury=${num(newBal)}, cash=max(0,coalesce(cash,0)+${num(signed + shortfall)})`;
   let circulation = 0;
   if (spend && signed < 0) {
-    const out = -signed, pct = out / e.gdp * 100;
-    // เงินที่เบิกจากคลังไม่ได้หายไป: คืนเข้าสู่เงินหมุนเวียนของครัวเรือน/ธุรกิจในประเทศ
+    const out = -signed, pct = out / Math.max(1, Number(e.gdp) || 0) * 100;
     const flow = localSpendingFlow(out);
     circulation = flow.circulation;
     upd += `, money=coalesce(money,0)+${num(flow.moneySupplyDelta)}, shock=min(8,coalesce(shock,0)+${num(Math.min(2, 0.5 * pct))}), invest_pool=coalesce(invest_pool,0)+${num(out * (POOL[category] ?? POOL.other))}`;
   }
   if (sets) upd += ", " + sets;
-  st.push(`update economies set ${upd} where code=${sq(code)};`);
+  st.push(`update economies set ${upd} where code=${sq(code)}`);
   if (shortfall > 0) {
-    const m = economy.metrics(e, await economy.loadDebts(code));
-    st.push(`insert into econ_debts (code,kind,lender,principal,rate,purpose) values (${sq(code)},'domestic',NULL,${num(shortfall)},${num(economy.baseRate ? economy.baseRate("domestic", e, e.rating) : 5)},'auto');`);
-    st.push(`insert into econ_log (code,kind,amount,detail) values (${sq(code)},'borrow',${num(shortfall)},${sq("auto/ชดเชยรายจ่ายนอกงบ " + usd(shortfall))});`);
+    st.push(`insert into econ_debts (code,kind,lender,principal,rate,purpose) values (${sq(code)},'domestic',NULL,${num(shortfall)},${num(economy.baseRate ? economy.baseRate("domestic", e, e.rating) : 5)},'auto')`);
+    st.push(`insert into econ_log (code,kind,amount,detail) values (${sq(code)},'borrow',${num(shortfall)},${sq("auto/ชดเชยรายจ่ายนอกงบ " + usd(shortfall))})`);
   }
-  st.push(`insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,counter,by_id,source,ref,circulation) values (${sq(code)},${sq(kind)},${num(Math.abs(signed))},${num(signed)},${num(newBal)},${sqn(category)},${sq(String(purpose).slice(0, 300))},${sqn(counter)},${sq(String(by))},${sq(source)},${sqn(ref)},${num(circulation)});`);
-  await q(st.join("\n"));
-  // เมื่อมี ref ให้ดึง ID ของแถวนี้โดยตรง ไม่ใช้ MAX(id) ซึ่งอาจเป็นของธุรกรรมอื่นที่เกิดพร้อมกัน
+  st.push(`insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,counter,by_id,source,ref,circulation) values (${sq(code)},${sq(kind)},${num(Math.abs(signed))},${num(signed)},${num(newBal)},${sqn(category)},${sq(String(purpose).slice(0, 300))},${sqn(counter)},${sq(String(by))},${sq(source)},${sqn(ref)},${num(circulation)})`);
+  await qBatch(st);
   const ledgerRow = ref
     ? (await q("select id from treasury_ledger where ref=?", [ref]))[0]
     : (await q("select max(id) as id from treasury_ledger where code=?", [code]))[0];
-  const id = ledgerRow?.id;
-  return { ok: true, id, balance: newBal, before: bal, shortfall };
+  return { ok: true, id: ledgerRow?.id, balance: newBal, before: bal, shortfall };
+}
+
+export async function postEntry(options) {
+  return withCurrencyWriteLock(options?.code, () => postEntryUnlocked(options || {}));
+}
+
+// เส้นทางหักจากโรลใช้ SQL คำนวณจากยอด treasury ปัจจุบัน ไม่ใช้ยอด snapshot ที่อ่านก่อนหน้า
+// UPDATE, ออกหนี้ชดเชย, ปรับยอดเงินสด และ INSERT ledger อยู่ใน D1 batch transaction เดียว
+async function postRpSpend(row, byId) {
+  const code = String(row.code || "").trim().toUpperCase();
+  const amount = Number(row.amount);
+  const ref = String(row.ref || "");
+  if (!code || !(amount > 0) || !Number.isFinite(amount) || !ref) return { ok: false, why: "ข้อมูลรายจ่ายจากโรลไม่ครบหรือจำนวนเงินไม่ถูกต้อง" };
+  return withCurrencyWriteLock(code, async () => {
+    const e = await economy.loadEco(code);
+    if (!e) return { ok: false, why: `${code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ (/economy setup)` };
+    const already = (await q("select id,balance_after from treasury_ledger where ref=?", [ref]))[0];
+    if (already) return { ok: true, id: already.id, balance: Number(already.balance_after || 0), before: null, shortfall: 0, already: true };
+
+    const pct = amount / Math.max(1, Number(e.gdp) || 0) * 100;
+    const flow = localSpendingFlow(amount);
+    const shortRate = economy.baseRate ? economy.baseRate("domestic", e, e.rating) : 5;
+    const category = CATS[row.category] ? row.category : "other";
+    const purpose = String(row.summary || "รายจ่ายจากข้อความโรลเพลย์").slice(0, 300);
+    const raw = await qBatch([
+      { sql: `update economies
+        set treasury=coalesce(treasury,0)-${num(amount)},
+            cash=coalesce(cash,0)-${num(amount)},
+            money=coalesce(money,0)+${num(flow.moneySupplyDelta)},
+            shock=min(8,coalesce(shock,0)+${num(Math.min(2, 0.5 * pct))}),
+            invest_pool=coalesce(invest_pool,0)+${num(amount * (POOL[category] ?? POOL.other))}
+        where code=${sq(code)} returning treasury as raw_balance` },
+      { sql: `insert into econ_debts (code,kind,lender,principal,rate,purpose)
+        select code,'domestic',NULL,-treasury,${num(shortRate)},'auto'
+        from economies where code=${sq(code)} and treasury<0` },
+      { sql: `insert into econ_log (code,kind,amount,detail)
+        select code,'borrow',-treasury,'auto/ชดเชยรายจ่ายจากโรลเพลย์'
+        from economies where code=${sq(code)} and treasury<0` },
+      { sql: `update economies
+        set cash=max(0,coalesce(cash,0)+max(0,-coalesce(treasury,0))),
+            treasury=max(0,coalesce(treasury,0))
+        where code=${sq(code)}` },
+      { sql: `insert into treasury_ledger
+        (code,kind,amount,signed,balance_after,category,purpose,counter,by_id,source,ref,circulation)
+        select code,'rp_spend',${num(amount)},${num(-amount)},treasury,${sq(category)},${sq(purpose)},NULL,
+          ${sq(String(byId || row.user_id || "system"))},'rp',${sq(ref)},${num(flow.circulation)}
+        from economies where code=${sq(code)} returning id` },
+    ]);
+    const rawBalance = Number(raw?.[0]?.[0]?.raw_balance);
+    if (!Number.isFinite(rawBalance)) return { ok: false, why: `${code} ไม่พบแถวบัญชีเศรษฐกิจ จึงไม่ได้หักเงิน` };
+    const ledgerId = raw?.[4]?.[0]?.id ?? (await q("select id from treasury_ledger where ref=?", [ref]))[0]?.id;
+    if (!ledgerId) return { ok: false, why: "ไม่พบเลขที่บัญชีหลังประมวลผลรายจ่าย จึงถือว่ารายการไม่สำเร็จ" };
+    return { ok: true, id: ledgerId, balance: Math.max(0, rawBalance), before: rawBalance + amount, shortfall: Math.max(0, -rawBalance) };
+  });
 }
 
 // เบิกงบ (ใช้จ่ายตามหมวด) — เงินคลังไม่พอให้ปฏิเสธ
@@ -172,7 +254,7 @@ export async function payDown(code, amount) {
     if (left <= 0) break; const p = Math.min(d.principal, left); left -= p; paid += p;
     st.push(d.principal - p < 1 ? `update econ_debts set principal=0,status='repaid' where id=${Number(d.id)};` : `update econ_debts set principal=${num(d.principal - p)} where id=${Number(d.id)};`);
   }
-  if (st.length) await q(st.join("\n"));
+  if (st.length) await qBatch(st);
   return paid;
 }
 export const recent = async (code, n = 10) => q("select * from treasury_ledger where code=? order by id desc limit ?", [String(code).toUpperCase(), Math.min(25, n)]);
@@ -200,26 +282,36 @@ export function extractAmounts(text, cur) {
   }
   return out;
 }
-const SPEND_RE = /(ซื้อ|จัดซื้อ|สั่งซื้อ|จ่าย|ชำระ|ลงทุน|ก่อสร้าง|สร้าง|ซ่อม|พัฒนา|อนุมัติงบ|จัดสรรงบ|ใช้งบ|ใช้เงิน|ใช้จ่าย|ทุ่มเงิน|ควักเงิน|บริจาค|มอบเงิน|ช่วยเหลือ|ให้ทุน|โอนเงิน|เบิกงบ|เบิกเงิน|ถอนเงิน|ตั้งงบ|อัดฉีด|ลงนามจัดซื้อ|spend|buy|purchase|pay\b)/i;
+const SPEND_RE = /(ซื้อ|จัดซื้อ|สั่งซื้อ|จ่ายเงิน|จ่าย|ชำระเงิน|ชำระ|ลงทุน|ก่อสร้าง|สร้าง|ซ่อม|พัฒนา|อนุมัติงบ|จัดสรรงบ|ใช้งบ|ใช้เงิน|ใช้จ่าย|เบิกจ่าย|ทุ่มเงิน|ควักเงิน|บริจาค|มอบเงิน|ช่วยเหลือ|ให้ทุน|โอนเงิน|เบิกงบ|เบิกเงิน|ถอนเงิน|ตั้งงบ|อัดฉีด|ลงนามจัดซื้อ|spend|buy|purchase|pay\b|transfer|fund)/i;
 const DEBT_RE = /(ชำระหนี้|ใช้หนี้|ไถ่ถอนหนี้|คืนเงินกู้|ใช้คืนหนี้|ชำระเงินกู้|ผ่อนหนี้|repay)/i;
-const HYPO_RE = /(อยากจะ|ถ้า|หาก|ควรจะ|ควร|เสนอ|วางแผน|กำลังพิจารณา|สมมติ|หรือไม่|ไหม|มั้ย|\?|ขอ|ลอง|ถามว่า)/;
-const DONE_RE = /(แล้ว|เรียบร้อย|อนุมัติ|ประกาศ|ลงนาม|ได้จ่าย|โอนแล้ว|ชำระแล้ว|สั่ง|ดำเนินการ|ตัดสินใจ|ออกคำสั่ง)/;
+const HYPO_RE = /(อยาก(?:จะ)?|จะ|ถ้า|หาก|ควร(?:จะ)?|เสนอ(?:ให้)?|วางแผน|กำลัง(?:พิจารณา|จะ)?|อยู่ระหว่าง|เตรียม(?:จะ)?|สมมติ|หรือไม่|ไหม|มั้ย|\?|ขอ(?:อนุมัติ|ให้|เสนอ)?|consider|plan to|would|might|propose|should|if\b)/i;
+const DONE_RE = /(เรียบร้อย|อนุมัติแล้ว|ประกาศ(?:อนุมัติ|จัดซื้อ|ใช้จ่าย)แล้ว|ลงนามแล้ว|ได้(?:จ่าย|ซื้อ|ชำระ|โอน|ดำเนินการ)|(?:โอน|จ่าย|ซื้อ|ชำระ|สั่งซื้อ|ลงนาม|ดำเนินการ)แล้ว|ออกคำสั่ง|ตัดสินใจแล้ว|paid|purchased|completed|approved|signed|ordered)/i;
+const PENDING_RE = /(ขออนุมัติ|เสนอให้|กำลังพิจารณา|อยู่ระหว่าง.{0,20}(?:อนุมัติ|ซื้อ|จ่าย|ชำระ|ดำเนิน)|ยังไม่(?:อนุมัติ|ซื้อ|จ่าย|ชำระ)|ยกเลิก|ระงับ|ล้มเลิก|not\s+(?:buy|pay|spend)|cancelled?|suspended)/i;
+const NEGATED_RE = /(ไม่ได้(?:ดำเนินการ|ซื้อ|จ่าย|ชำระ|ใช้|โอน)|ไม่(?:ได้)?(?:ซื้อ|จ่าย|ชำระ|ใช้เงิน|โอนเงิน)|ไม่มีการ(?:ซื้อ|จ่าย|ชำระ|ใช้เงิน))/i;
 const OOC_RE = /^\s*(\(\(|\/\/|\[ooc|ooc:)/i;
 const CAT_HINT = [["defense", /(อาวุธ|กองทัพ|ทหาร|รถถัง|เครื่องบินรบ|เรือรบ|ขีปนาวุธ|กลาโหม|ความมั่นคง|ป้องกัน)/], ["edu", /(โรงเรียน|มหาวิทยาลัย|การศึกษา|ทุนการศึกษา|ครู)/], ["health", /(โรงพยาบาล|สาธารณสุข|วัคซีน|ยา|แพทย์|สุขภาพ)/], ["infra", /(ถนน|สะพาน|ท่าเรือ|สนามบิน|รถไฟ|ไฟฟ้า|ประปา|เขื่อน|โครงสร้างพื้นฐาน|ก่อสร้าง|ท่อ|อินเทอร์เน็ต)/], ["welfare", /(สวัสดิการ|เบี้ยยังชีพ|ช่วยเหลือ|บรรเทา|เยียวยา|บำนาญ|อุดหนุน)/]];
 const guessCat = t => (CAT_HINT.find(([, re]) => re.test(t)) || ["other"])[0];
 
 async function judge(text, cands, c) {
-  const heur = () => { const spend = SPEND_RE.test(text) && (!HYPO_RE.test(text) || DONE_RE.test(text)); return { spend, index: 0, category: guessCat(text), summary: text.replace(/\s+/g, " ").slice(0, 80), confidence: spend ? 0.65 : 0 }; };
-  if (!R.aiConfirm) return heur();
+  const heur = () => {
+    const spend = SPEND_RE.test(text) && !PENDING_RE.test(text) && !NEGATED_RE.test(text) && (!HYPO_RE.test(text) || DONE_RE.test(text));
+    return { spend, index: 0, category: guessCat(text), summary: text.replace(/\s+/g, " ").slice(0, 80), confidence: spend ? 0.68 : 0 };
+  };
+  const fallback = heur();
+  if (!R.aiConfirm) return fallback;
   try {
     const prompt = `ข้อความโรลเพลย์ของผู้เล่นประเทศ ${c.code}: """${text.slice(0, 600)}"""\nจำนวนเงินที่พบ: ${cands.map((x, k) => `[${k}] ${x.raw} = ${Math.round(x.usd)} USD`).join(" ; ")}\n` +
-      `ตัดสินว่าข้อความนี้เป็นการ "ใช้จ่ายเงินของรัฐที่เกิดขึ้นแล้ว/ถูกสั่งแล้ว" ในเนื้อเรื่องหรือไม่ (ไม่ใช่การเสนอ ถาม วางแผนในอนาคต สมมติ รายรับ หรือการให้ข้อมูลเฉยๆ) ` +
+      `ตัดสินว่าข้อความนี้เป็นการ "ใช้จ่ายเงินของรัฐที่เกิดขึ้นแล้วหรือมีคำสั่งใช้จ่ายที่มีผลแล้ว" หรือไม่ โดยต้องแยกจากการเสนอ ขออนุมัติ วางแผนในอนาคต สมมติ การถาม รายรับ การยกเลิก หรือการปฏิเสธการจ่าย ` +
+      `หากเป็นการซื้อ/จ่าย/โอน/เบิกเงินจริงหรือมีคำสั่งอนุมัติและดำเนินการแล้ว ให้ spend=true; ห้ามเลือกตัวเลขประชากร จำนวนสินค้า หรือปีงบประมาณแทนยอดเงิน ` +
       `ตอบ JSON เท่านั้น: {"spend":true|false,"index":ลำดับจำนวนเงินที่เป็นรายจ่ายหลัก,"category":"defense|edu|health|infra|welfare|admin|other","summary":"ไม่เกิน 80 ตัวอักษร","confidence":0-1}`;
     let res = await askGemini(prompt, true, { waitMs: 0 });
     if (typeof res === "string") res = JSON.parse(res.replace(/```json|```/g, "").trim());
-    if (!res || typeof res.spend !== "boolean") return heur();
-    return { spend: res.spend, index: clamp0(res.index, cands.length), category: CATS[res.category] ? res.category : guessCat(text), summary: String(res.summary || text).slice(0, 80), confidence: Number(res.confidence) || 0 };
-  } catch { return heur(); }
+    if (!res || typeof res.spend !== "boolean") return fallback;
+    const confidence = Math.max(0, Math.min(1, Number(res.confidence) || 0));
+    // AI เป็นตัวช่วย ไม่ให้ false-negative กลบข้อความที่มีคำจ่ายเงินจริงชัดเจนและไม่ใช่การเสนอ/ยกเลิก
+    if ((!res.spend || confidence < R.minConfidence) && fallback.spend) return fallback;
+    return { spend: res.spend, index: clamp0(res.index, cands.length), category: CATS[res.category] ? res.category : guessCat(text), summary: String(res.summary || text).slice(0, 80), confidence };
+  } catch { return fallback; }
 }
 const clamp0 = (i, n) => { i = Math.round(Number(i)); return Number.isFinite(i) && i >= 0 && i < n ? i : 0; };
 
@@ -243,7 +335,7 @@ function receiptEmbed(row, res, { failed = false, reason = "" } = {}) {
       `**รายละเอียด:** ${row.summary || "รายจ่ายจากข้อความโรลเพลย์"}`,
       row.msg_url ? `[เปิดข้อความโรลต้นทาง](${row.msg_url})` : null,
       failed ? `**สถานะ:** ไม่สำเร็จ · ไม่มีการหักเงิน\n**สาเหตุ:** ${reason || "ระบบไม่สามารถดำเนินรายการได้"}` :
-        `**เงินคลังก่อนทำรายการ:** ${usd(res.before)} USD\n**เงินคลังคงเหลือ:** ${usd(res.balance)} USD${res.shortfall > 0 ? `\n⚠️ เงินคลังขาด ${usd(res.shortfall)} ระบบออกพันธบัตรในประเทศชดเชยให้อัตโนมัติ` : ""}`,
+        `${res.before == null ? "**เงินคลังคงเหลือ:**" : `**เงินคลังก่อนทำรายการ:** ${usd(res.before)} USD\n**เงินคลังคงเหลือ:**`} ${usd(res.balance)} USD${res.shortfall > 0 ? `\n⚠️ เงินคลังขาด ${usd(res.shortfall)} ระบบออกพันธบัตรในประเทศชดเชยให้อัตโนมัติ` : ""}`,
     ].filter(Boolean).join("\n"))
     .setFooter({ text: failed ? `AWB · รายการ #${row.id} · ไม่มีการบันทึกรายจ่าย` : `AWB · เลขที่บัญชี ${res.id} · รายการถูกบันทึกแล้ว` });
   return e;
@@ -289,20 +381,42 @@ async function notifyRpTransaction(row, res, message, options = {}) {
 
 // บันทึกธุรกรรมและหักเงินทันทีเมื่อข้อความโรลผ่านเกณฑ์ ไม่ต้องรอการกดยืนยัน
 async function settle(row, byId, message = null) {
-  const res = await postEntry({ code: row.code, kind: "rp_spend", signed: -row.amount, category: row.is_debt ? "debt" : row.category, purpose: row.summary, by: byId || row.user_id, source: "rp", ref: row.ref, overdraft: !row.is_debt, spend: !row.is_debt });
-  if (!res.ok) {
-    await q("update treasury_pending set status='failed', decided_at=datetime('now'), result=? where id=? and status='pending'", [String(res.why || "ไม่สามารถหักเงินคลังได้").slice(0, 500), row.id]).catch(() => {});
-    await notifyRpTransaction(row, null, message, { failed: true, reason: res.why });
-    return res;
+  let res = null;
+  let recovered = false;
+  try {
+    // หนี้ที่ระบุชำระใช้เส้นทางเดิมที่ต้องมีเงินพอ; รายจ่ายทั่วไปใช้ atomic path ที่คำนวณจากยอดล่าสุดใน D1
+    res = row.is_debt
+      ? await postEntry({ code: row.code, kind: "rp_spend", signed: -row.amount, category: "debt", purpose: row.summary, by: byId || row.user_id, source: "rp", ref: row.ref, overdraft: false, spend: false })
+      : await postRpSpend(row, byId || row.user_id);
+  } catch (error) {
+    // D1 อาจบันทึกสำเร็จแล้วแต่การตอบกลับขาดหาย: ตรวจ ref ก่อนตัดสินว่าไม่สำเร็จ เพื่อไม่ให้หักซ้ำ
+    const committed = await q("select id,balance_after from treasury_ledger where ref=?", [row.ref]).catch(() => []);
+    if (committed.length) {
+      res = { ok: true, id: committed[0].id, balance: Number(committed[0].balance_after || 0), before: null, shortfall: 0 };
+      recovered = true;
+      console.warn(`[treasury] กู้คืนผลธุรกรรมจากบัญชีหลัง D1 ตอบกลับผิดพลาด ${row.ref}: ${error?.message || error}`);
+    } else {
+      const reason = String(error?.message || error || "ระบบฐานข้อมูลไม่สามารถบันทึกรายการได้").slice(0, 500);
+      await q("update treasury_pending set status='failed', decided_at=datetime('now'), result=? where id=? and status in ('pending','processing')", [reason, row.id]).catch(() => {});
+      await notifyRpTransaction(row, null, message, { failed: true, reason });
+      console.error(`[treasury] หักเงินจากโรลไม่สำเร็จ ${row.code} ${row.ref}: ${reason}`);
+      return { ok: false, why: reason };
+    }
+  }
+  if (!res?.ok) {
+    const reason = String(res?.why || "ไม่สามารถหักเงินคลังได้").slice(0, 500);
+    await q("update treasury_pending set status='failed', decided_at=datetime('now'), result=? where id=? and status in ('pending','processing')", [reason, row.id]).catch(() => {});
+    await notifyRpTransaction(row, null, message, { failed: true, reason });
+    return res || { ok: false, why: reason };
   }
 
   const paid = row.is_debt ? await payDown(row.code, row.amount) : 0;
-  await q("update treasury_pending set status='confirmed', decided_at=datetime('now'), result=? where id=? and status='pending'", [`หัก ${Math.round(row.amount)} คลังเหลือ ${Math.round(res.balance)} · ${receiptCode(row, res.id)}`, row.id]);
+  await q("update treasury_pending set status='confirmed', decided_at=datetime('now'), result=? where id=? and status in ('pending','processing')", [`หัก ${Math.round(row.amount)} คลังเหลือ ${Math.round(res.balance)} · ${receiptCode(row, res.id)}`, row.id]);
   await eventNote(`[AWB] ระบบประมวลผลการโรลของประเทศ ${row.code}: ${row.is_debt ? "ชำระหนี้" : "ใช้จ่าย"} ${usd(row.amount)} (${row.summary}) หักจากเงินคลังอัตโนมัติและบันทึกบัญชีแล้ว`);
 
   const result = { ...res, paid };
   const notices = await notifyRpTransaction(row, result, message);
-  console.log(`[treasury] หักเงินจากโรลอัตโนมัติ ${row.code} -${usd(row.amount)} (${receiptCode(row, res.id)}) ${row.summary} · แจ้งห้อง=${notices.channelSent} DM=${notices.privateSent}`);
+  console.log(`[treasury] หักเงินจากโรลอัตโนมัติ ${row.code} -${usd(row.amount)} (${receiptCode(row, res.id)}) ${row.summary} · แจ้งห้อง=${notices.channelSent} DM=${notices.privateSent}${recovered ? " · recovered" : ""}`);
   return result;
 }
 
@@ -313,6 +427,16 @@ export async function confirmPending(row) {
 }
 // ปิดคำขอค้างจากเวอร์ชันก่อนหน้าเมื่อหมดอายุ
 export async function sweepPending() {
+  // ซ่อมรายการที่บอทหยุดทำงานระหว่างกำลังหัก: ตรวจบัญชีก่อนเสมอ ป้องกันการหักซ้ำ
+  const stuck = await q("select id,ref from treasury_pending where status='processing' and created_at < datetime('now','-5 minutes') order by id limit 50");
+  for (const row of stuck) {
+    const ledger = (await q("select id,balance_after from treasury_ledger where ref=?", [row.ref]))[0];
+    if (ledger) {
+      await q("update treasury_pending set status='confirmed',decided_at=datetime('now'),result=? where id=? and status='processing'", [`กู้คืนสถานะจากบัญชี #${ledger.id}; ไม่หักซ้ำ`, row.id]);
+    } else {
+      await q("update treasury_pending set status='failed',decided_at=datetime('now'),result='หยุดระหว่างประมวลผลและไม่พบรายการในบัญชี; กรุณาส่งบทบาทใหม่' where id=? and status='processing'", [row.id]);
+    }
+  }
   // expires_at จะมีค่าเฉพาะคำขอจากเวอร์ชันที่ยังต้องกดยืนยัน; รายการใหม่ใช้ NULL เพราะประมวลผลทันที
   const rows = await q("select * from treasury_pending where status='pending' and expires_at is not null order by id limit 25");
   for (const row of rows) {
@@ -337,33 +461,57 @@ export async function sweepPending() {
   return rows.length;
 }
 
-export async function onRpMessage(m) {
+export async function onRpMessage(m, preferredCode = null) {
   try {
     if (!R.enabled || m.author?.bot) return null;
     const text = String(m.cleanContent || "").trim();
     if (text.length < 8 || OOC_RE.test(text) || !SPEND_RE.test(text)) return null;
     const { getMeta } = await import("./lib.js");
     if ((await getMeta("treasury_rp")) === "0") return null;
-    const c = await ownCurrency(m.author.id); if (!c) return null;
+    const c = await ownCurrency(m.author.id, preferredCode);
+    if (!c) {
+      console.info(`[treasury] ไม่พบประเทศที่ระบุได้แน่ชัดสำหรับผู้ส่งข้อความ ${m.id} · user=${m.author.id} · forumCode=${preferredCode || "none"}`);
+      return null;
+    }
     const cur = (await q("select code,name,rate from currencies where code=?", [c.code]))[0];
     const e = await economy.loadEco(c.code); if (!e) return null;
     const ref = `msg:${m.id}`;
     if ((await q("select id from treasury_pending where ref=?", [ref])).length || (await q("select id from treasury_ledger where ref=?", [ref])).length) return null;
-    const cands = extractAmounts(text, cur); if (!cands.length) return null;
+    const cands = extractAmounts(text, cur);
+    if (!cands.length) {
+      console.info(`[treasury] พบคำเกี่ยวกับรายจ่ายแต่ไม่พบจำนวนเงินที่ระบุสกุล ${c.code} · message=${m.id}`);
+      return null;
+    }
     const v = await judge(text, cands, c);
-    if (!v.spend || v.confidence < R.minConfidence) return null;
-    const amt = cands[v.index]?.usd; if (!(amt >= R.minUsd)) return null;
+    if (!v.spend || v.confidence < R.minConfidence) {
+      console.info(`[treasury] ข้ามข้อความ ${m.id} · ${c.code} · spend=${v.spend} confidence=${v.confidence} · ${String(text).slice(0, 100)}`);
+      return null;
+    }
+    const amt = cands[v.index]?.usd;
+    if (!(amt >= R.minUsd)) {
+      console.info(`[treasury] ข้ามรายจ่าย ${c.code} · จำนวน ${usd(amt || 0)} ต่ำกว่าเกณฑ์ ${usd(R.minUsd)} · message=${m.id}`);
+      return null;
+    }
     if (amt > e.gdp * R.maxGdpShare) {
       console.log(`[treasury] โรลใช้เงินสูงผิดปกติ ${c.code} ${usd(amt)} (> ${Math.round(R.maxGdpShare * 100)}% GDP) ไม่หักอัตโนมัติ`);
       await m.reply({ content: `⚠ ยอด ${usd(amt)} สูงเกิน ${Math.round(R.maxGdpShare * 100)}% ของ GDP ระบบไม่หักอัตโนมัติ ให้ใช้ \`/treasury draw\` หรือแจ้งผู้ดูแล`, allowedMentions: { repliedUser: false } }).catch(() => {});
       return null;
     }
     const isDebt = DEBT_RE.test(text) ? 1 : 0;
-    await q("insert into treasury_pending (ref,code,user_id,channel_id,message_id,msg_url,amount,category,summary,is_debt,status) values (?,?,?,?,?,?,?,?,?,?, 'pending')",
+    // insert-or-ignore ปิด race ของข้อความเดียวกันที่ถูกส่งเข้าตัวประมวลผลพร้อมกัน
+    await q("insert or ignore into treasury_pending (ref,code,user_id,channel_id,message_id,msg_url,amount,category,summary,is_debt,status) values (?,?,?,?,?,?,?,?,?,?, 'pending')",
       [ref, c.code, m.author.id, m.channelId || m.channel?.id || null, m.id, m.url || "", amt, v.category, v.summary, isDebt]);
     const row = (await q("select * from treasury_pending where ref=?", [ref]))[0];
-    if (!row) return null;
-    await m.react("✅").catch(() => {});
-    return await settle(row, m.author.id, m);
-  } catch (err) { console.error("treasury.rp:", err.message); return null; }
+    if (!row || !["pending", "processing"].includes(row.status)) return null;
+    // claim ด้วย UPDATE ... RETURNING: มีเพียง process เดียวเท่านั้นที่มีสิทธิ์ตัดยอดรายการนี้
+    const claimed = await q("update treasury_pending set status='processing' where id=? and status='pending' returning id", [row.id]);
+    if (!claimed.length) return null;
+    const result = await settle({ ...row, status: "processing" }, m.author.id, m);
+    if (result?.ok) await m.react("✅").catch(() => {});
+    else await m.react("⚠️").catch(() => {});
+    return result;
+  } catch (err) {
+    console.error("treasury.rp:", err?.stack || err?.message || err);
+    return null;
+  }
 }

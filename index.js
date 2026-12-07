@@ -1840,7 +1840,7 @@ bot.on(Events.MessageCreate, async m => {
     if (tracked.size > 5000) tracked.clear();
     tracked.set(m.id, true);
     noteMember(m.author, m.member?.displayName);
-    treasury.onRpMessage(m).catch(e => console.error("[treasury] ประมวลผลข้อความโรลไม่สำเร็จ:", e?.stack || e));
+    treasury.onRpMessage(m, forumContext?.code || null).catch(e => console.error("[treasury] ประมวลผลข้อความโรลไม่สำเร็จ:", e?.stack || e));
     const sourceName = forumContext?.code
       ? `ประเทศ ${forumContext.country || forumContext.code} (${forumContext.code}) · ${m.channel.name}`
       : forumContext?.isWorld
