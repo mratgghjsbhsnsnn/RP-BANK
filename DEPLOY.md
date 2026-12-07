@@ -247,3 +247,8 @@ v2.8.9 เพิ่ม `OPENROUTER_API_KEY` และ `GEMINI_API_KEY` สำห
 
 
 หลังติดตั้ง dependencies สามารถตรวจชุดทดสอบของโปรเจกต์ได้ด้วย `npm test` ไฟล์ทดสอบอยู่ในโฟลเดอร์ `test/` และไม่จำเป็นต่อการเริ่มบอท
+
+
+## KLIPY GIF / Sticker Provider (Ani)
+
+ดู `ANI-MEDIA.md` สำหรับวิธีสร้าง App Key และการตั้งค่า Render การเรียก API จากเซิร์ฟเวอร์บอตต้องได้รับการอนุมัติจาก KLIPY ก่อน ตั้ง `KLIPY_SERVER_SIDE_APPROVED=true` หลังได้รับอนุมัติเป็นลายลักษณ์อักษรเท่านั้น

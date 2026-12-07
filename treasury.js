@@ -10,6 +10,7 @@ import * as economy from "./economy.js";
 import * as feed from "./feed.js";
 import { isSigned, gateText } from "./contract.js";
 import { deriveBindings } from "./treasury-bind.js";
+import { paginateEmbedFields } from "./discord-embed-utils.js";
 import { parseAmount } from "./treasury-amount.js";
 export { parseAmount } from "./treasury-amount.js";
 import * as ledger from "./treasury-ledger.js";
@@ -307,12 +308,26 @@ export function reportEmbeds(c, e, debts, ext, world, led = { rows: [], totals: 
       { name: "การค้าและเงินทุนต่างประเทศ", value: [`ส่งออกสะสมปีนี้ ${usd(e.export_year || 0)} · นำเข้า ${usd(e.import_year || 0)} · ดุลสะสม ${usd((e.export_year || 0) - (e.import_year || 0))}`,
         (x.exports_year != null || x.imports_year != null) ? `รายงาน: ส่งออก ${usd(x.exports_year || 0)}/ปี · นำเข้า ${usd(x.imports_year || 0)}/ปี` : null,
         (x.fdi_year != null || x.remit_year != null || x.tourism_year != null) ? `FDI ${usd(x.fdi_year || 0)} · เงินโอนแรงงาน ${usd(x.remit_year || 0)} · ท่องเที่ยว ${usd(x.tourism_year || 0)}` : null].filter(Boolean).join("\n").slice(0, 1020) },
-      { name: "บัญชีเคลื่อนไหวเงินคลัง (48 ชม.จริง = 1 ปีอนิจิน)", value: (led.totals.length ? led.totals.map(r => `${KIND_TH[r.kind] || r.kind}${r.kind === "budget_spend" && FISCAL_CATEGORY_LABELS[r.category] ? ` · ${FISCAL_CATEGORY_LABELS[r.category]}` : r.kind === "other_income" && FISCAL_REVENUE_LABELS[r.category] ? ` · ${FISCAL_REVENUE_LABELS[r.category]}` : ""} ${usd(r.s)} (${r.n} รายการ)`).join(" · ") + "\n" : "") + (led.rows.length ? led.rows.slice(0, 5).map(r => `#${r.id} ${KIND_TH[r.kind] || r.kind}${r.kind === "budget_spend" && FISCAL_CATEGORY_LABELS[r.category] ? ` · ${FISCAL_CATEGORY_LABELS[r.category]}` : r.kind === "other_income" && FISCAL_REVENUE_LABELS[r.category] ? ` · ${FISCAL_REVENUE_LABELS[r.category]}` : ""} ${r.signed >= 0 ? "+" : "−"}${usd(Math.abs(r.signed))}${r.counter ? ` (${r.counter})` : ""}${r.purpose ? ` · ${String(r.purpose).slice(0, 40)}` : ""}${r.source === "rp" ? " · หักจากโรล" : ""}`).join("\n") : "ยังไม่มีรายการเคลื่อนไหว (/treasury draw · withdraw · transfer)") },
       { name: "เครดิตเรตติ้งและข้อสังเกตอัตโนมัติ", value: `เรตติ้ง **${R.rt.rating}**\n${R.warns.length ? R.warns.map(w => "⚠ " + w).join("\n") : "ไม่พบความเสี่ยงเด่นชัดของการคลัง"}`.slice(0, 1020) })
     .setFooter({ text: `ผู้เล่นรายงานแล้ว: ตัวเลข ${R.filled}/${R.total} ช่อง · หมายเหตุ ${R.notesFilled}/${R.notesTotal} ช่อง${R.filled < R.total ? " · เพิ่มได้ด้วย /treasury fill (เช่น ภาษีที่เก็บได้ต่อปี)" : ""}` });
   const nts = noteLines(x);
   if (nts.length) e2.addFields({ name: `หมายเหตุประกอบ (${nts.length} รายการ · ดูครบที่ /treasury notes)`, value: nts.slice(0, 6).map(n => `• ${n.title}: ${n.text.slice(0, 110)}`).join("\n").slice(0, 1020) });
-  return [e1, e2];
+
+  // Ledger categories can grow as users add fiscal categories. Never pass an unbounded
+  // joined string into EmbedBuilder.addFields(): Discord limits each field.value to 1024.
+  const ledgerTotals = (led.totals || []).map(r => `${KIND_TH[r.kind] || r.kind}${r.kind === "budget_spend" && FISCAL_CATEGORY_LABELS[r.category] ? ` · ${FISCAL_CATEGORY_LABELS[r.category]}` : r.kind === "other_income" && FISCAL_REVENUE_LABELS[r.category] ? ` · ${FISCAL_REVENUE_LABELS[r.category]}` : ""}: ${usd(r.s)} (${r.n} รายการ)`);
+  const ledgerRecent = (led.rows || []).slice(0, 5).map(r => `#${r.id} ${KIND_TH[r.kind] || r.kind}${r.kind === "budget_spend" && FISCAL_CATEGORY_LABELS[r.category] ? ` · ${FISCAL_CATEGORY_LABELS[r.category]}` : r.kind === "other_income" && FISCAL_REVENUE_LABELS[r.category] ? ` · ${FISCAL_REVENUE_LABELS[r.category]}` : ""} ${r.signed >= 0 ? "+" : "−"}${usd(Math.abs(r.signed))}${r.counter ? ` (${r.counter})` : ""}${r.purpose ? ` · ${String(r.purpose).slice(0, 80)}` : ""}${r.source === "rp" ? " · หักจากโรล" : ""}`);
+  const ledgerFields = paginateEmbedFields([
+    { name: `สรุปยอดแยกตามประเภทรายการ · ย้อนหลัง 1 ปีอนิจิน`, value: ledgerTotals.length ? ledgerTotals.join("\n") : "ยังไม่มีรายการสรุปในช่วงเวลานี้" },
+    { name: "รายการเคลื่อนไหวล่าสุด", value: ledgerRecent.length ? ledgerRecent.join("\n") : "ยังไม่มีรายการล่าสุด (/treasury draw · withdraw · transfer)" },
+  ], { maxFieldLength: 950, maxFieldsPerPage: 5, maxTotalChars: 5200 });
+  const ledgerEmbeds = ledgerFields.map((fields, index) => new EmbedBuilder()
+    .setColor(COL.blue)
+    .setTitle(`บัญชีเคลื่อนไหวเงินคลัง · ${head}${ledgerFields.length > 1 ? ` (${index + 1}/${ledgerFields.length})` : ""}`)
+    .addFields(...fields)
+    .setFooter(foot())
+    .setTimestamp());
+  return [e1, e2, ...ledgerEmbeds];
 }
 
 async function embedsFor(code) {

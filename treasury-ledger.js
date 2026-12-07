@@ -166,6 +166,47 @@ async function postRpSpend(row, byId) {
 export const draw = (code, amount, purpose, category, by) =>
   postEntry({ code, kind: "draw", signed: -amount, category: CATS[category] ? category : "other", purpose, by, spend: true });
 
+// โอนเงินจากคลังสุทธิไปเป็นเงินสดพร้อมใช้ โดยไม่สร้างเงินใหม่และไม่เปลี่ยนหนี้สิน
+// อัปเดตยอดและบันทึกบัญชีใน D1 batch เดียว พร้อม ref ป้องกันรายการซ้ำ
+export async function withdrawTreasuryToCash(code, amount, by) {
+  code = String(code || "").trim().toUpperCase();
+  amount = Number(amount);
+  if (!code || !Number.isFinite(amount) || amount <= 0 || amount > 1e18) {
+    return { ok: false, why: "จำนวนเงินที่ถอนต้องมากกว่า 0 และไม่เกิน 1e18 USD" };
+  }
+  return withCurrencyWriteLock(code, async () => {
+    const e = await economy.loadEco(code);
+    if (!e) return { ok: false, why: `${code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ (/economy setup)` };
+    const treasury = Math.max(0, Number(e.treasury) || 0);
+    if (amount > treasury + 1e-7) {
+      return { ok: false, why: `เงินคลังสุทธิไม่เพียงพอสำหรับการเบิก (มี ${usd(treasury)} ต้องการ ${usd(amount)})` };
+    }
+    const ref = `treasury-cash:${randomUUID()}`;
+    const purpose = "เบิกเงินจากคลังสุทธิเข้าสู่เงินสดที่ใช้จ่ายได้";
+    await qBatch([
+      `update economies
+       set treasury=max(0,coalesce(treasury,0)-${num(amount)}),
+           cash=coalesce(cash,0)+${num(amount)}
+       where code=${sq(code)} and coalesce(treasury,0)>=${num(amount)};`,
+      `insert into treasury_ledger
+       (code,kind,amount,signed,balance_after,category,purpose,by_id,source,ref,circulation)
+       select ${sq(code)},'cash_withdrawal',${num(amount)},${num(-amount)},treasury,'cash',${sq(purpose)},
+         ${sq(String(by || "system"))},'cmd',${sq(ref)},0
+       from economies where code=${sq(code)} and changes()>0;`,
+      `insert into econ_log (code,kind,amount,detail)
+       select ${sq(code)},'cash_withdrawal',${num(amount)},${sq(purpose)}
+       where exists (select 1 from treasury_ledger where ref=${sq(ref)});`
+    ]);
+    const [entry] = await q("select id,balance_after from treasury_ledger where ref=?", [ref]);
+    if (!entry) {
+      const fresh = await economy.loadEco(code);
+      return { ok: false, why: `ไม่สามารถเบิกเงินได้ ยอดคลังปัจจุบัน ${usd(fresh?.treasury || 0)} (อาจมีธุรกรรมอื่นใช้ยอดเงินไปก่อน)` };
+    }
+    const fresh = await economy.loadEco(code);
+    return { ok: true, id: entry.id, amount, treasury: Number(fresh?.treasury || 0), cash: Number(fresh?.cash || 0) };
+  });
+}
+
 // ถอนเข้าคลังจากทุนสำรองระหว่างประเทศ/กองทุนลงทุน (ทุนสำรองลดลง ส่งผลต่อค่าเงิน)
 export async function withdrawFrom(code, source, amount, by) {
   code = String(code).toUpperCase();

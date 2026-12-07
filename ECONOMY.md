@@ -45,4 +45,8 @@
 รายงานเศรษฐกิจโลกรายไตรมาสโพสต์ช่อง "เศรษฐกิจโลก" (ตั้งด้วย `/channel` หัวข้อ economy)
 
 ## คำสั่ง
-`/economy` setup · overview · budget · rate · borrow · repay · print · loans · top · compare · history · admin (broadcast/tick/unlock/set/on/off/remove)
+`/economy` setup · overview · budget · rate · borrow · withdraw · repay · print · loans · top · compare · history · admin (broadcast/tick/unlock/set/on/off/remove)
+
+
+### เบิกเงินจากคลังเป็นเงินสด
+ใช้ `/economy withdraw amount:<จำนวน USD>` เพื่อโอนเงินจาก `treasury` ไปยัง `cash` ที่ใช้จ่ายได้ จากนั้นจึงใช้ `/economy repay` ชำระหนี้ได้ คำสั่งนี้ไม่ใช่การกู้หรือพิมพ์เงิน และไม่สามารถเบิกเกินยอดเงินคลังสุทธิได้

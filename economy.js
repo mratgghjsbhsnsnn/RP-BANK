@@ -507,6 +507,8 @@ export const commands = [
       .addNumberOption(o => N(o, "percent", "จำนวน % ของ GDP", 0.05, 100, true))
       .addStringOption(o => o.setName("source").setDescription("หนี้ประเภทไหน").setRequired(true).addChoices(...Object.entries(KIND_TH).map(([value, name]) => ({ name, value }))))
       .addStringOption(o => o.setName("lender").setDescription("ผู้ให้กู้ (เฉพาะกู้จากประเทศอื่น)").setMaxLength(8)))
+    .addSubcommand(s => s.setName("withdraw").setDescription("ถอนเงินจากคลังสุทธิเข้าสู่เงินสดที่ใช้จ่ายได้")
+      .addNumberOption(o => N(o, "amount", "จำนวนเงิน USD ที่ต้องการถอน", 0.01, 9e15, true)))
     .addSubcommand(s => s.setName("print").setDescription(`พิมพ์เงินผ่านธนาคารกลาง (ไม่เสียดอกเบี้ย แต่เงินเฟ้อและค่าเงินร่วง) ไม่เกิน ${EC.printCapPct}% GDP ต่อวัน`)
       .addNumberOption(o => N(o, "percent", "จำนวน % ของ GDP", 0.1, EC.printCapPct, true)))
     .addSubcommand(s => s.setName("loans").setDescription("ดูหนี้ เงินที่ให้ประเทศอื่นกู้ และข้อเสนอที่รออยู่"))
@@ -554,6 +556,7 @@ export async function handle(i, say) {
   if (sub === "rate") return policyRate(i, say, me);
   if (sub === "borrow") return borrow(i, say, me);
   if (sub === "repay") return repay(i, say, me);
+  if (sub === "withdraw") return withdrawTreasuryCash(i, say, me);
   if (sub === "print") return printMoney(i, say, me);
   if (sub === "loans") return loans(i, say, me);
   return say("ไม่รู้จักคำสั่งนี้");
@@ -668,7 +671,7 @@ async function repay(i, say, { c, e, debts }) {
   const pool = debts.filter(d => d.kind === source && (!lenderIn || d.lender === lenderIn));
   if (!pool.length) return say("ไม่มีหนี้ประเภทนี้ให้ไถ่ถอน");
   want = Math.min(want, debtSum(pool), e.cash);
-  if (want < 1) return say(`เงินคงคลังไม่พอ (มี ${usd(e.cash)}) ไถ่ถอนจากงบหรือกู้เพื่อเข้าเงินคงคลังก่อน`);
+  if (want < 1) return say(`เงินสดพร้อมใช้ไม่เพียงพอ (มี ${usd(e.cash)}) หากมีเงินคลังสุทธิ ให้ใช้ /economy withdraw amount ก่อน แล้วจึงลอง /economy repay อีกครั้ง`);
   const st = []; let left = want; const byLender = new Map();
   for (const d of [...pool].sort((a, b) => b.rate - a.rate)) {
     if (left <= 0) break; const p = Math.min(d.principal, left); left -= p;
@@ -679,7 +682,20 @@ async function repay(i, say, { c, e, debts }) {
   st.push(`update economies set cash=${num(e.cash - want)} where code=${sq(c.code)};`, logSQL(c.code, "repay", want, source));
   await q(st.join("\n"));
   const m = metrics(e, debts);
-  return embedSay(say, `ไถ่ถอนหนี้แล้ว · ${KIND_TH[source]}`, `ไถ่ถอน **${usd(want)}** จากเงินคงคลัง (เหลือ ${usd(e.cash - want)})\nหนี้รวมเหลือ ${usd(m.debt - want)} (${f1((m.debt - want) / e.gdp * 100)}% GDP) · ประหยัดดอกเบี้ยราว ${usd(want * (pool[0].rate) / 100)}/ปี`, COL.up);
+  return embedSay(say, `ไถ่ถอนหนี้แล้ว · ${KIND_TH[source]}`, `ไถ่ถอน **${usd(want)}** จากเงินสดพร้อมใช้ (เหลือ ${usd(e.cash - want)})\nหนี้รวมเหลือ ${usd(m.debt - want)} (${f1((m.debt - want) / e.gdp * 100)}% GDP) · ประหยัดดอกเบี้ยราว ${usd(want * (pool[0].rate) / 100)}/ปี`, COL.up);
+}
+
+async function withdrawTreasuryCash(i, say, { c, e }) {
+  const amount = Number(i.options.getNumber("amount"));
+  if (!Number.isFinite(amount) || amount <= 0) return say("จำนวนเงินที่ถอนต้องมากกว่า 0 USD");
+  const ledger = await import("./treasury-ledger.js");
+  const result = await ledger.withdrawTreasuryToCash(c.code, amount, i.user.id);
+  if (!result.ok) return say(result.why || "ไม่สามารถถอนเงินจากคลังได้");
+  return embedSay(say, "เบิกเงินจากคลังสำเร็จ", `เบิกเงิน **${usd(result.amount)}** จากคลังสุทธิเข้าสู่เงินสดที่ใช้จ่ายได้
+เงินคลังคงเหลือ **${usd(result.treasury)}**
+เงินสดคงเหลือ **${usd(result.cash)}**
+
+ตอนนี้สามารถใช้เงินสดชำระหนี้ด้วย \/economy repay ได้แล้ว`, COL.up);
 }
 
 async function printMoney(i, say, { c, e }) {
