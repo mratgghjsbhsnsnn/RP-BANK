@@ -5,6 +5,7 @@ import {
 } from "discord.js";
 import { q, getMeta, setMeta, foot, askGemini, ctx } from "./lib.js";
 import { requiresTraining, nextMandatoryTrainingCourse, isMandatoryTrainingComplete, isOptionalTrainingCourse } from "./training-policy.js";
+import { splitDiscordText } from "./discord-message-utils.js";
 import {
   TRAINING_VERSION, COURSE_CASES, validateCommandPlan, buildReviewPrompt,
   normalizeAssessment, formatAssessment, scoreCourse, simulateCommandPlan, auditWrittenWork, deriveConsequenceEvent, guideForCommands, getSandboxBaseline,
@@ -100,39 +101,84 @@ function embedFor(session) {
 }
 
 function embedsFor(session) {
-  const main = embedFor(session);
-  if (!["task1", "task2"].includes(session.phase)) return [main];
+  // The interactive panel is deliberately a single embed. Supporting material
+  // is sent as separate messages so the combined 6,000-character embed limit
+  // cannot be exceeded by a large command guide.
+  return [embedFor(session)];
+}
+
+function trainingMaterialsFor(session) {
+  if (!session || !["task1", "task2"].includes(session.phase)) return [];
   const current = caseFor(session);
-  const embeds = [main];
-  const chunkLines = (text, max = 3400) => {
-    const chunks = []; let chunk = "";
-    for (const line of String(text || "").split("\n")) {
-      const candidate = chunk ? `${chunk}\n${line}` : line;
-      if (candidate.length > max && chunk) { chunks.push(chunk); chunk = line; }
-      else chunk = candidate;
-    }
-    if (chunk) chunks.push(chunk);
-    return chunks;
+  const materials = [];
+
+  const addLongMaterial = (title, text, color = BLUE, footer = "เอกสารประกอบหลักสูตร") => {
+    const chunks = splitDiscordText(text, 3000);
+    chunks.forEach((content, index) => materials.push(
+      new EmbedBuilder().setColor(color)
+        .setTitle(chunks.length > 1 ? `${title} (${index + 1}/${chunks.length})`.slice(0, 256) : title.slice(0, 256))
+        .setDescription(content || "—")
+        .setFooter({ text: footer.slice(0, 2048) })
+    ));
   };
+
   if (session.phase === "task1") {
     const guide = guideForCommands(current.referenceCommands, current.referenceCommands.length);
-    const guideChunks = chunkLines(guide);
-    guideChunks.forEach((content, index) => embeds.push(new EmbedBuilder()
-      .setColor(BLUE)
-      .setTitle(`คู่มือคำสั่งจริง · ${current.title} (${index + 1}/${guideChunks.length})`)
-      .setDescription(content)
-      .setFooter({ text: "ตรวจชื่อคำสั่งและตัวเลือกจาก Slash Command ของ RP-BANK · ผลทดลองไม่เปลี่ยนข้อมูลจริง" })));
-    embeds.push(new EmbedBuilder()
-      .setColor(GOLD)
-      .setTitle("ชิ้นงานสวมบทบาทที่ต้องส่งในรอบแรก")
-      .setDescription(`${current.roleplayTask}\n\n**ชิ้นงานต้องนำไปใช้ในโลก RP ได้**: ใส่ชื่อ/ตำแหน่งผู้พูดหรือผู้ลงนาม แสดงมติหรือการตัดสินใจ ตัวเลขที่อ้างจากโจทย์ ผู้รับผิดชอบ และกำหนดเวลาหรือวันรายงาน ห้ามเขียนเป็นบทความทั่วไปที่ไม่มีเหตุการณ์หรือคู่สนทนา`));
+    if (guide) addLongMaterial(
+      `คู่มือคำสั่งจริง · ${current.title}`,
+      guide,
+      BLUE,
+      "ตรวจชื่อคำสั่งและตัวเลือกจาก Slash Command ของ RP-BANK · ผลทดลองไม่เปลี่ยนข้อมูลจริง"
+    );
+    addLongMaterial(
+      "ชิ้นงานสวมบทบาทที่ต้องส่งในรอบแรก",
+      `${current.roleplayTask}
+
+**ชิ้นงานต้องนำไปใช้ในโลก RP ได้**: ใส่ชื่อ/ตำแหน่งผู้พูดหรือผู้ลงนาม แสดงมติหรือการตัดสินใจ ตัวเลขที่อ้างจากโจทย์ ผู้รับผิดชอบ และกำหนดเวลาหรือวันรายงาน ห้ามเขียนเป็นบทความทั่วไปที่ไม่มีเหตุการณ์หรือคู่สนทนา`,
+      GOLD
+    );
   } else {
-    embeds.push(new EmbedBuilder()
-      .setColor(GOLD)
-      .setTitle("ชิ้นงานสวมบทบาทตอบโต้เหตุการณ์รอบสอง")
-      .setDescription(`${current.stage2RoleplayTask}\n\n**ต้องมี**: ผู้แทนอย่างน้อย 2 ฝ่าย ข้อคัดค้านที่ระบุชัด คำตอบที่อ้างตัวเลข เงื่อนไขตกลง/ไม่ตกลง และคำสั่งหรือการดำเนินงานถัดไป`));
+    addLongMaterial(
+      "ชิ้นงานสวมบทบาทตอบโต้เหตุการณ์รอบสอง",
+      `${current.stage2RoleplayTask}
+
+**ต้องมี**: ผู้แทนอย่างน้อย 2 ฝ่าย ข้อคัดค้านที่ระบุชัด คำตอบที่อ้างตัวเลข เงื่อนไขตกลง/ไม่ตกลง และคำสั่งหรือการดำเนินงานถัดไป`,
+      GOLD
+    );
   }
-  return embeds.slice(0, 10);
+
+  return materials;
+}
+
+async function sendTrainingPanel(channel, session, { includeMaterials = true } = {}) {
+  const message = await channel.send({
+    embeds: [embedFor(session)],
+    components: componentsFor(session),
+    allowedMentions: { parse: [] },
+  });
+
+  if (includeMaterials) {
+    for (const embed of trainingMaterialsFor(session)) {
+      try {
+        await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+      } catch (error) {
+        // If an embed is rejected by Discord, preserve the full text as
+        // ordinary messages rather than failing the whole /learn command.
+        const title = embed.data?.title || "เอกสารประกอบหลักสูตร";
+        const description = embed.data?.description || "";
+        const fallbackParts = splitDiscordText(`${title}
+
+${description}`, 1800);
+        for (const content of fallbackParts) {
+          await channel.send({ content, allowedMentions: { parse: [] } }).catch(sendError => {
+            console.error("[training] ส่งเอกสารประกอบไม่สำเร็จ:", sendError?.message || sendError);
+          });
+        }
+        console.warn("[training] ส่งเอกสารประกอบเป็น Embed ไม่สำเร็จ ใช้ข้อความแยกแทน:", error?.message || error);
+      }
+    }
+  }
+  return message;
 }
 
 function componentsFor(session) {
@@ -330,7 +376,7 @@ export async function handle(i, say) {
       if (oldThread.archived) await oldThread.setArchived(false).catch(() => {});
       let oldMessage = existing.message_id ? await oldThread.messages.fetch(existing.message_id).catch(() => null) : null;
       if (!oldMessage) {
-        oldMessage = await oldThread.send({ embeds: embedsFor(existing), components: componentsFor(existing), allowedMentions: { parse: [] } });
+        oldMessage = await sendTrainingPanel(oldThread, existing, { includeMaterials: false });
         existing.message_id = oldMessage.id;
         await saveSession(existing);
       } else {
@@ -368,7 +414,7 @@ export async function handle(i, say) {
     values (?,?,?,'task1',0,0,null,null,?,?,0,0,'active',?,0,'{}',datetime('now'),datetime('now'))`, [
     session.user_id, session.guild_id, session.thread_id, session.course_type, VERSION, session.scenario_id,
   ]);
-  const message = await thread.send({ embeds: embedsFor(session), components: componentsFor(session), allowedMentions: { parse: [] } });
+  const message = await sendTrainingPanel(thread, session);
   session.message_id = message.id;
   await q("update training_sessions set message_id=? where user_id=? and guild_id=?", [message.id, session.user_id, session.guild_id]);
   const prefix = "หลักสูตรนี้เป็นทางเลือก ไม่กระทบสิทธิ์การเล่นหรือการใช้คำสั่ง";
