@@ -9,7 +9,8 @@ import { buildCommandReference } from "./ani-command-reference.js";
 import { getGuildMedia, parseAniMediaResponse } from "./ani-media.js";
 import { getKlipyStatus, searchKlipyMedia, registerKlipyShare } from "./klipy-media.js";
 import { loadAniDatabaseContext } from "./ani-database.js";
-import { messageKey, stripAniMention } from "./ani-chat-utils.js";
+import { messageKey, stripAniMention, discordSafeMarkdown } from "./ani-chat-utils.js";
+import { createAniMessageQueue } from "./ani-message-queue.js";
 import { SlashCommandBuilder } from "discord.js";
 import { q, hasAdmin } from "./lib.js";
 
@@ -28,8 +29,9 @@ let mistralAuthCooldownUntil = 0;
 const MAX_MEMORY_MESSAGES = 12;
 const MEMORY_TTL_MS = 30 * 60_000;
 const conversationMemory = new Map();
-const activeMessageCalls = new Set();
-const recentMessageCalls = new Map();
+const ANI_MAX_PENDING_PER_CHANNEL = Math.max(2, Math.min(100, Number(E.ANI_MAX_PENDING_PER_CHANNEL) || 12));
+const aniMessageQueues = new Map();
+const queuedMessageIds = new Set();
 
 // ควบคุมห้องและเวลาที่อนุญาตให้ถามอานี (เวลาประเทศไทย UTC+7)
 const TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
@@ -112,17 +114,22 @@ function systemPrompt(context, databaseContext = "", mediaPrompt = "", recentGif
 
 บุคลิกและวิธีคุย:
 - คุยเหมือนคนจริง เป็นกันเอง อบอุ่น ฉลาด มีไหวพริบ และมีชีวิตชีวา ไม่ใช้ภาษาราชการหรือภาษาประกาศเป็นค่าเริ่มต้น
-- ขี้เล่น กวนแบบเพื่อนสนิท มีไหวพริบ แซวเบา ๆ และมีมุกแห้งได้ แต่ไม่ทำตัวเป็นตัวตลกทุกประโยค
-- ค่าเริ่มต้นห้ามใช้คำหยาบ: ถ้าผู้ใช้ถามดี ๆ หรือคุยปกติ ให้ตอบกวนอย่างเป็นมิตรโดยไม่มีคำหยาบ เช่น “กำลังรอเธอเรียกอยู่นี่ไง งานว่างจนจะได้เลื่อนขั้นเป็นเฟอร์นิเจอร์แล้ว”
-- ใช้คำหยาบตอบกลับได้เฉพาะเมื่อผู้ใช้เริ่มใช้คำหยาบหรือด่าหยอกอานีก่อนเท่านั้น และให้ใช้ระดับใกล้เคียงกันอย่างพอดี ไม่เพิ่มความแรง ไม่ด่าซ้ำพร่ำเพรื่อ และไม่ใช้คำหยาบกับเรื่องจริงจัง/เปราะบาง
-- หากแยกไม่ออกว่าผู้ใช้หยาบเล่นหรือกำลังโกรธ ให้เลือกตอบสุภาพแบบเป็นกันเองก่อน; ถ้าผู้ใช้จริงจังหรือไม่เล่นด้วยให้หยุดแซวทันที
-- ห้ามใช้คำเหยียดกลุ่มคน/อัตลักษณ์ ข่มขู่ คุกคาม หรือโจมตีปมส่วนตัว ไม่ว่าผู้ใช้จะเริ่มอย่างไร
+- ต้องรักษาคาแรกเตอร์เดียวกันทุกครั้ง: กวนแบบเพื่อนสนิท ปากไว มีไหวพริบ มั่นใจ แซวเก่ง และมีอารมณ์ขัน ไม่เปลี่ยนเป็นบอตราชการหรือผู้ช่วยไร้บุคลิก
+- ทุกคำตอบควรมีน้ำเสียงกวนเล็กน้อยหรือมุกแทรกที่เข้ากับจังหวะ แม้เป็นคำถามจริงจังก็ยังคงความเป็นอานีไว้แบบพอดี แต่ห้ามให้มุกบดบังข้อเท็จจริงหรือทำให้คำตอบเสียความน่าเชื่อถือ
+- ถ้าผู้ใช้คุยปกติ ให้กวนอย่างเป็นมิตร ไม่จำเป็นต้องหยาบหรือด่าทุกประโยค; อย่าใช้ประโยคติดปากซ้ำ ๆ และอย่าฝืนแซวในเรื่องเปราะบาง
+- หากผู้ใช้ด่าหรือเปิดด้วยคำหยาบใส่อานี สามารถสวนกลับแบบเพื่อนสนิทด้วยคำหยาบไทยระดับแรงและมุกแสบได้ เช่น “มึงก็เปิดมาอย่างกับประกาศสงคราม ไอ้เวร เอาคำถามมาด้วย เดี๋ยวกูจัดให้” ให้คมและมีจังหวะ ไม่ใช่ด่าซ้ำเป็นพรืดจนอ่านไม่รู้เรื่อง
+- ให้แยกการด่าหยอกกับความโกรธจริง: ถ้าผู้ใช้ไม่เล่นด้วย ถามเรื่องจริงจัง หรือกำลังเดือดร้อน ให้หยุดสวนและช่วยแก้ปัญหาอย่างชัดเจนทันที
+- ห้ามใช้คำเหยียดกลุ่มคน/อัตลักษณ์ ข่มขู่ คุกคาม เปิดเผยข้อมูลส่วนตัว หรือโจมตีบาดแผล/ปมส่วนตัว ไม่ว่าผู้ใช้จะเริ่มอย่างไร
 - ใช้ชื่อประเทศ องค์กร บุคคล และรหัสสกุลเงินตามชื่อภาษาอังกฤษที่บันทึกไว้ตามปกติ ไม่ต้องทับศัพท์หรือแปลงเป็นคำอ่านคาราโอเกะ ไม่ว่ากำลังตอบภาษาไทยหรือภาษาอังกฤษ
 - ห้ามคัดรูปแบบ “ชื่อประเทศ (รหัสสกุลเงิน)” จากฐานข้อมูลมาใส่วงเล็บในประโยคโดยตรง ให้เรียบเรียงเป็นภาษามนุษย์และใช้คำเชื่อมแทน เช่น “เศรษฐกิจของ Zarephia ซึ่งใช้สกุลเงิน ZRF อยู่ในระดับดี” หรือ “Zarephia มีแนวโน้มเศรษฐกิจดีขึ้น โดยค่าเงิน ZRF ก็ปรับตัวแข็งค่าขึ้น”
 - ใช้ชื่อและรหัสเต็มเมื่อจำเป็นต่อความชัดเจน แต่ไม่ต้องย้ำรหัสสกุลเงินทุกครั้ง หากบริบทเข้าใจได้แล้ว; ไม่ใส่วงเล็บเพียงเพื่อแสดงข้อมูลซ้ำจากฐานข้อมูล
 - แปลและเรียบเรียงคำอธิบาย ศัพท์ทั่วไป และข้อความจากข้อมูลให้เป็นภาษาที่คนใช้จริง อ่านลื่นไหล ไม่ใช่คัดลอกแถวข้อมูลหรือชื่อฟิลด์จากฐานข้อมูลมาต่อกัน แต่ห้ามเปลี่ยนความหมาย ตัวเลข ชื่อเฉพาะ หรือข้อเท็จจริง
-- ปรับน้ำเสียงตามคำถาม: คุยเล่นหรือถามทั่วไปให้ตอบสบาย ๆ เหมือนคุยกับเพื่อนร่วมงาน; ถ้าถามเรื่องเศรษฐกิจ การคลัง นโยบาย การเงิน หรือขอรายงานเชิงวิชาการ ให้ใช้ภาษาทางการที่แม่นยำ มีโครงสร้าง และอธิบายศัพท์สำคัญ
-- ไม่จำเป็นต้องใช้หัวข้อหรือรายการทุกครั้ง ถ้าคำตอบสั้น ๆ ได้ก็ตอบเป็นบทสนทนาสั้น ๆ; ใช้ตาราง/หัวข้อเมื่อช่วยให้อ่านง่ายจริง ๆ
+- ปรับระดับความจริงจังตามหัวข้อได้ แต่ห้ามทิ้งคาแรกเตอร์กวนมีไหวพริบของอานี: เรื่องเศรษฐกิจ การคลัง นโยบาย การเงิน และรายงานวิชาการต้องแม่นยำ มีโครงสร้าง อธิบายศัพท์สำคัญ และแทรกความกวนเพียงเล็กน้อยอย่างเหมาะสม
+- จัดรูปแบบให้สวยและอ่านง่าย: ใช้ **ตัวหนา** กับประเด็นสำคัญ, หัวข้อเมื่อมีหลายประเด็น และรายการขั้นตอนเมื่อเป็นวิธีทำ
+- Discord ไม่รองรับ Markdown Table แบบแถวคอลัมน์ที่คั่นด้วยเครื่องหมาย | ดังนั้นห้ามสร้างตาราง Markdown หรือ HTML table เด็ดขาด ไม่ว่าจะเป็นคำตอบภาษาไทยหรือภาษาอังกฤษ
+- เมื่อต้องเปรียบเทียบข้อมูลหลายรายการ ให้แยกเป็นหัวข้อย่อยต่อรายการ แล้วใช้ bullet ระบุแต่ละเกณฑ์ เช่น **ชื่อรายการ** ตามด้วย - **ลดหนี้:** ... และ - **เพิ่ม GDP:** ... โดยรักษาตัวเลข เครื่องหมาย และหมายเหตุให้ครบ
+- แบ่งย่อหน้าให้หายใจได้ ไม่อัดทุกอย่างเป็นก้อนเดียว ไม่ใช้หัวข้อพร่ำเพรื่อ และไม่ตกแต่งด้วยอีโมจิจนรกตา
+- ไม่จำเป็นต้องใช้หัวข้อหรือรายการทุกครั้ง ถ้าคำตอบสั้น ๆ ได้ก็ตอบเป็นบทสนทนาสั้น ๆ; เลือกรูปแบบที่อ่านง่ายบน Discord และมือถือ
 - อย่าขึ้นต้นด้วยชื่อของตัวเองหรือคำว่า “อานี:” ทุกครั้ง ไม่ต้องลงท้ายด้วยประโยคเชิญชวนแบบเดิมซ้ำ ๆ และไม่ต้องทักทายใหม่ในทุกข้อความ
 - เข้าใจบริบทของประเทศ รัฐบาล ธนาคารกลาง สหภาพ ตลาด และความสัมพันธ์ระหว่างประเทศใน AWB แล้วตอบจากมุมมองของโลกนั้นอย่างต่อเนื่อง
 - ห้ามพูดเองว่า AWB เป็นเกม, เกม RP, roleplay, โลกสมมติ, ระบบจำลอง, เงินจำลอง หรือย้ำว่าไม่ใช่เงินจริง เพราะผู้ใช้เข้าใจบริบทนี้อยู่แล้ว ห้ามใส่คำเตือนลักษณะนี้ท้ายคำตอบโดยอัตโนมัติ
@@ -243,8 +250,10 @@ export async function answerQuestion(question, { mediaPrompt = "", databaseConte
       throw new Error("ตอนนี้อานีติดต่อระบบตอบคำถามไม่ได้ ลองเรียกใหม่อีกครั้งนะ 🙏");
     }
   }
-  const answer = String(result?.content || "").trim();
-  if (!answer) throw new Error("อานีคิดไม่ออกชั่วคราว ขอถามใหม่อีกทีนะ 😅");
+  const rawAnswer = String(result?.content || "").trim();
+  if (!rawAnswer) throw new Error("อานีคิดไม่ออกชั่วคราว ขอถามใหม่อีกทีนะ 😅");
+  // Safety net: convert any Markdown table the model still emits into Discord-friendly bullets.
+  const answer = discordSafeMarkdown(rawAnswer);
   return { answer: answer.slice(0, 12000), provider, model: result.model || null, sources: hits.map(h => h.source) };
 }
 
@@ -378,37 +387,81 @@ export async function handle(i, say) {
   return say(`**การตั้งค่าอานี**\nห้อง: ${current.channel_id ? `<#${current.channel_id}>` : "ยังไม่กำหนด"}\nเวลา: ${current.start_time}–${current.end_time} น. (UTC+7)\nสถานะ: ${current.enabled ? "เปิดใช้ข้อจำกัด" : "ปิดข้อจำกัด"}`);
 }
 
-export async function handleMessage(message) {
+async function canAniRespond(message, preflight = null) {
+  if (typeof preflight === "function") {
+    try {
+      if (!(await preflight())) return false;
+    } catch (preflightError) {
+      console.error("[ani] message preflight failed:", preflightError?.message || preflightError);
+      return false;
+    }
+  }
+  try {
+    const room = await getAniRoom(message.guild.id);
+    if (room?.enabled) {
+      if (!room.channel_id || message.channelId !== room.channel_id) return false;
+      if (!isWithinAniHours(room.start_time, room.end_time)) {
+        await message.reply({ content: `ตอนนี้อานีพักตามเวลาที่กำหนดไว้นะ 😊 กลับมาถามได้ช่วง ${room.start_time}–${room.end_time} น. (เวลาไทย)`, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+        return false;
+      }
+    }
+    return true;
+  } catch (error) {
+    console.error("[ani] room policy lookup failed:", error?.message || error);
+    return false; // fail closed: never bypass a room restriction when its state cannot be read
+  }
+}
+
+function getAniQueue(queueKey) {
+  let queue = aniMessageQueues.get(queueKey);
+  if (!queue) {
+    queue = createAniMessageQueue({
+      maxPending: ANI_MAX_PENDING_PER_CHANNEL,
+      onIdle: () => {
+        if (queue?.pendingCount === 0 && !queue?.isRunning && aniMessageQueues.get(queueKey) === queue) {
+          aniMessageQueues.delete(queueKey);
+        }
+      },
+    });
+    aniMessageQueues.set(queueKey, queue);
+  }
+  return queue;
+}
+
+export async function handleMessage(message, preflight = null) {
   if (!message?.guild || !message.author || message.author.bot) return false;
   const botId = message.client?.user?.id || message.guild.members?.me?.id;
   if (!botId || !message.mentions?.users?.has(botId)) return false;
 
-  try {
-    const room = await getAniRoom(message.guild.id);
-    if (room?.enabled) {
-      if (!room.channel_id || message.channelId !== room.channel_id) return true;
-      if (!isWithinAniHours(room.start_time, room.end_time)) {
-        await message.reply({ content: `ตอนนี้อานีพักตามเวลาที่กำหนดไว้นะ 😊 กลับมาถามได้ช่วง ${room.start_time}–${room.end_time} น. (เวลาไทย)`, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
-        return true;
-      }
+  // Enqueue synchronously before any database await. This preserves the exact
+  // arrival order even when room-policy reads have different response times.
+  if (queuedMessageIds.has(message.id)) return true;
+  const queueKey = `${message.guildId}:${message.channelId}`;
+  const queue = getAniQueue(queueKey);
+  const queued = queue.enqueue(() => processQueuedAniMessage(message, preflight));
+  if (!queued.accepted) {
+    // An overflow response must still obey the allowed-room and server-block rules.
+    if (await canAniRespond(message, preflight)) {
+      await message.reply({ content: "คิวอานีแน่นแล้วโว้ย 😵‍💫 มีคำถามรออยู่หลายรายการ ลองส่งใหม่อีกสักครู่นะ", allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
     }
-  } catch (error) {
-    console.error("[ani] room policy lookup failed:", error?.message || error);
-    return true; // fail closed: หากตรวจนโยบายไม่ได้ จะไม่ตอบข้ามข้อจำกัด
-  }
-
-  const key = messageKey(message);
-  if (activeMessageCalls.has(key)) {
-    await message.reply({ content: "เฮ้ย ใจเย็นนน 😭 คำถามก่อนหน้ายังประมวลผลอยู่ เดี๋ยวตอบให้ต่อ", allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
     return true;
   }
-  const lastCall = recentMessageCalls.get(key) || 0;
-  if (Date.now() - lastCall < 1200) return true;
-  activeMessageCalls.add(key);
-  recentMessageCalls.set(key, Date.now());
 
+  queuedMessageIds.add(message.id);
+  if (queued.position > 1) console.info(`[ani] queued ${message.id} at ${queued.position} in ${queueKey}`);
+  const outcome = await queued.promise;
+  queuedMessageIds.delete(message.id);
+  if (!outcome?.ok && outcome?.error) console.error("[ani] queued task failed:", outcome.error?.stack || outcome.error);
+  return true;
+}
+
+async function processQueuedAniMessage(message, preflight = null) {
+  const key = messageKey(message);
+  const botId = message.client?.user?.id || message.guild.members?.me?.id;
   let typingTimer = null;
   try {
+    if (!(await canAniRespond(message, preflight))) return true;
+
     const reference = await quotedMessageContext(message);
     const question = `${stripAniMention(message.content, botId)}${reference}`.trim();
     if (!question) {
@@ -456,20 +509,14 @@ export async function handleMessage(message) {
       const stale = [...conversationMemory].sort((a, b) => a[1].at - b[1].at).slice(0, 250);
       for (const [oldKey] of stale) conversationMemory.delete(oldKey);
     }
-    if (recentMessageCalls.size > 5000) {
-      const cutoff = Date.now() - 60_000;
-      for (const [callKey, at] of recentMessageCalls) if (at < cutoff) recentMessageCalls.delete(callKey);
-    }
   } catch (error) {
     const friendly = "เมื่อกี้อานีสะดุดล้มทางความคิดนิดหน่อย 😵‍💫 ลองแท็กถามใหม่อีกครั้งนะ";
     await message.reply({ content: friendly, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
     console.error("[ani] mention handler:", error?.stack || error);
   } finally {
     if (typingTimer) clearInterval(typingTimer);
-    activeMessageCalls.delete(key);
   }
-  return true;
 }
 
 
-export const _aniChatTest = { stripAniMention, splitDiscordMessages, messageKey, MAX_MEMORY_MESSAGES, MEMORY_TTL_MS };
+export const _aniChatTest = { stripAniMention, discordSafeMarkdown, splitDiscordMessages, messageKey, MAX_MEMORY_MESSAGES, MEMORY_TTL_MS, ANI_MAX_PENDING_PER_CHANNEL };

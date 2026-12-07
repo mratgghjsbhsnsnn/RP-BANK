@@ -35,3 +35,12 @@ export function splitDiscordText(value, maxLength = 1800) {
   pushCurrent();
   return chunks;
 }
+
+/** Split an embed list across messages to keep aggregate embed payloads small. */
+export function splitDiscordEmbeds(embeds, maxEmbedsPerMessage = 1) {
+  const list = Array.isArray(embeds) ? embeds.filter(Boolean) : [];
+  const size = Math.max(1, Math.min(10, Math.floor(Number(maxEmbedsPerMessage) || 1)));
+  const pages = [];
+  for (let index = 0; index < list.length; index += size) pages.push(list.slice(index, index + size));
+  return pages;
+}

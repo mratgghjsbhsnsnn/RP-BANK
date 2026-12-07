@@ -50,6 +50,7 @@ import { isRegisteredSubcommand, commandHandlerOutcome, findUnroutedCommands } f
 import { externalSupport, exceptionalMoveAllowed } from "./rp-analysis.js";
 import { REGION, d1Report, liteMode, loadAiModels, d1ConfigProblems } from "./lib.js";
 import { makeD1Error } from "./d1-utils.js";
+import { splitDiscordEmbeds } from "./discord-message-utils.js";
 import { RULES } from "./rules.js";
 import { localizeCommandJSON } from "./command-locales.js";
 import { ADMIN_ONLY_COMMANDS, applyCommandVisibility } from "./command-visibility.js";
@@ -1219,7 +1220,25 @@ async function onCommand(i) {
       .map(match => match[1])
       .filter(id => id !== i.guild?.id && Boolean(i.guild?.roles?.cache?.has(id))))];
     payload.allowedMentions = { parse: [], roles: roleIds, repliedUser: false };
-    lastReplyPromise = i.editReply(payload);
+
+    // Discord จำกัดทั้งจำนวน Embed และจำนวนตัวอักษรรวมต่อข้อความ; รายงานคลัง
+    // มีหลายส่วนและอาจเกิน payload limit หากยัดทั้งหมดลง editReply ครั้งเดียว
+    // จึงส่ง Embed แรกเป็นคำตอบหลัก แล้วทยอยส่งส่วนที่เหลือเป็น follow-up ทีละ Embed
+    const embedPages = splitDiscordEmbeds(payload.embeds, 1);
+    if (embedPages.length > 1) {
+      const firstPayload = { ...payload, embeds: embedPages[0] };
+      lastReplyPromise = (async () => {
+        const first = await i.editReply(firstPayload);
+        for (const page of embedPages.slice(1)) {
+          const followPayload = { embeds: page, allowedMentions: payload.allowedMentions };
+          if (i.ephemeral) followPayload.flags = MessageFlags.Ephemeral;
+          await i.followUp(followPayload);
+        }
+        return first;
+      })();
+    } else {
+      lastReplyPromise = i.editReply(payload);
+    }
     return lastReplyPromise;
   };
   try {
@@ -1830,16 +1849,23 @@ async function isTracked(id) {
 }
 bot.on(Events.MessageCreate, async m => {
   if (!databaseReady || m.guildId !== E.GUILD_ID || m.author.id === bot.user.id) return;
+  // Enqueue an Ani mention before the asynchronous access-policy lookup. The
+  // preflight itself runs inside Ani's FIFO worker, so event arrival order is kept.
+  if (m.mentions?.users?.has(bot.user.id)) {
+    await ani.handleMessage(m, async () => {
+      const policy = await serverAccess.getGuildPolicy(m.guildId);
+      if (policy.blocked || policy.error) return false;
+      ra.onMessage(m);
+      if (m.author.bot && E.READ_BOTS !== "true") return false;
+      return true;
+    });
+    return; // คำถามกับอานีไม่ถูกนำไปปนกับข้อความสำหรับวิเคราะห์เศรษฐกิจ
+  }
   try {
     const policy = await serverAccess.getGuildPolicy(m.guildId);
     if (policy.blocked || policy.error) return;
     ra.onMessage(m);                                                    // ระหว่างล็อกการพิมพ์: ใส่ยศ NoText ให้ผู้ที่ยังไม่มีทันที (ทุกห้อง)
     if (m.author.bot && E.READ_BOTS !== "true") return;
-    // อานีรับข้อความเมื่อสมาชิก @mention โดยตรง ไม่จำกัดเฉพาะห้องที่เปิดติดตามสถานการณ์
-    if (m.mentions?.users?.has(bot.user.id)) {
-      await ani.handleMessage(m);
-      return; // คำถามกับอานีไม่ถูกนำไปปนกับข้อความสำหรับวิเคราะห์เศรษฐกิจ
-    }
     const text = m.cleanContent?.trim();
     if (!text || !isWatched(m)) return;
     const th = m.channel.isThread();
