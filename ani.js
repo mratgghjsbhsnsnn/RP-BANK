@@ -2,8 +2,8 @@
 // Mistral เป็นผู้ให้บริการหลักของการสนทนา; fallback ใช้ provider สำรองเท่านั้น
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { readFile } from "node:fs/promises";
 import { isAnalysisMechanismQuestion, splitChunks, searchKnowledge } from "./ani-knowledge.js";
+import { loadKnowledgeCorpus } from "./ani-knowledge-loader.js";
 import { mistralChatCompletion } from "./ani-mistral.js";
 import { buildCommandReference } from "./ani-command-reference.js";
 import { getGuildMedia, parseAniMediaResponse } from "./ani-media.js";
@@ -17,11 +17,13 @@ import { q, hasAdmin } from "./lib.js";
 const E = process.env;
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const KB_DIR = path.join(ROOT, "knowledge");
-const MANIFEST = path.join(KB_DIR, "manifest.json");
 const MAX_DOC_BYTES = Math.max(64_000, Math.min(8_000_000, Number(E.ANI_KB_MAX_DOC_BYTES) || 4_000_000));
 const MAX_TOTAL_BYTES = Math.max(MAX_DOC_BYTES, Math.min(32_000_000, Number(E.ANI_KB_MAX_TOTAL_BYTES) || 20_000_000));
 const MAX_CHUNKS = Math.max(100, Math.min(100_000, Number(E.ANI_KB_MAX_CHUNKS) || 30_000));
 const TOP_K = Math.max(3, Math.min(10, Number(E.ANI_KB_TOP_K) || 7));
+const KB_CACHE_MS = Math.max(5_000, Math.min(900_000, Number(E.ANI_KB_CACHE_MS) || 30_000));
+const MAX_KB_FILES = Math.max(1, Math.min(5_000, Number(E.ANI_KB_MAX_FILES) || 1_000));
+const MAX_KB_DEPTH = Math.max(0, Math.min(16, Number(E.ANI_KB_MAX_DEPTH ?? 8)));
 const MISTRAL_MODEL = String(E.MISTRAL_MODEL || "mistral-large-latest").trim();
 const MISTRAL_TIMEOUT_MS = Math.max(5000, Math.min(60000, Number(E.ANI_MISTRAL_TIMEOUT_MS) || 40000));
 const MISTRAL_AUTH_COOLDOWN_MS = Math.max(5 * 60_000, Math.min(24 * 60 * 60_000, Number(E.ANI_MISTRAL_AUTH_COOLDOWN_MS) || 60 * 60_000));
@@ -82,29 +84,21 @@ export function setCommandReference(commandDefinitions) {
   console.log(`[ani] command reference พร้อมใช้ ${commandReferenceChunks.length} chunks`);
 }
 async function loadKnowledge({ force = false } = {}) {
-  if (!force && kbCache.at && Date.now() - kbCache.at < 5 * 60_000) return kbCache;
-  let manifest;
-  try { manifest = JSON.parse(await readFile(MANIFEST, "utf8")); }
-  catch (e) { kbCache = { at: Date.now(), chunks: [], files: [], bytes: 0, error: `อ่าน knowledge/manifest.json ไม่ได้: ${e.message}` }; return kbCache; }
-  const files = Array.isArray(manifest.files) ? manifest.files : [];
-  const chunks = [], loaded = [];
-  let bytes = 0;
-  for (const entry of files) {
-    const name = typeof entry === "string" ? entry : entry?.file;
-    if (typeof name !== "string" || !/^[\wก-๙.-]+\.md$/u.test(name) || name.includes("..")) continue;
-    try {
-      const filePath = path.join(KB_DIR, name);
-      const content = await readFile(filePath);
-      if (!content.length || content.length > MAX_DOC_BYTES || bytes + content.length > MAX_TOTAL_BYTES) continue;
-      bytes += content.length;
-      const docName = typeof entry === "object" && entry.title ? String(entry.title).slice(0, 120) : name;
-      chunks.push(...splitChunks(content.toString("utf8"), docName));
-      loaded.push({ name, bytes: content.length });
-      if (chunks.length >= MAX_CHUNKS) break;
-    } catch (e) { console.warn(`[ani] อ่าน knowledge ${name} ไม่สำเร็จ: ${e.message}`); }
-  }
-  kbCache = { at: Date.now(), chunks: chunks.slice(0, MAX_CHUNKS), files: loaded, bytes, error: null };
-  console.log(`[ani] knowledge พร้อมใช้ ${loaded.length} ไฟล์ · ${kbCache.chunks.length} chunks · ${(bytes / 1024).toFixed(1)} KiB`);
+  if (!force && kbCache.at && Date.now() - kbCache.at < KB_CACHE_MS) return kbCache;
+  const result = await loadKnowledgeCorpus({
+    dir: KB_DIR,
+    splitChunks,
+    maxDocBytes: MAX_DOC_BYTES,
+    maxTotalBytes: MAX_TOTAL_BYTES,
+    maxChunks: MAX_CHUNKS,
+    maxFiles: MAX_KB_FILES,
+    maxDepth: MAX_KB_DEPTH,
+  });
+  kbCache = { at: Date.now(), ...result };
+  if (result.error) console.warn(`[ani] ${result.error}; ใช้ไฟล์ที่ค้นพบใน knowledge/ ต่อได้`);
+  for (const error of result.scanErrors || []) console.warn(`[ani] สแกน knowledge ไม่สำเร็จ: ${error}`);
+  for (const item of result.skipped || []) console.warn(`[ani] ข้าม knowledge ${item.name}: ${item.reason}`);
+  console.log(`[ani] knowledge พร้อมใช้ ${result.files.length}/${result.discovered} ไฟล์ · ${result.chunks.length} chunks · ${(result.bytes / 1024).toFixed(1)} KiB`);
   return kbCache;
 }
 

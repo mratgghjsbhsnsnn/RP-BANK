@@ -46,19 +46,32 @@ export function splitChunks(text, source) {
   const lines = String(text || "").replace(/\r/g, "").split("\n");
   const chunks = [];
   let heading = source, buffer = "";
+  const maxLength = 1450;
   const flush = () => {
     const body = buffer.trim();
     if (body) chunks.push({ source, heading, text: `${heading}\n${body}` });
     buffer = "";
   };
+  const appendLine = line => {
+    let remaining = String(line);
+    while (remaining.length) {
+      const separator = buffer ? "\n" : "";
+      const capacity = maxLength - buffer.length - separator.length;
+      if (capacity <= 0) { flush(); continue; }
+      const part = remaining.slice(0, capacity);
+      buffer = buffer ? `${buffer}\n${part}` : part;
+      remaining = remaining.slice(part.length);
+      if (remaining.length) flush();
+    }
+    // Preserve intentional blank lines without creating empty chunks.
+    if (!line && buffer && buffer.length < maxLength - 1) buffer += "\n";
+  };
   for (const line of lines) {
     const h = /^#{1,4}\s+(.+)$/.exec(line.trim());
     if (h) { flush(); heading = `${source} · ${h[1].trim()}`; continue; }
-    const next = buffer ? `${buffer}\n${line}` : line;
-    if (next.length > 1450) {
-      flush();
-      buffer = line.length > 1450 ? line.slice(0, 1450) : line;
-    } else buffer = next;
+    const nextLength = buffer.length + (buffer ? 1 : 0) + line.length;
+    if (nextLength > maxLength && buffer) flush();
+    appendLine(line);
   }
   flush();
   return chunks;
