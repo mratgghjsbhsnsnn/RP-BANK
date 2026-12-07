@@ -21,6 +21,26 @@
     {
       "file": "COMMAND-PERMISSIONS.md",
       "title": "คู่มือสิทธิ์คำสั่ง Discord"
+    },
+    {
+      "file": "ANI-MACROECONOMICS.md",
+      "title": "เศรษฐศาสตร์มหภาคและการอ่านภาวะเศรษฐกิจประเทศ"
+    },
+    {
+      "file": "ANI-FISCAL-AND-DEBT.md",
+      "title": "การคลังภาครัฐ งบประมาณ และความยั่งยืนของหนี้"
+    },
+    {
+      "file": "ANI-MONETARY-AND-BANKING.md",
+      "title": "นโยบายการเงิน ธนาคารกลาง และเสถียรภาพระบบธนาคาร"
+    },
+    {
+      "file": "ANI-TRADE-AND-DEVELOPMENT.md",
+      "title": "การค้าระหว่างประเทศ การผลิต และการพัฒนาเศรษฐกิจ"
+    },
+    {
+      "file": "ANI-GOVERNANCE-AND-UNIONS.md",
+      "title": "ธรรมาภิบาลประเทศ สหภาพ และการบริหารความร่วมมือ"
     }
   ]
 }
