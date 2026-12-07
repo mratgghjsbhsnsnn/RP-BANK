@@ -6,6 +6,7 @@
 //  3) ไม่เรียก AI เลย — สูตรคำนวณล้วนในโค้ด (ไฟล์นี้ไม่ import ตัวเรียก AI และไม่มีการเรียกเครือข่าย) จึงไม่กินเครดิตเอไอ
 //  4) เชื่อมกับระบบอื่น — ผลเศรษฐกิจพื้นฐานค่อยๆ ขยับค่าเงินเป็นเฟส · เหตุการณ์ที่ยอมรับแล้วเป็นช็อกการเติบโต · แรงกดดันตกค้างฉุดเศรษฐกิจและความมั่นคง · ค่าเงินที่อ่อนทำให้เงินเฟ้อนำเข้า
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder } from "discord.js";
+import { randomUUID } from "node:crypto";
 import { q, qBatch, sq, getMeta, setMeta, dm, COL, foot, sgn, clamp, ADMIN, lineURL, sleep, today, ctx, hasAdmin } from "./lib.js";
 import { RULES } from "./rules.js";
 import * as phases from "./phases.js";
@@ -16,6 +17,7 @@ import { pairBlock, isSigned, gateText } from "./contract.js";
 import { calculateInterestFlows, moneySupplyAfter, reservesAfterFlows, tickCycleComplete, quarterLedgerEntries } from "./economy-accounting.js";
 import { weightedFiscalBenchmarks } from "./fiscal-benchmarks.js";
 import { fiscalQuarterPlan } from "./fiscal-model.js";
+import { recordEconomicNetworkEvent, economicNetworkEventSql, sweepEconomicNetworkEvents } from "./economic-network.js";
 
 const EC = RULES.economy;
 const eph = { flags: 64 };
@@ -268,6 +270,7 @@ export async function tick({ force = false } = {}) {
   ticking = true;
   try {
     if (!(await economyOn())) return { skipped: "off" };
+    await sweepEconomicNetworkEvents().catch(error => console.error("[economic-network] scheduled sweep:", error?.message || error));
     const day = slotNow(); // ไตรมาสอนิจิน 12 ชั่วโมงจริง
     const total = { n: 0, moved: 0, failed: [], caughtUp: 0 };
     // ย้อนทำไตรมาสที่ตกหล่น (เช่น บอตหรือฐานข้อมูลล่ม) ตามลำดับก่อนไตรมาสปัจจุบัน ไม่เช่นนั้นภาษีและรายจ่ายช่วงนั้นหายไปถาวร
@@ -464,11 +467,34 @@ async function notifyAndReport(results, day) {
 // ช็อกจากเหตุการณ์ที่ยอมรับแล้ว: ผลต่อค่าเงิน x% ≈ ช็อกการเติบโต 0.4x จุดร้อยละต่อปี ค่อยๆ จางลงวันละ 25%
 export async function shock(code, impactPct, kind = "event") {
   try {
+    code = String(code || "").trim().toUpperCase();
     if (!hasProfile(code)) await loadProfiled();
     if (!hasProfile(code)) return false;
     const v = clamp(Number(impactPct) * 0.4, -6, 6);
-    await q("update economies set shock=max(-8,min(8,shock+?)) where code=?", [v, code]);
-    await q("insert into econ_log (code,kind,amount,detail) values (?,?,?,?)", [code, "shock", v, kind]);
+    const [eco] = await q("select gdp from economies where code=?", [code]);
+    const gdp = Math.max(1, Number(eco?.gdp) || 1);
+    const kindText = String(kind || "event").toLowerCase();
+    const eventType = /sanction|embargo|blockade/.test(kindText) ? "sanction"
+      : /aid|relief|assistance/.test(kindText) && v > 0 ? "aid"
+      : v < 0 ? "crisis" : "economic_policy";
+    const amountUsd = gdp * clamp(Math.abs(v) / 100, 0, 0.15);
+    const category = /market|bubble|bank|finance|currency|debt/.test(kindText) ? "finance"
+      : /energy|fuel|power/.test(kindText) ? "energy"
+      : /agri|farm|food/.test(kindText) ? "agriculture"
+      : /industry|factory|production/.test(kindText) ? "industry"
+      : /infra|road|rail|port|transport/.test(kindText) ? "infrastructure"
+      : /health|hospital|medical/.test(kindText) ? "health"
+      : /education|school|university|research/.test(kindText) ? "education"
+      : /trade|export|import/.test(kindText) ? "trade" : "other";
+    const event = { ref: `shock:${code}:${randomUUID()}`, originCode: code, eventType, category,
+      amountUsd, polarity: Math.sign(v) || 1, details: `เหตุการณ์เศรษฐกิจ ${String(kind || "event").slice(0, 120)} · shock ${v.toFixed(3)}` };
+    await qBatch([
+      `update economies set shock=max(-8,min(8,shock+${num(v)})) where code=${sq(code)};`,
+      `insert into econ_log (code,kind,amount,detail) values (${sq(code)},'shock',${num(v)},${sq(String(kind || "event").slice(0, 240))});`,
+      economicNetworkEventSql(event),
+    ]);
+    try { await recordEconomicNetworkEvent(event); }
+    catch (error) { console.error(`[economic-network] shock ${code}:`, error?.message || error); }
     return true;
   } catch (e) { console.error("economy.shock:", e.message); return false; }
 }
@@ -784,7 +810,15 @@ export async function applyTradeFlow(sellerCode, buyerCode, totalUsd, opts = {})
     `insert into treasury_ledger (code,kind,amount,signed,balance_after,category,purpose,by_id,source,ref,circulation)
       select ${sq(buyerCode)},'customs_income',${num(tariff)},${num(tariff)},${num(buyerTreasury + tariff)},'customs',${sq(`ศุลกากรนำเข้าจาก ${sellerCode} · มูลค่าการค้า ${usd(totalUsd)}`)},'SYSTEM','commerce',${sq(ref)},${num(-tariff)}
       where not exists (select 1 from treasury_ledger where ref=${sq(ref)});`,
+    economicNetworkEventSql({ ref: `network:${ref}`, originCode: sellerCode, counterpartyCode: buyerCode,
+      eventType: "trade", category: "trade", amountUsd: totalUsd, polarity: 1,
+      details: `การค้าระหว่างประเทศ ${sellerCode} → ${buyerCode}` }),
   ]);
+  try {
+    await recordEconomicNetworkEvent({ ref: `network:${ref}`, originCode: sellerCode, counterpartyCode: buyerCode,
+      eventType: "trade", category: "trade", amountUsd: totalUsd, polarity: 1,
+      details: `การค้าระหว่างประเทศ ${sellerCode} → ${buyerCode}` });
+  } catch (error) { console.error("[economic-network] trade event:", error?.message || error); }
   return { ok: true, total: totalUsd, tariff, fee, sellerNet, reserveAdd: totalUsd * reserveShare / 100, tariffPct, feePct };
 }
 
@@ -901,8 +935,16 @@ export async function onButton(i, act, kind, id) {           // ec:ln:y|n:<loanI
   const nb = { ...be };
   if (ln.purpose === "budget") nb.cash += ln.amount; else if (ln.purpose === "invest") nb.invest_pool += ln.amount; else if (ln.purpose === "recovery") nb.shock = Math.min(4, be.shock + ln.amount / be.gdp * 50); else nb.reserves += ln.amount;
   st.push(`update economies set cash=${num(nb.cash)},invest_pool=${num(nb.invest_pool)},shock=${num(nb.shock)},reserves=${num(nb.reserves)} where code=${sq(ln.borrower)};`,
-    logSQL(ln.borrower, "borrow", ln.amount, `country:${ln.lender}/${ln.purpose}`), logSQL(ln.lender, "lend", ln.amount, `to:${ln.borrower}`));
-  await q(st.join("\n"));
+    logSQL(ln.borrower, "borrow", ln.amount, `country:${ln.lender}/${ln.purpose}`), logSQL(ln.lender, "lend", ln.amount, `to:${ln.borrower}`),
+    economicNetworkEventSql({ ref: `network:loan:${ln.id}`, originCode: ln.lender, counterpartyCode: ln.borrower,
+      eventType: "cross_border_credit", category: "finance", amountUsd: Number(ln.amount) || 0, polarity: 1,
+      details: `สินเชื่อข้ามประเทศ ${ln.lender} → ${ln.borrower}: ${ln.purpose || "ไม่ระบุ"}` }));
+  await qBatch(st);
+  try {
+    await recordEconomicNetworkEvent({ ref: `network:loan:${ln.id}`, originCode: ln.lender, counterpartyCode: ln.borrower,
+      eventType: "cross_border_credit", category: "finance", amountUsd: Number(ln.amount) || 0, polarity: 1,
+      details: `สินเชื่อข้ามประเทศ ${ln.lender} → ${ln.borrower}: ${ln.purpose || "ไม่ระบุ"}` });
+  } catch (error) { console.error("[economic-network] loan event:", error?.message || error); }
   const [b] = await q("select owner_id from currencies where code=?", [ln.borrower]);
   if (b?.owner_id) dm(b.owner_id, { content: `${ln.lender} ยอมรับให้กู้ ${usd(ln.amount)} ดอกเบี้ย ${f1(ln.rate)}%/ปี · เงินเข้าตามวัตถุประสงค์: ${PURPOSE_TH[ln.purpose]}` }).catch(() => {});
   await feed.post("economy", { embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`ข้อตกลงเงินกู้ระหว่างประเทศ`).setDescription(`**${ln.lender}** ให้ **${ln.borrower}** กู้ ${usd(ln.amount)} ดอกเบี้ย ${f1(ln.rate)}%/ปี`).setFooter(foot()).setTimestamp()] }).catch(() => {});

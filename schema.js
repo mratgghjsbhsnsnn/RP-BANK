@@ -100,6 +100,24 @@ export const SCHEMA = [
    );`,
   `create unique index if not exists ix_utl_ref on union_treasury_ledger(ref) where ref is not null;`,
   `create index if not exists ix_utl_union on union_treasury_ledger(union_code,id);`,
+  `create table if not exists union_treasury_investments (
+     id integer primary key autoincrement,
+     union_code text not null,
+     source_ref text not null,
+     principal real not null,
+     immediate_return real not null default 0,
+     quarterly_return real not null default 0,
+     quarters_total integer not null default 0,
+     quarters_paid integer not null default 0,
+     next_due_at text,
+     status text not null default 'active',
+     purpose text,
+     by_id text,
+     created_at text default (datetime('now')),
+     updated_at text default (datetime('now')),
+     unique(source_ref)
+   );`,
+  `create index if not exists ix_utinv_due on union_treasury_investments(status,next_due_at);`,
   `create table if not exists union_treasury_fee_runs (
      id integer primary key autoincrement,
      union_code text not null,
@@ -139,6 +157,21 @@ export const SCHEMA = [
      status text default 'open'            -- open | passed | failed | lapsed
    );`,
   `create index if not exists ix_up_union on union_proposals(union_code, id);`,
+  `create table if not exists union_economic_ledger (
+     id integer primary key autoincrement,
+     proposal_id integer not null,
+     union_code text not null,
+     member_code text not null,
+     gdp_before real not null,
+     gdp_after real not null,
+     gdp_pct real not null default 0,
+     growth_before real not null,
+     growth_after real not null,
+     reason text,
+     created_at text default (datetime('now')),
+     unique(proposal_id,member_code)
+   );`,
+  `create index if not exists ix_uel_union on union_economic_ledger(union_code,id);`,
   // ทองคำ: ส่วนต่างราคาท้องถิ่น (premium) ของแต่ละสกุลเงินที่ระบบสุ่ม
   `create table if not exists gold_state (
      code text primary key,
@@ -572,12 +605,77 @@ export const SCHEMA = [
      channel_id text, message_id text, msg_url text,
      amount real not null, category text, summary text, is_debt integer not null default 0,
      status text not null default 'pending',   -- pending (ระหว่างประมวลผล) | confirmed | failed | expired (คำขอรุ่นเก่า)
+     investment_json text,
+     investment_registered integer not null default 0,
      prompt_channel_id text, prompt_message_id text,
      expires_at text, decided_at text, result text,
      created_at text default (datetime('now'))
    );`,
   `create unique index if not exists ix_tp_ref on treasury_pending(ref);`,
   `create index if not exists ix_tp_status on treasury_pending(status, expires_at);`,
+  `create table if not exists treasury_investments (
+     id integer primary key autoincrement,
+     code text not null,
+     source_ref text not null,
+     principal real not null,
+     immediate_return real not null default 0,
+     quarterly_return real not null default 0,
+     quarters_total integer not null default 0,
+     quarters_paid integer not null default 0,
+     next_due_at text,
+     status text not null default 'active',
+     purpose text,
+     by_id text,
+     created_at text default (datetime('now')),
+     updated_at text default (datetime('now')),
+     unique(source_ref)
+   );`,
+  `create index if not exists ix_tinv_due on treasury_investments(status,next_due_at);`,
+  `create table if not exists union_rp_impacts (
+     id integer primary key autoincrement,
+     ref text not null unique,
+     union_code text not null,
+     amount real not null,
+     category text,
+     purpose text,
+     status text not null default 'pending',
+     applied_at text,
+     investment_json text,
+     investment_registered integer not null default 0,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_urpi_status on union_rp_impacts(status,id);`,
+  `create table if not exists union_rp_pending (
+     id integer primary key autoincrement,
+     ref text not null,
+     union_code text not null,
+     member_code text,
+     user_id text not null,
+     amount real not null,
+     category text,
+     purpose text,
+     channel_id text,
+     message_id text not null,
+     msg_url text,
+     status text not null default 'pending',
+     investment_json text,
+     approved_by text,
+     ledger_id integer,
+     created_at text default (datetime('now')),
+     decided_at text
+   );`,
+  `create unique index if not exists ix_urp_ref on union_rp_pending(ref);`,
+  `create index if not exists ix_urp_status on union_rp_pending(union_code,status,id);`,
+  `create table if not exists fiscal_review_log (
+     id integer primary key autoincrement,
+     code text not null,
+     source_json text not null,
+     adjusted_json text not null,
+     reasons text,
+     reviewer text,
+     created_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_frl_code on fiscal_review_log(code,id);`,
   `create table if not exists bubble_contagion_log (
      event_id integer not null, origin_code text not null, target_code text not null,
      created_at text default (datetime('now')), primary key(event_id,target_code)
@@ -691,6 +789,49 @@ export const SCHEMA = [
      code text not null, kind text not null, amount real, detail text, created_at text default (datetime('now'))
    );`,
   `create index if not exists ix_elog_code on econ_log(code, kind, created_at);`,
+  // เครือข่ายเศรษฐกิจหลายชั้น: ประเทศ/สหภาพ/ความสัมพันธ์/เหตุการณ์/ผลส่งผ่าน (รหัสทั้งหมด dynamic)
+  `create table if not exists economic_network_edges (
+     id integer primary key autoincrement,
+     from_node text not null, to_node text not null,
+     relation text not null, weight real not null default 0.1,
+     source_ref text not null,
+     expires_at text,
+     active integer not null default 1,
+     updated_at text default (datetime('now')),
+     unique(from_node,to_node,relation,source_ref)
+   );`,
+  `create index if not exists ix_ene_from on economic_network_edges(from_node,active);`,
+  `create index if not exists ix_ene_to on economic_network_edges(to_node,active);`,
+  `create table if not exists economic_network_events (
+     ref text primary key,
+     origin_node text not null,
+     counterparty_node text,
+     event_type text not null,
+     category text,
+     amount_usd real not null default 0,
+     polarity real not null default 1,
+     skip_codes_json text,
+     details text,
+     status text not null default 'pending',
+     result_json text,
+     created_at text default (datetime('now')),
+     processed_at text
+   );`,
+  `create index if not exists ix_enev_status on economic_network_events(status,created_at);`,
+  `create table if not exists economic_network_effects (
+     id integer primary key autoincrement,
+     ref text not null,
+     target_code text not null,
+     depth integer not null default 1,
+     weight real not null default 0,
+     exposure_usd real not null default 0,
+     shock_delta real not null default 0,
+     detail text,
+     status text not null default 'pending',
+     applied_at text,
+     unique(ref,target_code)
+   );`,
+  `create index if not exists ix_enee_status on economic_network_effects(ref,status);`,
   // ===== v3.4.0 บัญชีเว็บ =====
   `create table if not exists site_pages (slug text primary key, title text not null, body text not null, hash text, updated_at text default (datetime('now')));`,
   `create table if not exists web_accounts (user_id text primary key, salt text not null, pw_hash text not null, is_admin integer default 0, disabled integer default 0, created_at text default (datetime('now')), last_login text);`,
@@ -788,6 +929,11 @@ export const SCHEMA = [
 const ALTERS = [
   "alter table union_treasury_sources add column updated_at text",
   "alter table union_treasury_sources add column updated_by text",
+  "alter table treasury_pending add column investment_json text",
+  "alter table treasury_pending add column investment_registered integer not null default 0",
+  "alter table union_rp_pending add column investment_json text",
+  "alter table union_rp_impacts add column investment_json text",
+  "alter table union_rp_impacts add column investment_registered integer not null default 0",
   "alter table currencies add column initial_rate real", // มูลค่าเริ่มต้น ณ วันที่สร้างสกุลเงิน ใช้เป็นพื้นขั้นต่ำถาวร
   "alter table econ_ext add column note_p1 text",
   "alter table econ_ext add column note_p2 text",
@@ -1214,6 +1360,8 @@ export async function ensureSchema() {
   ]);
 
   await ensureAlterColumns();
+  // สร้างดัชนีนี้หลัง migration เพราะฐานข้อมูลเก่าอาจยังไม่มี investment_registered
+  await q("create index if not exists ix_urpi_investment on union_rp_impacts(investment_registered,id)");
   // ดีลที่เป็น signed/executed อยู่ก่อนแยกคอลัมน์ถือว่าคู่สัญญาเซ็นครบแล้วตามสถานะเดิม
   // ไม่ backfill สถานะ agreed เพราะ buyer_ok/seller_ok ในสถานะนั้นหมายถึงการยอมรับราคา ไม่ใช่ลายเซ็น
   await q("update trade_deals set buyer_signed=1,seller_signed=1 where status in ('signed','executed') and (coalesce(buyer_signed,0)=0 or coalesce(seller_signed,0)=0)");

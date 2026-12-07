@@ -1,5 +1,6 @@
 // Population-weighted fiscal benchmarks use submitted annual totals where available
 // and each country's RP economy model when figures have not been supplied.
+import { reconcileFiscalInputs } from "./fiscal-reality.js";
 const nonNegative = value => Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
 const hasReported = value => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)) && Number(value) >= 0;
 const TAX_PARTS = ["tax_personal_year", "tax_corp_year", "tax_vat_year", "tax_property_year"];
@@ -25,7 +26,8 @@ export function weightedFiscalBenchmarks(rows = []) {
   let spendReported = 0;
   let countries = 0;
 
-  for (const row of rows) {
+  for (const sourceRow of rows) {
+    const row = reconcileFiscalInputs(sourceRow, sourceRow).values;
     const pop = nonNegative(row.pop);
     const gdp = nonNegative(row.gdp);
     const taxRate = nonNegative(row.tax);

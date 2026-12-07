@@ -4,7 +4,7 @@
 //  - ส่งแบบกรอกให้เจ้าของสกุลเงินที่ยังไม่กรอกซ้ำเป็นระยะ และผู้ดูแลสั่งส่งใหม่ทันทีได้ (/treasury remind)
 //  ตัวเลขรายปีที่ผู้เล่นรายงานเป็นฐานกระแสเงินสดจริงรายไตรมาส; ข้อมูลที่ขาดใช้ค่าเฉลี่ยต่อประชากรและโมเดล GDP สำรอง
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, PermissionFlagsBits } from "discord.js";
-import { q, sq, getMeta, setMeta, dm, sendPrivate, COL, foot, sleep, today, ADMIN, eph, hasAdmin } from "./lib.js";
+import { q, sq, getMeta, setMeta, dm, sendPrivate, COL, foot, sleep, today, ADMIN, eph, hasAdmin, askGemini } from "./lib.js";
 import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
 import * as feed from "./feed.js";
@@ -17,6 +17,7 @@ import * as ledger from "./treasury-ledger.js";
 import { slotNow, fiscalOf, ANI, flowRates, fmtReal, msToNextQuarter } from "./anijin-time.js";
 import { weightedFiscalBenchmarks } from "./fiscal-benchmarks.js";
 import { annualFiscalEstimate, FISCAL_CATEGORY_LABELS, FISCAL_REVENUE_LABELS } from "./fiscal-model.js";
+import { reconcileFiscalInputs, FISCAL_FLOW_KEYS } from "./fiscal-reality.js";
 
 const T = RULES.treasury;
 const TAX_REPORT_KEYS = ["tax_personal_year", "tax_corp_year", "tax_vat_year", "tax_property_year"];
@@ -167,7 +168,7 @@ const rankOf = (arr, code) => { const i = arr.findIndex(x => x.code === code); r
 
 export function computeReport(c, e, debts, ext, world) {
   const m = economy.metrics(e, debts), rt = economy.ratingOf(e, debts);
-  const gdp = e.gdp, pop = e.pop, x = ext || {};
+  const gdp = e.gdp, pop = e.pop, x = reconcileFiscalInputs(e, ext || {}).values;
   const quarter = ((e.ticks || 0) % 4) || 4;
   const taxModel = e.tax / 100 * gdp * (0.85 + 0.15 * (Number(e.stab) || 0) / 100), spendModel = e.spend / 100 * gdp;
   const taxYtd = e.tax_year || 0, tariffYtd = e.tariff_year || 0;
@@ -354,10 +355,11 @@ export async function summaryEmbeds() {
   const debts = await q("select code,sum(principal) as d, sum(principal*rate) as ir from econ_debts where status='active' group by code");
   const dm_ = new Map(debts.map(r => [r.code, r]));
   const rows = es.map(e => {
-    const fiscal = annualFiscalEstimate(e, e, benchmarks);
+    const clean = reconcileFiscalInputs(e, e).values;
+    const fiscal = annualFiscalEstimate(e, clean, benchmarks);
     const d = Number(dm_.get(e.code)?.d || 0), ir = Number(dm_.get(e.code)?.ir || 0) / 100;
     const quarter = ((Number(e.ticks) || 0) % 4) || 4;
-    const customs = e.customs_year ?? Number(e.tariff_year || 0) * 4 / quarter;
+    const customs = clean.customs_year ?? Number(e.tariff_year || 0) * 4 / quarter;
     const revenue = fiscal.taxAnnual + fiscal.otherRevenueAnnual + customs;
     const balance = revenue - fiscal.spendAnnual - ir;
     return { code: e.code, rating: e.rating, treasury: e.treasury, gdp: e.gdp, debt: d,
@@ -750,7 +752,12 @@ async function rpDecide(i, id) {
   const r = await ledger.confirmPending(row, i.user.id);
   return i.reply({ content: r.why || "ระบบหักเงินอัตโนมัติแล้ว ไม่ต้องกดยืนยันซ้ำ", ...eph });
 }
-export const sweepPending = ledger.sweepPending;
+export async function sweepPending() {
+  const pending = await ledger.sweepPending();
+  const investments = await ledger.sweepInvestmentReturns().catch(err => { console.error("treasury.investment:", err.message); return { failed: 1, due: 0, paid: 0 }; });
+  const unionImpacts = await ledger.sweepUnionRpImpacts().catch(err => { console.error("treasury.union-impact:", err.message); return { failed: 1, due: 0, applied: 0 }; });
+  return { pending, investments, unionImpacts };
+}
 
 export async function onButton(i, act, arg) {
   if (act === "rpok" || act === "rpno") return rpDecide(i, Number(arg)); // ปุ่มจากคำขออนุมัติรุ่นเก่า: ปิดการใช้งาน ป้องกันการหักซ้ำ
@@ -769,6 +776,50 @@ export async function onButton(i, act, arg) {
   }
   if (act === "menu") { const ext = await loadExt(c.code); return i.reply({ embeds: [progressEmbed(c, ext)], components: menuButtons(c.code, ext), ...eph }); }
   return false;
+}
+
+async function reviewFiscalUpdate(code, merged) {
+  const e = await economy.loadEco(code);
+  if (!e) return { values: merged, changes: [], aiUsed: false, aiNote: "" };
+  const original = { ...merged };
+  const keys = FISCAL_FLOW_KEYS.filter(k => merged[k] != null && Number.isFinite(Number(merged[k])) && Number(merged[k]) >= 0);
+  let aiUsed = false, aiReasons = {};
+  if (keys.length) {
+    const notes = ["note_p1", "note_p2", "note_p3", "note_p4", "note_p5", "note_p6", "note_p7", "note_p8", "note_p9", "note_p10", "note_p11", "note_assumptions", "note_changes"]
+      .map(k => merged[k] ? `${k}: ${String(merged[k]).slice(0, 350)}` : "").filter(Boolean).join("\n");
+    const snapshot = Object.fromEntries(keys.map(k => [k, Number(merged[k])]));
+    const prompt = `คุณเป็นผู้ตรวจสอบข้อมูลการคลังของรัฐในระบบเศรษฐกิจจำลอง ใช้หลัก GDP ด้านการผลิต/รายจ่าย รายได้รัฐ ประชากร และโครงสร้างเศรษฐกิจ ตรวจเพียงความสมเหตุสมผลของตัวเลขรายปี\n` +
+      `ประเทศ ${code}: GDP=${e.gdp} USD, population=${e.pop}, GDP per capita=${e.pop > 0 ? e.gdp / e.pop : 0} USD; sectors agriculture=${e.agri}%, industry=${e.ind}%, services=${e.serv}%.\n` +
+      `รายงานปัจจุบัน: ${JSON.stringify(snapshot)}\nหมายเหตุ/โครงการ/แหล่งข้อมูล: ${notes || "ไม่มี"}\n` +
+      `กฎ: ยอดรายรับและรายจ่ายไม่จำเป็นต้องเท่ากัน สามารถเกินดุลหรือขาดดุลได้ ห้ามบังคับให้สมดุล; ห้ามลดตัวเลขเพียงเพราะรายรับมากกว่ารายจ่าย; ให้พิจารณา GDP ต่อหัว ขนาดประชากร โครงสร้างภาคเศรษฐกิจ และโครงการ/แหล่งรายได้ที่ระบุ; ตัวเลขส่งออก/นำเข้าอาจสูงกว่า GDP ได้ในประเทศศูนย์กลางการค้า; แยกกระแสรายปีออกจากยอดสะสม/สินทรัพย์\n` +
+      `ให้เสนอเฉพาะการลดตัวเลขรายรับ/รายจ่าย/การค้า/แรงงานที่เห็นว่าเกินจริงอย่างมีนัยสำคัญ ห้ามเพิ่มตัวเลข ห้ามแก้เงินสดในคลัง ทุนสำรอง หนี้ สินทรัพย์ กองทุน หรือทองคำ หากขาดข้อมูลให้คืนค่าเดิม ห้ามสร้างโครงการหรือแหล่งรายได้ที่ไม่ได้ระบุ\n` +
+      `ตอบ JSON เท่านั้น: {"adjustments":{"field_name":number},"reasons":{"field_name":"เหตุผลสั้นๆ"},"confidence":0-1}`;
+    try {
+      const ai = await askGemini(prompt, true, { waitMs: 0, backupOnly: true, requireBackup: true });
+      const confidence = Number(ai?.confidence);
+      const proposed = Number.isFinite(confidence) && confidence >= 0.65 && ai?.adjustments && typeof ai.adjustments === "object" ? ai.adjustments : {};
+      for (const key of keys) {
+        const before = Number(original[key]), next = Number(proposed[key]);
+        if (Number.isFinite(next) && next >= before * 0.1 && next < before) {
+          merged[key] = next;
+          if (ai.reasons?.[key]) aiReasons[key] = String(ai.reasons[key]).slice(0, 180);
+          aiUsed = true;
+        }
+      }
+    } catch (err) {
+      console.warn(`[treasury] AI สำรองตรวจข้อมูล ${code} ไม่สำเร็จ; ใช้กรอบตรวจอัตโนมัติแทน: ${err.message}`);
+    }
+  }
+  const result = reconcileFiscalInputs(e, merged);
+  const changes = [];
+  for (const key of FISCAL_FLOW_KEYS) {
+    if (original[key] == null || result.values[key] == null) continue;
+    const before = Number(original[key]), after = Number(result.values[key]);
+    if (Number.isFinite(before) && Number.isFinite(after) && Math.abs(before - after) > Math.max(0.01, Math.abs(before) * 1e-9)) {
+      changes.push({ key, before, after, reason: aiReasons[key] || result.changes.find(c => c.key === key)?.reason || "AI/กรอบตรวจ GDP และประชากร" });
+    }
+  }
+  return { values: result.values, changes, aiUsed, aiNote: aiUsed ? "AI ร่วมตรวจทาน" : "กรอบตรวจสอบ GDP/ประชากร" };
 }
 
 export async function onModal(i) {                                   // trm:<page> · trm:c<page> = ฟอร์มกรอกเงินในคลังแยกเดี่ยว
@@ -792,13 +843,34 @@ export async function onModal(i) {                                   // trm:<pag
     directBalance = await ledger.setBalance(c.code, patch.cash_now, i.user.id, "เจ้าของประเทศกรอก/แก้ไขยอดเงินในคลังผ่านแบบฟอร์มการคลัง");
     if (!directBalance.ok) return i.reply({ content: `บันทึกยอดเงินในคลังไม่สำเร็จ: ${directBalance.why}`, ...eph });
   }
+  let fiscalReview = { changes: [], aiUsed: false, aiNote: "" };
+  const hasFiscalFlow = Object.keys(patch).some(key => FISCAL_FLOW_KEYS.includes(key));
+  if (hasFiscalFlow) {
+    const prior = await loadExt(c.code) || {};
+    const merged = { ...prior, ...patch };
+    const sourceSnapshot = { ...merged };
+    const reviewed = await reviewFiscalUpdate(c.code, merged);
+    fiscalReview = reviewed;
+    for (const change of reviewed.changes) patch[change.key] = change.after;
+    if (reviewed.changes.length) {
+      await q("insert into fiscal_review_log (code,source_json,adjusted_json,reasons,reviewer) values (?,?,?,?,?)", [
+        c.code,
+        JSON.stringify(Object.fromEntries(FISCAL_FLOW_KEYS.filter(k => sourceSnapshot[k] != null).map(k => [k, Number(sourceSnapshot[k])]))),
+        JSON.stringify(Object.fromEntries(FISCAL_FLOW_KEYS.filter(k => reviewed.values[k] != null).map(k => [k, Number(reviewed.values[k])]))),
+        reviewed.changes.map(x => `${x.key}: ${x.reason}`).join(" | ").slice(0, 1800),
+        reviewed.aiUsed ? "ai_review+guardrail" : "guardrail",
+      ]);
+    }
+  }
   await saveExt(c.code, i.user.id, patch);
   const bindingKeys = Object.keys(patch).filter(key => key !== "cash_now");
   const bind = bindingKeys.length ? await applyBinding(c.code).catch(err => { console.error("treasury.bind:", err.message); return null; }) : null;
   const ext = await loadExt(c.code);
   const next = PAGES.find(x => x.id === page + 1);
   const balanceNote = directBalance ? `\n\n**บันทึกยอดเงินในคลังตรงตามที่กรอก:** ${usd(directBalance.balance)}${directBalance.changed ? ` (เดิม ${usd(directBalance.before)} · ${directBalance.delta >= 0 ? "+" : "−"}${usd(Math.abs(directBalance.delta))})` : " (ยอดไม่เปลี่ยนแปลง)"}\nไม่มีการปรับยอดตาม GDP/ภาษี และสามารถแก้ไขได้ทุกเวลา` : "";
-  const bindNote = bind ? `${bind.notes.length ? `\n\n**ระบบปรับข้อมูลตามสูตรเศรษฐกิจ:**\n${bind.notes.join("\n")}` : ""}${bind.skipped.length ? `\n⏳ ${bind.skipped.join(" · ")}` : ""}` : "";
+  const fiscalValue = (key, value) => ["labor_force", "civil_servants"].includes(key) ? `${Math.round(Number(value)).toLocaleString("en-US")} คน` : `${usd(value)} USD`;
+  const fiscalNote = fiscalReview.changes?.length ? `\n\n**AI/ระบบตรวจพบตัวเลขเกินสัดส่วนและปรับให้สมเหตุสมผล:** (${fiscalReview.aiNote})\n${fiscalReview.changes.map(x => `• ${FIELD_BY[x.key]?.label || x.key}: ${fiscalValue(x.key, x.before)} → **${fiscalValue(x.key, x.after)}** — ${x.reason}`).join("\n")}` : "";
+  const bindNote = (bind ? `${bind.notes.length ? `\n\n**ระบบปรับข้อมูลตามสูตรเศรษฐกิจ:**\n${bind.notes.join("\n")}` : ""}${bind.skipped.length ? `\n⏳ ${bind.skipped.join(" · ")}` : ""}` : "") + fiscalNote;
   const note = `บันทึกหน้า ${p.id} แล้ว (${Object.keys(patch).length} ช่อง)${errs.length ? `\n⚠ ช่องที่ไม่ผ่านและไม่ได้บันทึก:\n${errs.join("\n")}` : ""}${balanceNote}${bindNote}${next ? `\nต่อไป: หน้า ${next.id} ${next.title}` : "\nครบทุกหน้าแล้ว ดูรายงานได้ที่ /treasury report"}`;
   console.log(`[treasury] ${i.user.tag || i.user.id} กรอก${standalone ? "เงินในคลัง" : "ข้อมูลคลัง"} ${c.code} หน้า ${p.id} (${Object.keys(patch).length} ช่อง)`);
   if (standalone) {                                                  // ตอบสั้นๆ เฉพาะเรื่องเงินในคลัง ไม่ปนรายการแบบละเอียด

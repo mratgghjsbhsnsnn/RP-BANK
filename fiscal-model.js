@@ -1,6 +1,7 @@
 // Fiscal flow model: annual reported figures are a reference base; actual collections and
 // expenditure are settled every quarter using current macroeconomic conditions.
 // Population benchmarks are weighted across RP countries; GDP-based rules are the fallback.
+import { reconcileFiscalInputs } from "./fiscal-reality.js";
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Number(v) || 0));
 const valid = v => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v)) && Number(v) >= 0;
 const val = v => valid(v) ? Number(v) : 0;
@@ -35,6 +36,8 @@ function reportedSpendComponents(ext = {}) {
 }
 
 export function annualFiscalEstimate(economy = {}, ext = {}, benchmarks = {}) {
+  const reality = reconcileFiscalInputs(economy, ext);
+  ext = reality.values;
   const gdp = Math.max(0, val(economy.gdp));
   const pop = Math.max(0, val(economy.pop));
   const stability = clamp(economy.stab, 0, 100);
@@ -94,6 +97,7 @@ export function annualFiscalEstimate(economy = {}, ext = {}, benchmarks = {}) {
     spendModel,
     taxPerCapita: pop > 0 ? taxAnnual / pop : 0,
     spendPerCapita: pop > 0 ? spendAnnual / pop : 0,
+    realityChanges: reality.changes,
     spendingBreakdown: annualSpendingBreakdown(spendAnnual, economy, ext),
   };
 }

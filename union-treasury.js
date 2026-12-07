@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { q, qBatch, sq, dm, COL, foot, hasAdmin } from "./lib.js";
 import * as economy from "./economy.js";
 import * as nationalLedger from "./treasury-ledger.js";
+import { economicNetworkEventSql, recordEconomicNetworkEvent } from "./economic-network.js";
 import { ANI } from "./anijin-time.js";
 
 const usd = economy.usd;
@@ -91,7 +92,7 @@ async function notifyMembers(code, payload, { exclude = null } = {}) {
   }
   return { total: members.length, sent };
 }
-async function addLedger({ code, kind, signed, sourceType, sourceName, purpose, counter = null, by, ref }) {
+async function addLedger({ code, kind, signed, sourceType, sourceName, purpose, category = null, counter = null, by, ref }) {
   code = String(code).toUpperCase();
   signed = Number(signed);
   if (!Number.isFinite(signed) || signed === 0) return { ok: false, why: "จำนวนเงินในบัญชีไม่ถูกต้อง" };
@@ -104,12 +105,26 @@ async function addLedger({ code, kind, signed, sourceType, sourceName, purpose, 
   const bal = Number((await q("select balance from union_treasury_accounts where union_code=?", [code]))[0]?.balance || 0);
   const next = bal + signed;
   if (next < -1e-6) return { ok: false, why: `เงินกองกลางไม่เพียงพอ มี ${usd(bal)} แต่ต้องใช้ ${usd(-signed)}` };
+  const networkIncome = kind === "income" && signed > 0 ? {
+    ref: `union-income-network:${ref || randomUUID()}`, originType: "union", originCode: code,
+    eventType: "economic_policy", category: "capital", amountUsd: signed, polarity: 1,
+    details: purpose || `รายรับคลังสหภาพจาก ${sourceName || sourceType || "แหล่งรายได้"}`,
+  } : null;
+  const projectImpact = kind === "spend" && signed < 0 && ref ? {
+    ref: `union-treasury-spend:${ref}`, category: String(category || "other"),
+    purpose: String(purpose || "โครงการร่วมของสหภาพ").slice(0, 300), amount: Math.abs(signed),
+  } : null;
   try {
-    await qBatch([
+    const statements = [
       `update union_treasury_accounts set balance=balance+${n(signed)},updated_at=datetime('now') where union_code=${sq(code)};`,
       `insert into union_treasury_ledger (union_code,kind,amount,signed,balance_after,source_type,source_name,purpose,counter,by_id,ref)
         select ${sq(code)},${sq(kind)},${n(Math.abs(signed))},${n(signed)},balance,${sourceType == null ? "NULL" : sq(sourceType)},${sourceName == null ? "NULL" : sq(sourceName)},${purpose == null ? "NULL" : sq(String(purpose).slice(0,300))},${counter == null ? "NULL" : sq(counter)},${by == null ? "NULL" : sq(by)},${ref == null ? "NULL" : sq(ref)} from union_treasury_accounts where union_code=${sq(code)};`,
-    ]);
+    ];
+    if (projectImpact) statements.push(`insert or ignore into union_rp_impacts (ref,union_code,amount,category,purpose,status)
+      select ${sq(projectImpact.ref)},${sq(code)},${n(projectImpact.amount)},${sq(projectImpact.category)},${sq(projectImpact.purpose)},'pending'
+      from union_treasury_ledger where ref=${sq(ref)};`);
+    if (networkIncome) statements.push(economicNetworkEventSql(networkIncome));
+    await qBatch(statements);
   } catch (error) {
     // D1 อาจส่งผลลัพธ์ไม่กลับมาหลังเขียนสำเร็จ ให้ตรวจ ref ก่อนรายงานว่าล้มเหลว
     if (ref) {
@@ -121,6 +136,10 @@ async function addLedger({ code, kind, signed, sourceType, sourceName, purpose, 
   const inserted = ref
     ? (await q("select id,signed,balance_after from union_treasury_ledger where ref=?", [ref]))[0]
     : (await q("select id,signed,balance_after from union_treasury_ledger where union_code=? order by id desc limit 1", [code]))[0];
+  if (inserted && networkIncome) {
+    try { await recordEconomicNetworkEvent(networkIncome); }
+    catch (error) { console.error(`[economic-network] union income ${code}:`, error?.message || error); }
+  }
   return inserted ? { ok: true, id: inserted.id, before: Number(inserted.balance_after) - Number(inserted.signed), balance: Number(inserted.balance_after) }
     : { ok: false, why: "บันทึกบัญชีแล้วแต่ค้นหารายการยืนยันไม่พบ กรุณาตรวจบัญชีก่อนทำซ้ำ" };
 }
@@ -319,12 +338,17 @@ export async function handle(i, say) {
     if (!amount) return say("จำนวนเงินต้องมากกว่า 0");
     const ref = `union-spend:${code}:${randomUUID()}`;
     let r;
-    try { r = await addLedger({ code, kind: "spend", signed: -amount, sourceType: "expenditure", sourceName: SPEND_TYPES[category], purpose, by: i.user.id, ref }); }
+    try { r = await addLedger({ code, kind: "spend", signed: -amount, sourceType: "expenditure", sourceName: SPEND_TYPES[category], category, purpose, by: i.user.id, ref }); }
     catch (error) { return say(`เบิกจ่ายไม่สำเร็จ: ${String(error.message || error).slice(0,180)}`); }
     if (!r.ok) return say(r.why);
+    const impact = await nationalLedger.applyUnionTreasurySpendImpact({ unionCode: code, amount, category,
+      purpose, ref: `union-treasury-spend:${ref}` }).catch(error => {
+        console.error(`[union-treasury] economic impact ${code}/${ref}:`, error?.message || error);
+        return { members: 0, gdp: 0, invest: 0, error: error?.message || "ไม่สามารถกระจายผลทางเศรษฐกิจได้" };
+      });
     await notifyMembers(code, { embeds: [new EmbedBuilder().setColor(COL.gold).setTitle(`แจ้งรายจ่ายกองกลาง · ${code}`)
       .setDescription(`**${SPEND_TYPES[category]}**\nรายจ่าย **−${usd(amount)} USD**\nโครงการ: ${purpose}\nยอดกองกลาง ${usd(r.before)} → **${usd(r.balance)}**\nรายการ #${r.id}\n\nหลักเกณฑ์สหภาพ: ${account.spending_rules || "ยังไม่ได้กำหนดเพิ่มเติม"}`).setFooter(foot())] });
-    return sayEmbed(say, `เบิกเงินกองกลาง ${code} แล้ว`, `**−${usd(amount)} USD** · ${SPEND_TYPES[category]}\nโครงการ: ${purpose}\nยอดคงเหลือ ${usd(r.before)} → **${usd(r.balance)}**\nรายการ #${r.id} · แจ้งสมาชิกแล้ว`, COL.gold);
+    return sayEmbed(say, `เบิกเงินกองกลาง ${code} แล้ว`, `**−${usd(amount)} USD** · ${SPEND_TYPES[category]}\nโครงการ: ${purpose}\nยอดคงเหลือ ${usd(r.before)} → **${usd(r.balance)}**\nกระจายผลเศรษฐกิจสู่สมาชิก ${Number(impact.members) || 0} ประเทศ · รายการ #${r.id} · แจ้งสมาชิกแล้ว`, COL.gold);
   }
 
   if (sub === "grant") {

@@ -2,6 +2,7 @@
 // หลักการ: ตัวเลขเป็นกระแส (ภาษี/โครงสร้างรายจ่าย/อัตราภาษี/การค้า) ผูกเข้าเครื่องคำนวณจริงภายในกรอบกันโกง
 //          ทุนสำรอง/หนี้ถูกตรวจตามกรอบ; ยอดเงินในคลังเป็นยอดจริงที่เจ้าของระบุ แยกออกจากการคำนวณนี้
 import { RULES } from "./rules.js";
+import { reconcileFiscalInputs } from "./fiscal-reality.js";
 
 const EC = RULES.economy, BD = RULES.treasury.bind;
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
@@ -29,6 +30,7 @@ export function bindEnv(ext, e) {
 // now = ms · ext.bound_at / bound_stock_at / bound_debt_at = เวลาที่ใช้ล่าสุด (UTC "YYYY-MM-DD HH:MM:SS")
 const ago = (t, now) => t ? now - new Date(String(t).replace(" ", "T") + "Z").getTime() : Infinity;
 export function deriveBindings(e, ext, debts, now = Date.now()) {
+  ext = reconcileFiscalInputs(e, ext || {}).values;
   const patch = {}, notes = [], addDebts = [], skipped = [];
   if (!ext || !e || !(e.gdp > 0)) return { patch, notes, addDebts, skipped, changed: false };
   const gdp = e.gdp, sf = stabFactor(e);
