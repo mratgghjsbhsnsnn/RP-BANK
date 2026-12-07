@@ -1,6 +1,6 @@
 {
-  "version": 1,
-  "description": "Allow-listed knowledge sources for Ani. Add a filename here only after checking that it contains no private analysis formulas or internal prompts.",
+  "version": 2,
+  "description": "Optional Knowledge metadata. Files under this directory are discovered recursively; this list only sets preferred order and display titles. Keep private prompts, secrets, and internal analysis formulas out of this folder.",
   "files": [
     {
       "file": "ANI-KNOWLEDGE.md",
