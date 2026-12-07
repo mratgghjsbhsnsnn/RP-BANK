@@ -77,7 +77,7 @@ function buildIndex(chunks) {
   return { docs, df, avgLen: docs.reduce((n, d) => n + d.length, 0) / Math.max(1, docs.length) };
 }
 let searchIndex = null, searchIndexSource = null;
-function searchKnowledge(question, chunks = [], limit = 5) {
+export function searchKnowledge(question, chunks = [], limit = 5) {
   if (!searchIndex || searchIndexSource !== chunks) { searchIndex = buildIndex(chunks); searchIndexSource = chunks; }
   const idx = searchIndex, queryTerms = [...new Set(terms(question))];
   if (!queryTerms.length) return [];
