@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "description": "Allow-listed knowledge sources for Ani. Add a filename here only after checking that it contains no private analysis formulas or internal prompts.",
+  "files": [
+    {
+      "file": "ANI-KNOWLEDGE.md",
+      "title": "คู่มือระบบ AWB สำหรับผู้ใช้งาน"
+    },
+    {
+      "file": "ANI-FAQ.md",
+      "title": "คำถามที่พบบ่อยของ AWB"
+    },
+    {
+      "file": "ANI-FAQ-EXTENDED.md",
+      "title": "คำถามเชิงลึกเพิ่มเติม AWB"
+    },
+    {
+      "file": "ANI-OPERATIONS.md",
+      "title": "คู่มือปฏิบัติการและธุรกรรม"
+    },
+    {
+      "file": "COMMAND-PERMISSIONS.md",
+      "title": "คู่มือสิทธิ์คำสั่ง Discord"
+    }
+  ]
+}
