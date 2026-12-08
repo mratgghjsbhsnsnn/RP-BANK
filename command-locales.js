@@ -982,12 +982,17 @@ function pureEnglishChoice(raw, rawValue) {
 // Discord CHAT_INPUT command and option names must be 1-32 characters and
 // match its supported name character set. Thai labels therefore omit spaces
 // and punctuation; descriptions and choice labels remain natural language.
-function normalizeSlashName(value) {
-  return Array.from(String(value || "").normalize("NFKC")
-    .replace(/\s+/gu, "")
-    .replace(/[^\p{L}\p{N}\p{sc=Thai}_-]/gu, ""))
-    .slice(0, 32)
-    .join("");
+function normalizeSlashName(value, locale = "th") {
+  // Thai slash-command localizations must not retain Latin acronyms such as
+  // "API". Discord applies the command-name character rules to localized
+  // names too, including the lowercase requirement for Latin letters.
+  // NFC preserves Thai SARA AM as a single composed character; NFKC would
+  // decompose it into U+0E4D + U+0E32 unnecessarily.
+  const normalized = String(value || "").normalize("NFC").replace(/\s+/gu, "");
+  const allowed = locale === "th"
+    ? /[^\p{sc=Thai}\p{N}_-]/gu
+    : /[^\p{L}\p{N}_-]/gu;
+  return Array.from(normalized.replace(allowed, "")).slice(0, 32).join("");
 }
 
 function localDescription(value, pathKey, thaiName, englishName, locale, isRoot) {
@@ -1019,8 +1024,8 @@ export function localizeCommandJSON(value, parentPath = []) {
     const thaiName = THAI_CONTEXTUAL_NAMES[pathKey] || THAI_COMMAND_NAMES[value.name];
     const englishName = ENGLISH_CONTEXTUAL_NAMES[pathKey] || ENGLISH_COMMAND_NAMES[value.name];
     const labels = {};
-    const safeThaiName = thaiName ? normalizeSlashName(thaiName) : "";
-    const safeEnglishName = englishName ? normalizeSlashName(englishName).toLowerCase() : "";
+    const safeThaiName = thaiName ? normalizeSlashName(thaiName, "th") : "";
+    const safeEnglishName = englishName ? normalizeSlashName(englishName, "en").toLowerCase() : "";
     if (safeThaiName && safeThaiName !== value.name) labels.th = safeThaiName;
     if (safeEnglishName && safeEnglishName !== value.name) {
       labels["en-US"] = safeEnglishName;
