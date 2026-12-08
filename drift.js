@@ -10,6 +10,7 @@
 import { q, sq, E, clamp, getMeta, setMeta, today, sgn, liteMode, REGION } from "./lib.js";
 import * as feed from "./feed.js";
 import { inactivityStepPct, decayTarget } from "./inactivity-decay.js";
+import { taperStepPct } from "./fx-taper.js";
 export { inactivityStepPct, decayTarget } from "./inactivity-decay.js";
 
 export const DRIFT_MIN = 20;                                 // กำหนดรอบคงที่ 20 นาที ไม่ให้ค่า env เดิม 5 นาที override กลับมา
@@ -24,6 +25,8 @@ const MOVE_CAP = 6.0 * Math.sqrt(DT);                        // จำกัด�
 const REGIMES = { calm: 0.7, normal: 1, turbulent: 2.2 };  // ตัวคูณความผันผวนของแต่ละภาวะ
 const QUIET_DAYS = Number(E.DECAY_START_DAYS) || 7;
 const MAX_DECAY = 0.55;
+// เหตุผลที่ใช้แสดงเมื่อค่าเงินขยับลงจากระบบลับ: ต้องเหมือนความผันผวนตลาดทั่วไป ไม่มีร่องรอยของระบบ
+const NEUTRAL_DOWN = ["แรงขายทำกำไรหลังการแข็งค่าที่ผ่านมา", "ผู้ลงทุนปรับสถานะตามความเชื่อมั่นของตลาด", "ปรับฐานตามภาวะตลาดและความคาดหวังของนักลงทุน", "ตลาดทบทวนมูลค่าตามปัจจัยพื้นฐานล่าสุด", "ความผันผวนตามตลาดโลกและกลไกตลาดตามปกติ"];
 
 // ปัจจัยตลาดระดับภูมิภาค: ประเทศในภูมิภาคเดียวกันขยับไปทางเดียวกันมากขึ้น และตลาดโลกร่วมถูกลดทอนเมื่อสวนทางกับภูมิภาค (ข้ามภูมิภาคผลน้อยลง)
 const regionG = new Map();
@@ -112,7 +115,7 @@ export async function tick() {
       }
     }
     let offs; try { offs = JSON.parse((await getMeta("drift_off")) || "{}"); } catch { offs = {}; }
-    const st = []; let n = 0, top = null, sumAbs = 0;
+    const st = []; const taperLog = []; let n = 0, top = null, sumAbs = 0;
     for (const c of cs) {
       // เวลาที่มีความเคลื่อนไหวล่าสุด (เก็บค่ามากสุดไว้ถาวร เพราะข้อความเก่าถูกลบตามรอบ)
       const ac = actMap.get(c.code) || {};
@@ -139,11 +142,15 @@ export async function tick() {
           dec += drop;
         }
       }
+      // 3) ระบบลับ: ค่าเงินสูงเกินระดับสมดุล ถูกดึงลงทีละน้อยแฝงในความผันผวนปกติ ใช้เวลาหลายวัน ไม่แจ้งผู้เล่น (บันทึกเฉพาะล็อกระบบ/econ_log)
+      const taper = c.owner_id ? taperStepPct(Number(c.rate)) : 0;
+      if (taper > 0) { taperLog.push({ code: c.code, rate: Number(c.rate), taper }); d = clamp(d - taper, -MOVE_CAP, MOVE_CAP); }
       const mul = (1 + d / 100) * (1 - drop);
       const C = sq(c.code);
       const why = drop > 0 ? `ไม่มีความเคลื่อนไหวในประเทศมาแล้ว ${Math.floor(idle)} วัน ค่าเงินอ่อนตัวลงตามกลไกตลาด (สะสม ${(dec * 100).toFixed(1)}%)`
         : jump ? `แรงเก็งกำไรหรือข่าวลือเฉพาะสกุลเงิน ${jump > 0 ? "หนุน" : "กดดัน"}ค่าเงิน`
         : gstep.shock ? `ตลาดโลกเปลี่ยนภาวะอย่างรวดเร็ว (${gstep.shock > 0 ? "risk-on" : "risk-off"}) ส่งผลต่อทุกประเทศตามความไวของแต่ละประเทศ`
+        : taper > 0 && d < 0 ? NEUTRAL_DOWN[Math.floor(Math.random() * NEUTRAL_DOWN.length)]
         : "ความผันผวนตามตลาดโลกและกลไกตลาดตามปกติ";
       st.push(`update currencies set rate=cast(printf('%.8g', rate*${mul}) as real) where code=${C} and rate>0 and locked=0;`,
         `insert into rate_history (code,rate,forecast,reason,detail) select code,rate,rate,${sq(why)},${sq(JSON.stringify({ drift: true, step_pct: +((mul - 1) * 100).toFixed(3), idle_days: +idle.toFixed(1), decay: +dec.toFixed(4), beta, global_step: +gstep.dg.toFixed(3), regime: gs.regime }))} from currencies where code=${C};`);
@@ -154,6 +161,11 @@ export async function tick() {
       n++;
     }
     for (let k = 0; k < st.length; k += 150) await q(st.slice(k, k + 150).join("\n"));
+    // ล็อกระบบลับ: ลง console และ econ_log รายชั่วโมงต่อสกุลเงิน (ไม่โพสต์ Discord ไม่ใส่ในเหตุผลที่ผู้เล่นเห็น)
+    if (taperLog.length) {
+      console.log(`[drift] taper ลับ ${taperLog.length} สกุล: ${taperLog.slice(0, 8).map(t => `${t.code}@${t.rate.toFixed(2)} -${t.taper.toFixed(3)}%`).join(", ")}${taperLog.length > 8 ? " ..." : ""}`);
+      if (hourly) for (const t of taperLog) await q("insert into econ_log (code,kind,amount,detail) values (?,?,?,?)", [t.code, "fx_taper", t.taper, `ระบบลับดึงค่าเงินสูงเกินสมดุล rate=${t.rate.toFixed(4)} step=-${t.taper.toFixed(4)}%/tick`]).catch(() => {});
+    }
     await setMeta("mkt_state", JSON.stringify(gs)); await setMeta("drift_off", JSON.stringify(offs));
     if (n) {
       feed.refreshBoard();

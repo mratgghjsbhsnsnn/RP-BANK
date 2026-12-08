@@ -308,10 +308,21 @@ async function quotedMessageContext(message) {
   } catch { return ""; }
 }
 
+// ตอบกลับแบบปลอดภัย: ถ้าข้อความต้นทางถูกลบแล้ว (Discord 50035 MESSAGE_REFERENCE_UNKNOWN_MESSAGE) ให้ส่งเป็นข้อความธรรมดาในห้องแทน
+async function safeReply(message, payload) {
+  try {
+    return await message.reply({ ...payload, failIfNotExists: false });
+  } catch (error) {
+    const unknownRef = error?.code === 50035 || /MESSAGE_REFERENCE_UNKNOWN_MESSAGE|Unknown message/i.test(String(error?.message || error));
+    if (!unknownRef || !message.channel?.send) throw error;
+    return message.channel.send(payload);
+  }
+}
+
 async function sendTextChunks(message, chunks) {
   for (let index = 0; index < chunks.length; index++) {
     const payload = { content: chunks[index], allowedMentions: { parse: [], repliedUser: false } };
-    if (index === 0) await message.reply(payload);
+    if (index === 0) await safeReply(message, payload);
     else await message.channel.send(payload);
   }
 }
@@ -399,7 +410,7 @@ async function canAniRespond(message, preflight = null) {
     if (room?.enabled) {
       if (!room.channel_id || message.channelId !== room.channel_id) return false;
       if (!isWithinAniHours(room.start_time, room.end_time)) {
-        await message.reply({ content: `ตอนนี้อานีพักตามเวลาที่กำหนดไว้นะ 😊 กลับมาถามได้ช่วง ${room.start_time}–${room.end_time} น. (เวลาไทย)`, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+        await safeReply(message, { content: `ตอนนี้อานีพักตามเวลาที่กำหนดไว้นะ 😊 กลับมาถามได้ช่วง ${room.start_time}–${room.end_time} น. (เวลาไทย)`, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
         return false;
       }
     }
@@ -440,7 +451,7 @@ export async function handleMessage(message, preflight = null) {
   if (!queued.accepted) {
     // An overflow response must still obey the allowed-room and server-block rules.
     if (await canAniRespond(message, preflight)) {
-      await message.reply({ content: "คิวอานีแน่นแล้วโว้ย 😵‍💫 มีคำถามรออยู่หลายรายการ ลองส่งใหม่อีกสักครู่นะ", allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+      await safeReply(message, { content: "คิวอานีแน่นแล้วโว้ย 😵‍💫 มีคำถามรออยู่หลายรายการ ลองส่งใหม่อีกสักครู่นะ", allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
     }
     return true;
   }
@@ -463,11 +474,11 @@ async function processQueuedAniMessage(message, preflight = null) {
     const reference = await quotedMessageContext(message);
     const question = `${stripAniMention(message.content, botId)}${reference}`.trim();
     if (!question) {
-      await message.reply({ content: "เรียกเรามีอะไรเอ่ย 😏 ถามมาได้เลย จะเรื่อง AWB ประเทศ ค่าเงิน เศรษฐกิจ หรือจะมาปั่นประสาทก็รับมือไหว", allowedMentions: { parse: [], repliedUser: false } });
+      await safeReply(message, { content: "เรียกเรามีอะไรเอ่ย 😏 ถามมาได้เลย จะเรื่อง AWB ประเทศ ค่าเงิน เศรษฐกิจ หรือจะมาปั่นประสาทก็รับมือไหว", allowedMentions: { parse: [], repliedUser: false } });
       return true;
     }
     if (question.length < 2) {
-      await message.reply({ content: "พิมพ์เพิ่มอีกนิดนะ ไม่งั้นอานีต้องเปิดไพ่ทำนายแล้ว 🔮", allowedMentions: { parse: [], repliedUser: false } });
+      await safeReply(message, { content: "พิมพ์เพิ่มอีกนิดนะ ไม่งั้นอานีต้องเปิดไพ่ทำนายแล้ว 🔮", allowedMentions: { parse: [], repliedUser: false } });
       return true;
     }
 
@@ -509,7 +520,7 @@ async function processQueuedAniMessage(message, preflight = null) {
     }
   } catch (error) {
     const friendly = "เมื่อกี้อานีสะดุดล้มทางความคิดนิดหน่อย 😵‍💫 ลองแท็กถามใหม่อีกครั้งนะ";
-    await message.reply({ content: friendly, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
+    await safeReply(message, { content: friendly, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
     console.error("[ani] mention handler:", error?.stack || error);
   } finally {
     if (typingTimer) clearInterval(typingTimer);

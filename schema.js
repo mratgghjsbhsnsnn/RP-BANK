@@ -157,6 +157,41 @@ export const SCHEMA = [
      status text default 'open'            -- open | passed | failed | lapsed
    );`,
   `create index if not exists ix_up_union on union_proposals(union_code, id);`,
+  // One shared, multi-party treaty sheet for a union and a country/another union.
+  `create table if not exists union_cooperation_contracts (
+     id integer primary key autoincrement,
+     source_union_code text not null,
+     target_code text not null,
+     target_kind text not null default 'rp',
+     proposer_id text not null,
+     signing_scope text not null default 'all', -- all | selected: selected scope grants benefits only to signed source members
+     status text not null default 'pending', -- pending | accepted | declined | expired | cancelled
+     required_signatures integer not null default 0,
+     message_id text,
+     channel_id text,
+     expires_at text not null,
+     signed_at text,
+     created_at text default (datetime('now')),
+     updated_at text default (datetime('now'))
+   );`,
+  `create index if not exists ix_ucc_user_source on union_cooperation_contracts(source_union_code,id);`,
+  `create index if not exists ix_ucc_target on union_cooperation_contracts(target_code,status,id);`,
+  `create unique index if not exists ux_ucc_pending_pair on union_cooperation_contracts(source_union_code,target_code) where status='pending';`,
+  `create table if not exists union_cooperation_signers (
+     id integer primary key autoincrement,
+     contract_id integer not null,
+     signer_id text not null,
+     side text not null default 'source', -- source | target | both
+     country text,
+     member_code text,
+     is_owner integer not null default 0,
+     status text not null default 'pending', -- pending | signed | declined
+     decided_at text,
+     created_at text default (datetime('now')),
+     unique(contract_id,signer_id)
+   );`,
+  `create index if not exists ix_ucc_signer on union_cooperation_signers(signer_id,status,contract_id);`,
+  `create index if not exists ix_ucc_signer_contract on union_cooperation_signers(contract_id,status);`,
   `create table if not exists union_economic_ledger (
      id integer primary key autoincrement,
      proposal_id integer not null,
@@ -359,6 +394,7 @@ export const SCHEMA = [
      impact_proposer real default 0, impact_target real default 0,
      status text default 'pending',           -- pending | accepted | declined | expired
      source text default 'analysis',          -- analysis (ตรวจพบจากข้อความ) | command (/coop propose)
+     created_by text,
      run_id integer, reminded integer default 0,
      expires_at text, decided_at text, created_at text default (datetime('now'))
    );`,
@@ -988,6 +1024,10 @@ const ALTERS = [
   "alter table trade_deals add column buyer_signed integer not null default 0",
   "alter table trade_deals add column seller_signed integer not null default 0",
   "alter table events add column channel_id text", // ใช้เรียกคืนข้อความ Discord เพื่อทำเครื่องหมายเมื่อวิเคราะห์เสร็จ
+  // v5.0.51: ขอบเขตผู้ลงนามและรหัสประเทศผู้รับสิทธิประโยชน์ในสัญญาร่วมสหภาพ
+  "alter table union_cooperation_contracts add column signing_scope text not null default 'all'",
+  "alter table union_cooperation_signers add column member_code text",
+  "alter table coop_proposals add column created_by text",
 ];
 
 // ตรวจและเพิ่มคอลัมน์ให้ตาราง Ticket ที่มีอยู่ก่อนหน้า โดยไม่ลบหรือสร้างตารางทับข้อมูลเดิม
@@ -1308,6 +1348,9 @@ async function verifyCriticalSchema() {
     meta: ["k", "v"],
     unions: ["code", "utype"],
     union_members: ["union_code", "user_id", "country", "weight", "status"],
+    union_cooperation_contracts: ["id", "source_union_code", "target_code", "signing_scope", "status", "required_signatures", "expires_at"],
+    union_cooperation_signers: ["contract_id", "signer_id", "side", "country", "member_code", "status"],
+    coop_proposals: ["id", "proposer_code", "target_code", "status", "created_by"],
     economies: ["treasury", "tax_year", "tariff_year", "export_year", "import_year", "spend_year", "interest_year"],
     treasury_ledger: ["circulation", "ref", "signed", "balance_after"],
     events: ["msg_id", "channel_id"],

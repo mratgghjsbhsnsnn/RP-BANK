@@ -11,6 +11,8 @@ import * as registries from "./registrychannels.js";
 import { coopCancellationDecision } from "./coop-cancel-guard.js";
 import { pairBlock } from "./contract.js";
 import { regionFactor } from "./lib.js";
+import { syncEconomicNetworkEdges } from "./economic-network.js";
+import { diminishTreatyImpact, TREATY } from "./treaty-diminish.js";
 
 const U = x => String(x || "").toUpperCase();
 const row = (...b) => new ActionRowBuilder().addComponents(...b);
@@ -23,9 +25,10 @@ const MAG = { minor: 0.6, moderate: 1, major: 1.6 };
 const owned = async code => (await q("select code,country,owner_id,locked,rate from currencies where code=? and coalesce(kind,'rp')='rp' and owner_id is not null and locked=0 and rate>0", [U(code)]))[0];
 
 async function offerPayload(p) {
-  const [pr] = await q("select country,name from currencies where code=?", [p.proposer_code]);
+  const [pr] = await q("select country,name,kind from currencies where code=?", [p.proposer_code]);
+  const proposerLabel = pr?.kind === "union" ? `สหภาพ ${pr.name || p.proposer_code}` : (pr?.country || pr?.name || p.proposer_code);
   const e = new EmbedBuilder().setColor(COL.blue).setTitle(`ข้อเสนอความร่วมมือระหว่างประเทศ · ${p.target_code}`)
-    .setDescription(`## ${p.title}\n**ผู้เสนอ:** ${pr?.country || p.proposer_code} (${p.proposer_code})\n${p.detail ? p.detail.slice(0, 700) : ""}`)
+    .setDescription(`## ${p.title}\n**ผู้เสนอ:** ${proposerLabel} (${p.proposer_code})\n${p.detail ? p.detail.slice(0, 700) : ""}`)
     .addFields(
       { name: "ผลต่ออัตราแลกเปลี่ยนของท่านหากยอมรับ", value: `${dir(p.impact_target)} ${sgn(p.impact_target)} (ทยอยปรับเป็นเฟส)`, inline: true },
       { name: "กำหนดตอบรับ", value: `<t:${unix(p.expires_at)}:R>`, inline: true })
@@ -50,19 +53,62 @@ export async function resendPendingOwnerOffers(code, ownerId) {
   return { sent, total: pending.length };
 }
 
+
+// ประวัติสนธิสัญญาที่มีผลแล้วในช่วงล่าสุดของสกุลเงินนี้ (ใช้คำนวณการอิ่มตัว: ยิ่งทำเยอะ ยิ่งได้ผลน้อยลง)
+async function treatyHistory(code, excludeId) {
+  const rows = await q(`select proposer_code,target_code,impact_proposer,impact_target from coop_proposals
+    where status='accepted' and id!=? and decided_at>=datetime('now',?) and (proposer_code=? or target_code=?)`, [excludeId, `-${TREATY.windowDays} day`, code, code]);
+  let count = 0, sum = 0;
+  for (const r of rows) { count++; sum += Math.max(0, Number(r.proposer_code === code ? r.impact_proposer : r.impact_target) || 0); }
+  return { count, sum };
+}
+
 // สร้างข้อเสนอ (ใช้ทั้งจากการวิเคราะห์และคำสั่ง) คืน id หรือ null ถ้าซ้ำ/ไม่มีเจ้าของ
-async function create({ kind, title, detail, proposer, target, impT, impP, source, runId }) {
+async function create({ kind, title, detail, proposer, target, impT, impP, source, runId, createdBy = null }) {
   const tg = await owned(target); if (!tg) return null;
   if (await pairBlock(U(proposer), tg.code)) return null;                 // ทั้งสองฝ่ายต้องยอมรับสัญญาฉบับปัจจุบัน
   { const rf = 0.55 + 0.45 * regionFactor([U(proposer)], tg.code); impT = impT * rf; impP = impP * rf; }   // ข้ามภูมิภาค ผลของความร่วมมือต่อค่าเงินลดลง
   const [dup] = await q("select id from coop_proposals where proposer_code=? and target_code=? and status='pending' and created_at>=datetime('now','-7 day') limit 1", [U(proposer), tg.code]);
   if (dup) return null;
-  await q("insert into coop_proposals (kind,title,detail,proposer_code,target_code,target_owner,impact_proposer,impact_target,source,run_id,expires_at) values (?,?,?,?,?,?,?,?,?,?,?)",
-    [kind || "policy", String(title).slice(0, 120), String(detail || "").slice(0, 600), U(proposer), tg.code, tg.owner_id, Number(impP) || 0, Number(impT) || 0, source || "analysis", runId ?? null, sqlTime(Date.now() + OFFER_HOURS * 3600e3)]);
+  await q("insert into coop_proposals (kind,title,detail,proposer_code,target_code,target_owner,impact_proposer,impact_target,source,run_id,expires_at,created_by) values (?,?,?,?,?,?,?,?,?,?,?,?)",
+    [kind || "policy", String(title).slice(0, 120), String(detail || "").slice(0, 600), U(proposer), tg.code, tg.owner_id, Number(impP) || 0, Number(impT) || 0, source || "analysis", runId ?? null, sqlTime(Date.now() + OFFER_HOURS * 3600e3), createdBy ? String(createdBy) : null]);
   const [p] = await q("select * from coop_proposals order by id desc limit 1");
   console.log(`[coop] ข้อเสนอ #${p.id} ${p.proposer_code} -> ${p.target_code} "${p.title}" (${p.source}) ผลที่คาด ${p.impact_target}%`);
   await sendOffer(p);
   return p.id;
+}
+
+/** Submit the same bilateral cooperation offer used by a country, with a union as proposer. */
+export async function createUnionOffer({ actorId, unionCode = null, target, kind, detail, size = "moderate" } = {}) {
+  const uid = String(actorId || "").trim();
+  const targetCode = U(target);
+  const kindSpec = KIND_CHOICES[kind];
+  const multiplier = MAG[size] ?? MAG.moderate;
+  if (!uid || !targetCode || !kindSpec || !String(detail || "").trim()) {
+    return { ok: false, message: "กรุณาระบุประเทศเป้าหมาย ประเภท และรายละเอียดข้อเสนอให้ครบถ้วน" };
+  }
+  // Find unions where the actor is a member or founder. If several apply,
+  // the optional unionCode selects one explicitly; otherwise prefer a union founded by the actor.
+  const memberships = await q(`select c.code,c.name,c.owner_id,c.locked,c.rate,
+      coalesce(max(m.joined_at),'') as joined_at
+    from currencies c left join union_members m on m.union_code=c.code and m.user_id=? and m.status='active'
+    where c.kind='union' and c.locked=0 and c.rate>0 and (c.owner_id=? or m.user_id=?)
+    group by c.code,c.name,c.owner_id,c.locked,c.rate
+    order by case when c.owner_id=? then 1 else 0 end desc,joined_at desc,c.code`, [uid, uid, uid, uid]);
+  const union = unionCode
+    ? memberships.find(row => row.code.toUpperCase() === String(unionCode).trim().toUpperCase())
+    : memberships[0];
+  if (!union) return { ok: false, message: unionCode ? "ท่านไม่มีสิทธิ์ใช้สหภาพต้นทางที่เลือก" : "เฉพาะผู้สร้างหรือสมาชิกของสหภาพที่เปิดใช้งานเท่านั้นที่เสนอความร่วมมือในนามสหภาพได้" };
+  const tg = await owned(targetCode);
+  if (!tg) return { ok: false, message: "ไม่พบประเทศเป้าหมาย หรือประเทศนั้นยังไม่มีเจ้าของ/ถูกล็อก/ไม่มีมูลค่า" };
+  if (targetCode === union.code) return { ok: false, message: "ไม่สามารถเสนอความร่วมมือกับสหภาพของตนเองได้" };
+  const [pending] = await q("select count(*) as n from coop_proposals where proposer_code=? and status='pending'", [union.code]);
+  if (Number(pending?.n || 0) >= 3) return { ok: false, message: "สหภาพนี้มีข้อเสนอความร่วมมือที่รอตอบรับครบ 3 รายการแล้ว กรุณารอผลก่อน" };
+  const title = `${kindSpec[0]}ระหว่าง ${union.code} และ ${tg.code}`;
+  const id = await create({ kind: kindSpec[1], title, detail: String(detail).trim(), proposer: union.code, target: tg.code,
+    impT: kindSpec[3] * multiplier, impP: kindSpec[2] * multiplier, source: "union-command", createdBy: uid });
+  if (!id) return { ok: false, message: "ไม่สามารถสร้างข้อเสนอได้ อาจมีข้อเสนอซ้ำหรือคู่สัญญายังไม่ผ่านเงื่อนไข" };
+  return { ok: true, id, unionCode: union.code, targetCode: tg.code };
 }
 
 // ============ ขั้นตรวจประเด็นความร่วมมือหลังสกัดประเด็น (เรียกจาก processRun) ============
@@ -117,14 +163,23 @@ export async function onButton(i, act, id) {
   if (!claim.length) return i.followUp({ content: "ข้อเสนอนี้ได้รับการดำเนินการแล้ว", ...eph() });
   const [tg] = await q("select code,rate,locked from currencies where code=?", [p.target_code]), [pr] = await q("select code,rate,locked,owner_id from currencies where code=?", [p.proposer_code]);
   let nT = 0, nP = 0;
+  // ผลจริงของสนธิสัญญาลดหลั่นตามราคาค่าเงิน (USD/หน่วย) และจำนวนสนธิสัญญาล่าสุด · บันทึกค่าที่ใช้จริงกลับลงตาราง เพื่อให้รายงาน/วิเคราะห์ย้อนหลังตรงกัน
+  try {
+    const [tH, pH] = await Promise.all([tg ? treatyHistory(tg.code, id) : null, pr ? treatyHistory(pr.code, id) : null]);
+    if (tg && tH) { const r = diminishTreatyImpact(p.impact_target, { rate: tg.rate, priorCount: tH.count, priorPctSum: tH.sum }); p.impact_target = r.pct; if (r.audit.applied) console.log(`[coop] #${id} ${tg.code} ผลสนธิสัญญาหลังลดหลั่น ${r.pct}% (${JSON.stringify(r.audit)})`); }
+    if (pr && pH) { const r = diminishTreatyImpact(p.impact_proposer, { rate: pr.rate, priorCount: pH.count, priorPctSum: pH.sum }); p.impact_proposer = r.pct; if (r.audit.applied) console.log(`[coop] #${id} ${pr.code} ผลสนธิสัญญาหลังลดหลั่น ${r.pct}% (${JSON.stringify(r.audit)})`); }
+    await q("update coop_proposals set impact_target=?, impact_proposer=? where id=?", [p.impact_target, p.impact_proposer, id]);
+  } catch (e) { console.error(`[coop] diminish #${id}:`, e?.message || e); }
   if (tg && tg.rate > 0 && !tg.locked) nT = await phases.scheduleSrc(`c:${id}`, tg.code, p.impact_target, p.title, "ความร่วมมือ");
   if (pr && pr.rate > 0 && !pr.locked) nP = await phases.scheduleSrc(`c:${id}`, pr.code, p.impact_proposer, p.title, "ความร่วมมือ");
   await q(`insert into events (channel,author,content,analyzed) values ('AWB','AWB EVENT',${sq(`[AWB EVENT] ความร่วมมือระหว่าง ${p.proposer_code} และ ${p.target_code}: ${p.title} (ทั้งสองฝ่ายตกลงแล้ว ปรับค่าเงินให้แล้ว ใช้เป็นบริบท ไม่ต้องปรับซ้ำ)`)},0);`);
   await phases.tick();
+  try { await syncEconomicNetworkEdges({ force: true }); }
+  catch (error) { console.error(`[coop] network sync #${id}:`, error?.message || error); }
   if (pr?.owner_id) dm(pr.owner_id, { content: `ประเทศ ${p.target_code} ยอมรับข้อเสนอความร่วมมือ "${p.title}" ของท่านแล้ว ค่าเงินของทั้งสองฝ่ายจะทยอยปรับ` }).catch(() => {});
   registries.syncTopic("cooperation").catch(e => console.error("registry cooperation:", e.message));
   await i.editReply({ content: "", components: [], embeds: [new EmbedBuilder().setColor(COL.up).setTitle(`ยอมรับความร่วมมือ · ${p.title}`)
-    .setDescription(`ความร่วมมือกับ ${p.proposer_code} มีผลแล้ว\nค่าเงินของท่านเป้าหมาย ${dir(p.impact_target)} ${sgn(p.impact_target)} ทยอยปรับ **${nT || 1} เฟส**`).setFooter(foot())] });
+    .setDescription(`ความร่วมมือกับ ${p.proposer_code} มีผลแล้ว\nค่าเงินของท่านเป้าหมาย ${dir(p.impact_target)} ${sgn(p.impact_target)} ${nT ? `ทยอยปรับ **${nT} เฟส**` : "(ผลต่อค่าเงินแทบไม่เพิ่มแล้ว เพราะมีความร่วมมือสะสมมาก/ค่าเงินอยู่ในระดับสูง)"}`).setFooter(foot())] });
   await feed.post("events", { embeds: [new EmbedBuilder().setColor(COL.up).setTitle(`ความร่วมมือระหว่างประเทศสำเร็จ · ${p.title}`)
     .setDescription(`**${p.proposer_code}** และ **${p.target_code}** ตกลงร่วมกันแล้ว\nเป้าหมาย ${p.proposer_code} ${sgn(p.impact_proposer)} · ${p.target_code} ${sgn(p.impact_target)} (ทยอยปรับเป็นเฟส)`).setFooter(foot()).setTimestamp()] });
 }
@@ -196,7 +251,7 @@ export async function handle(i, say) {
   { const pb = await pairBlock(mine.code, tg.code); if (pb) return say(pb); }
   const [pend] = await q("select count(*) as n from coop_proposals where proposer_code=? and status='pending'", [mine.code]);
   if (pend.n >= 3) return say("ท่านมีข้อเสนอที่รอตอบรับอยู่ 3 รายการแล้ว กรุณารอผลก่อน");
-  const id = await create({ kind: k[1], title: `${k[0]}ระหว่าง ${mine.code} และ ${tg.code}`, detail: i.options.getString("detail"), proposer: mine.code, target: tg.code, impT: k[3] * m, impP: k[2] * m, source: "command" });
+  const id = await create({ kind: k[1], title: `${k[0]}ระหว่าง ${mine.code} และ ${tg.code}`, detail: i.options.getString("detail"), proposer: mine.code, target: tg.code, impT: k[3] * m, impP: k[2] * m, source: "command", createdBy: uid });
   if (!id) return say("มีข้อเสนอที่รอตอบรับถึงประเทศนี้อยู่แล้ว");
   return say(`ส่งข้อเสนอ #${id} ถึง ${tg.code} แล้ว ความร่วมมือจะมีผลต่อค่าเงินของทั้งสองฝ่ายเมื่ออีกฝ่ายกดยอมรับเท่านั้น (ภายใน ${OFFER_HOURS} ชั่วโมง)`);
 }

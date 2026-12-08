@@ -1,8 +1,8 @@
 /**
  * Thai Discord slash-command localizations.
- * The canonical names stay unchanged so existing handlers, autocomplete,
- * command routing and persisted data keep working. Discord shows these names
- * to members whose Discord client language is Thai (th).
+ * Canonical identifiers stay unchanged for handlers and routing. Discord
+ * displays Thai names/descriptions for Thai clients and English aliases for
+ * legacy Thai-named commands when the client is set to English.
  */
 export const THAI_COMMAND_NAMES = Object.freeze({
   revoke: "ยกเลิกบัญชี",
@@ -180,6 +180,12 @@ export const THAI_COMMAND_NAMES = Object.freeze({
   search: "ค้นหา",
   sell: "ขาย",
   sendall: "ส่งให้ทุกคน",
+  sender: "ผู้ส่ง",
+  recipient: "ผู้รับ",
+  subject: "หัวข้อ",
+  content: "เนื้อหา",
+  host: "เจ้าภาพ",
+  agenda: "วาระ",
   set: "ตั้งค่า",
   setpremium: "ตั้งส่วนต่างราคาทอง",
   setrate: "ปรับอัตราแลกเปลี่ยน",
@@ -217,6 +223,9 @@ export const THAI_COMMAND_NAMES = Object.freeze({
   type: "ประเภท",
   unassign: "ยกเลิกการกำหนด",
   union: "สหภาพสกุลเงิน",
+  "union-offer": "เสนอร่วมมือสหภาพ",
+  "cancel-offer": "ถอนข้อเสนอเดี่ยว",
+  members: "ประเทศสมาชิกที่เลือก",
   unit: "หน่วยน้ำหนัก",
   units: "จำนวนรอบ",
   unset: "ยกเลิกการตั้งค่า",
@@ -281,6 +290,56 @@ export const THAI_COMMAND_NAMES = Object.freeze({
   mode: "โหมดเจรจา",
   message: "ข้อความ",
   treasury: "คลังเงินและภาษี",
+  anijintime: "เวลาอนิจิน",
+  aniroom: "ห้องอานี",
+  archive_id: "รหัสชุดสำรอง",
+  bind: "ผูกข้อมูล",
+  bubblecheck: "ตรวจฟองสบู่",
+  count: "จำนวน",
+  decision: "คำตัดสิน",
+  course: "หลักสูตร",
+  credit: "สินเชื่อ",
+  crisis: "วิกฤต",
+  debit: "หักบัญชี",
+  deposit: "ฝากเงิน",
+  donate: "บริจาค",
+  draw: "ถอนเงิน",
+  "fee-consent": "ยินยอมค่าธรรมเนียม",
+  "fee-off": "ปิดค่าธรรมเนียม",
+  "fee-set": "ตั้งค่าธรรมเนียม",
+  "fee-status": "สถานะค่าธรรมเนียม",
+  fill: "กรอกข้อมูล",
+  forum: "ฟอรัม",
+  fx: "แลกเปลี่ยนเงิน",
+  grant: "มอบสิทธิ์",
+  learn: "เรียนรู้",
+  ledger: "บัญชีแยกประเภท",
+  log: "บันทึก",
+  "member-clear": "ล้างสมาชิก",
+  money: "เงิน",
+  notes: "บันทึกย่อ",
+  off: "ปิดใช้งาน",
+  permcheck: "ตรวจสิทธิ์",
+  policy: "นโยบาย",
+  pop: "ประชากร",
+  recover: "กู้คืน",
+  recover_history: "กู้คืนประวัติ",
+  refund: "คืนเงิน",
+  remind: "เตือน",
+  rp: "โรลเพลย์",
+  rpforum: "ฟอรัมโรลเพลย์",
+  "source-add": "เพิ่มแหล่งรายรับ",
+  "source-delete": "ลบแหล่งรายรับ",
+  "source-list": "ดูแหล่งรายรับ",
+  "source-restore": "คืนแหล่งรายรับ",
+  source_id: "รหัสแหล่งรายรับ",
+  time: "เวลา",
+  trim: "ตัดรายการ",
+  trims: "รายการที่ตัดออก",
+  unbind: "ยกเลิกการผูก",
+  untrim: "คืนรายการ",
+  withdraw: "ถอนเงิน",
+  world: "โลก",
 });
 
 /**
@@ -341,33 +400,639 @@ export const THAI_CONTEXTUAL_NAMES = Object.freeze({
   "serveradmin/status": "ตรวจสอบเซิร์ฟเวอร์",
   "serveradmin/block": "บล็อกเซิร์ฟเวอร์",
   "serveradmin/unblock": "ปลดบล็อกเซิร์ฟเวอร์",
+  "union-cooperation": "เสนอร่วมมือของสหภาพ",
+  "union-cooperation/target": "ประเทศเป้าหมาย",
+  "union-cooperation/from": "สหภาพต้นทาง",
+  "union-cooperation/scope": "รูปแบบการลงนาม",
+  "union-agreement": "สัญญาร่วมสหภาพ",
+  "union-agreement/list": "ดูสัญญา",
+  "union-agreement/cancel": "ถอนสัญญาหมู่",
+  "union-agreement/cancel/id": "เลขที่สัญญา",
+  "union-agreement/cancel-offer": "ถอนข้อเสนอเดี่ยว",
+  "union-agreement/cancel-offer/id": "เลขที่ข้อเสนอ",
+  "diplomatic-communique": "แถลงการณ์การทูต",
+  "diplomatic-communique/sender": "ผู้แถลง",
+  "diplomatic-communique/recipient": "ผู้รับสาร",
+  "diplomatic-communique/subject": "หัวข้อ",
+  "diplomatic-communique/content": "เนื้อหา",
+  "state-visit": "เยือนระดับรัฐ",
+  "state-visit/sender": "คณะผู้เยือน",
+  "state-visit/host": "ประเทศเจ้าภาพ",
+  "state-visit/agenda": "วาระการเยือน",
+  "state-visit/schedule": "กำหนดการ",
+  "บัญชี": "บัญชีผู้ดูแล",
+  "บัญชี/ตรวจสอบ": "ตรวจสอบบัญชี",
+  "บัญชี/ตรวจสอบ/ผู้ใช้": "สมาชิก",
+  "บัญชี/รายการ": "รายชื่อบัญชี",
+  "บัญชี/ประวัติ": "ประวัติการโอน",
+  "บัญชี/ประวัติ/รหัส": "รหัสสกุลเงิน",
+  "บัญชี/โอนย้าย": "โอนเจ้าของ",
+  "บัญชี/โอนย้าย/รหัส": "รหัสสกุลเงิน",
+  "บัญชี/โอนย้าย/เจ้าของใหม่": "เจ้าของใหม่",
+  "บัญชี/โอนย้าย/เหตุผล": "เหตุผล",
+  "บัญชี/โอนย้าย/ยืนยัน": "ยืนยัน",
+  "บัญชี/แจ้งเตือน": "แจ้งเตือนสมาชิก",
+  "บัญชี/แจ้งเตือน/ผู้ใช้": "สมาชิก",
+  "บัญชี/แจ้งเตือน/เปิด": "เปิดใช้งาน",
 });
 
-/** Add Thai labels recursively to Discord command JSON without changing IDs. */
+/** English aliases for legacy commands whose internal identifiers were Thai. */
+export const ENGLISH_COMMAND_NAMES = Object.freeze({
+  "บัญชี": "account-admin",
+  "ตรวจสอบ": "inspect",
+  "รายการ": "list",
+  "ประวัติ": "history",
+  "ผู้ใช้": "user",
+  "รหัส": "code",
+  "โอนย้าย": "transfer-owner",
+  "เจ้าของใหม่": "new-owner",
+  "เหตุผล": "reason",
+  "ยืนยัน": "confirm",
+  "แจ้งเตือน": "notifications",
+  "เปิด": "enabled",
+});
+const ENGLISH_CONTEXTUAL_NAMES = Object.freeze({
+  "บัญชี": "account-admin",
+  "บัญชี/ตรวจสอบ": "inspect",
+  "บัญชี/ตรวจสอบ/ผู้ใช้": "user",
+  "บัญชี/รายการ": "list",
+  "บัญชี/ประวัติ": "history",
+  "บัญชี/ประวัติ/รหัส": "currency-code",
+  "บัญชี/โอนย้าย": "transfer-owner",
+  "บัญชี/โอนย้าย/รหัส": "currency-code",
+  "บัญชี/โอนย้าย/เจ้าของใหม่": "new-owner",
+  "บัญชี/โอนย้าย/เหตุผล": "reason",
+  "บัญชี/โอนย้าย/ยืนยัน": "confirm",
+  "บัญชี/แจ้งเตือน": "notifications",
+  "บัญชี/แจ้งเตือน/ผู้ใช้": "user",
+  "บัญชี/แจ้งเตือน/เปิด": "enabled",
+});
+
+const ENGLISH_LABELS = Object.freeze({
+  "บัญชี": "account administration", "ตรวจสอบ": "inspect account", "รายการ": "account list",
+  "ประวัติ": "transfer history", "ผู้ใช้": "member", "รหัส": "currency code",
+  "โอนย้าย": "transfer ownership", "เจ้าของใหม่": "new owner", "เหตุผล": "reason",
+  "ยืนยัน": "confirmation", "แจ้งเตือน": "notifications", "เปิด": "enabled",
+  "เสนอร่วมมือของสหภาพ": "union cooperation", "สัญญาร่วมสหภาพ": "union agreements",
+  "ประเทศเป้าหมาย": "target country", "ดูสัญญา": "view agreements", "ถอนข้อเสนอ": "withdraw an offer",
+  "เลขที่สัญญา": "agreement number", "ถอนสัญญาหมู่": "withdraw a collective agreement",
+  "ถอนข้อเสนอเดี่ยว": "withdraw a bilateral offer", "เลขที่ข้อเสนอ": "offer number",
+});
+const THAI_DESCRIPTIONS = Object.freeze({
+  "union-cooperation": "เสนอความร่วมมือจากสหภาพของท่านไปยังประเทศหรือสหภาพอื่น โดยให้ผู้มีสิทธิ์ลงนามร่วมกัน",
+  "union-cooperation/target": "รหัสสกุลเงินหรือชื่อประเทศและสหภาพที่ต้องการเสนอความร่วมมือ",
+  "union-cooperation/from": "เลือกสหภาพต้นทาง หากไม่ระบุระบบจะเลือกสหภาพหลักของท่าน",
+  "union-cooperation/scope": "เลือกว่าให้สมาชิกทุกประเทศลงนาม หรือเลือกเฉพาะประเทศที่เข้าร่วม",
+  "union-cooperation/members": "เมื่อเลือกเฉพาะประเทศ ให้ระบุรหัสสกุลเงินหรือชื่อประเทศ คั่นด้วยเครื่องหมายจุลภาค",
+  "union-offer": "ส่งข้อเสนอความร่วมมือจากสหภาพไปยังประเทศอื่น โดยประเทศปลายทางต้องยอมรับก่อนจึงมีผล",
+  "union-offer/target": "รหัสสกุลเงินของประเทศปลายทาง",
+  "union-offer/from": "สหภาพต้นทาง",
+  "union-offer/kind": "ประเภทความร่วมมือที่เสนอ",
+  "union-offer/detail": "รายละเอียดและเงื่อนไขของข้อเสนอ",
+  "union-offer/size": "ขนาดหรือระดับของความร่วมมือ",
+  "union-agreement": "ดูและจัดการสัญญาความร่วมมือของสหภาพ",
+  "union-agreement/list": "ดูสัญญาความร่วมมือที่ท่านมีสิทธิ์ลงนามหรือเป็นผู้เสนอ",
+  "union-agreement/cancel": "ถอนสัญญาหมู่ที่ยังรอลงนามและท่านเป็นผู้เปิด",
+  "union-agreement/cancel/id": "หมายเลขสัญญาหมู่ที่ต้องการถอน",
+  "union-agreement/cancel-offer": "ถอนข้อเสนอความร่วมมือแบบทวิภาคีที่สหภาพของท่านส่งไว้",
+  "union-agreement/cancel-offer/id": "หมายเลขข้อเสนอที่ต้องการถอน",
+  "diplomatic-communique": "เผยแพร่แถลงการณ์ทางการทูตในนามประเทศหรือสหภาพของท่าน",
+  "diplomatic-communique/sender": "รหัสสกุลเงินประเทศหรือสหภาพที่เป็นผู้ออกแถลงการณ์",
+  "diplomatic-communique/recipient": "ประเทศ สหภาพ องค์กร หรือบุคคลที่ต้องการส่งแถลงการณ์ถึง",
+  "diplomatic-communique/subject": "หัวข้อของแถลงการณ์",
+  "diplomatic-communique/content": "เนื้อหาแถลงการณ์อย่างเป็นทางการ",
+  "state-visit": "ประกาศการเยือนระดับรัฐหรือคณะผู้แทนอย่างเป็นทางการ",
+  "state-visit/sender": "รหัสสกุลเงินประเทศหรือสหภาพของคณะผู้เยือน",
+  "state-visit/host": "ประเทศหรือองค์กรเจ้าภาพ",
+  "state-visit/agenda": "วัตถุประสงค์และวาระการเยือน",
+  "state-visit/schedule": "วันที่หรือกำหนดการเยือน",
+});
+
+const THAI_CHOICE_NAMES = Object.freeze({
+  "union-cooperation/scope/all": "ทุกประเทศสมาชิก",
+  "union-cooperation/scope/selected": "เฉพาะประเทศที่เลือก",
+  "union-offer/kind/trade": "ข้อตกลงการค้า",
+  "union-offer/kind/alliance": "พันธมิตรทางเศรษฐกิจ",
+  "union-offer/kind/aid": "ความช่วยเหลือทางการเงิน",
+  "union-offer/kind/project": "โครงการร่วมลงทุน",
+  "union-offer/kind/security": "ความร่วมมือด้านความมั่นคง",
+  "union-offer/size/minor": "เล็ก",
+  "union-offer/size/moderate": "ปานกลาง",
+  "union-offer/size/major": "ใหญ่",
+  "coop/propose/kind/trade": "ข้อตกลงการค้า",
+  "coop/propose/kind/alliance": "พันธมิตรทางเศรษฐกิจ",
+  "coop/propose/kind/aid": "ความช่วยเหลือทางการเงิน",
+  "coop/propose/kind/project": "โครงการร่วมลงทุน",
+  "coop/propose/kind/security": "ความร่วมมือด้านความมั่นคง",
+  "coop/propose/size/minor": "เล็ก",
+  "coop/propose/size/moderate": "ปานกลาง",
+  "coop/propose/size/major": "ใหญ่",
+  "event/rate/scope/state": "ระดับรัฐ (รายวัน)",
+  "event/rate/scope/multi": "หลายประเทศ (รายสัปดาห์)",
+  "event/rate/scope/all": "ทั่วโลก (ทุกสองสัปดาห์)",
+  "commerce/offer/mode/direct": "เจรจาโดยตรง",
+  "commerce/offer/mode/bot": "ใช้บอทเป็นตัวกลาง",
+  "logs/level/all": "บันทึกทุกประเภท",
+  "logs/level/warn": "คำเตือนและข้อผิดพลาด",
+  "logs/level/error": "ข้อผิดพลาดเท่านั้น",
+  "attack/preview/strategy/market": "แรงกดดันตลาด",
+  "attack/preview/strategy/trade": "แรงสะดุดทางการค้า",
+  "attack/preview/strategy/confidence": "แรงกดดันความเชื่อมั่น",
+  "attack/odds/strategy/market": "แรงกดดันตลาด",
+  "attack/odds/strategy/trade": "แรงสะดุดทางการค้า",
+  "attack/odds/strategy/confidence": "แรงกดดันความเชื่อมั่น",
+  "attack/preview/doctrine/careful": "ระมัดระวัง",
+  "attack/preview/doctrine/balanced": "สมดุล",
+  "attack/preview/doctrine/decisive": "บุกเต็มกำลัง",
+  "attack/odds/doctrine/careful": "ระมัดระวัง",
+  "attack/odds/doctrine/balanced": "สมดุล",
+  "attack/odds/doctrine/decisive": "บุกเต็มกำลัง",
+  "attack/defend/type/all": "เกราะสมดุล",
+  "attack/defend/type/market": "เกราะเสถียรภาพตลาด",
+  "attack/defend/type/trade": "เกราะห่วงโซ่อุปทาน",
+  "attack/defend/type/confidence": "เกราะความเชื่อมั่น",
+  "autochannel/set/topic/rates": "กระดานอัตราแลกเปลี่ยน",
+  "autochannel/set/topic/market": "ภาพรวมตลาด",
+  "autochannel/set/topic/news": "ข่าวสถานการณ์โลก",
+  "autochannel/set/topic/world": "สรุปสถานการณ์โลก",
+  "autochannel/set/topic/events": "เหตุการณ์",
+  "autochannel/set/topic/economy": "เศรษฐกิจโลก",
+  "autochannel/set/topic/treasury": "รายงานเงินในคลัง",
+  "autochannel/set/topic/commerce": "ตลาดการค้าโลก",
+  "autochannel/set/topic/promo": "โปรโมชั่นการค้า",
+  "autochannel/set/topic/gold": "ทองคำ",
+  "autochannel/set/topic/log": "บันทึกระบบ",
+  "autochannel/set/topic/tickets": "แผงเปิดห้องช่วยเหลือ",
+  "autochannel/set/topic/ticket_category": "หมวดหมู่ห้องช่วยเหลือ",
+  "autochannel/set/topic/ticket_ping_role": "ยศที่แจ้งเตือนในห้องช่วยเหลือ",
+  "autochannel/set/topic/ticket_ping_user": "สมาชิกที่แจ้งเตือนในห้องช่วยเหลือ",
+  "autochannel/set/topic/ticket_access_role": "ยศที่เข้าห้องช่วยเหลือได้",
+  "autochannel/set/topic/ticket_access_user": "สมาชิกที่เข้าห้องช่วยเหลือได้",
+  "autochannel/set/topic/guide": "คู่มือการใช้งาน",
+  "autochannel/set/topic/commands": "รายการคำสั่ง",
+  "autochannel/set/topic/rules": "ข้อกำหนดและกฎ",
+  "autochannel/set/topic/faq": "คำถามที่พบบ่อย",
+  "autochannel/set/topic/cooperation": "ทะเบียนข้อเสนอความร่วมมือ",
+  "autochannel/set/topic/union_registry": "ทะเบียนสหภาพและสมาชิก",
+  "autochannel/set/topic/currency_registry": "ทะเบียนสกุลเงินทั้งหมด",
+  "autochannel/clear/topic/rates": "กระดานอัตราแลกเปลี่ยน",
+  "autochannel/clear/topic/market": "ภาพรวมตลาด",
+  "autochannel/clear/topic/news": "ข่าวสถานการณ์โลก",
+  "autochannel/clear/topic/world": "สรุปสถานการณ์โลก",
+  "autochannel/clear/topic/events": "เหตุการณ์",
+  "autochannel/clear/topic/economy": "เศรษฐกิจโลก",
+  "autochannel/clear/topic/treasury": "รายงานเงินในคลัง",
+  "autochannel/clear/topic/commerce": "ตลาดการค้าโลก",
+  "autochannel/clear/topic/promo": "โปรโมชั่นการค้า",
+  "autochannel/clear/topic/gold": "ทองคำ",
+  "autochannel/clear/topic/log": "บันทึกระบบ",
+  "autochannel/clear/topic/tickets": "แผงเปิดห้องช่วยเหลือ",
+  "autochannel/clear/topic/ticket_category": "หมวดหมู่ห้องช่วยเหลือ",
+  "autochannel/clear/topic/ticket_ping_role": "ยศที่แจ้งเตือนในห้องช่วยเหลือ",
+  "autochannel/clear/topic/ticket_ping_user": "สมาชิกที่แจ้งเตือนในห้องช่วยเหลือ",
+  "autochannel/clear/topic/ticket_access_role": "ยศที่เข้าห้องช่วยเหลือได้",
+  "autochannel/clear/topic/ticket_access_user": "สมาชิกที่เข้าห้องช่วยเหลือได้",
+  "autochannel/clear/topic/guide": "คู่มือการใช้งาน",
+  "autochannel/clear/topic/commands": "รายการคำสั่ง",
+  "autochannel/clear/topic/rules": "ข้อกำหนดและกฎ",
+  "autochannel/clear/topic/faq": "คำถามที่พบบ่อย",
+  "autochannel/clear/topic/cooperation": "ทะเบียนข้อเสนอความร่วมมือ",
+  "autochannel/clear/topic/union_registry": "ทะเบียนสหภาพและสมาชิก",
+  "autochannel/clear/topic/currency_registry": "ทะเบียนสกุลเงินทั้งหมด",
+  "anijintime/convert/unit/ปี": "ปี",
+  "anijintime/convert/unit/เดือน": "เดือน",
+  "anijintime/convert/unit/ไตรมาส": "ไตรมาส",
+  "anijintime/convert/unit/วัน": "วัน",
+  "anijintime/convert/unit/ชั่วโมง": "ชั่วโมง",
+  "anijintime/convert/unit/นาที": "นาที",
+  "anijintime/convert/unit/วินาที": "วินาที",
+  "commerce/post/unit/ชิ้น": "ชิ้น",
+  "commerce/post/unit/ตัน": "ตัน",
+  "commerce/post/unit/ลัง": "ลัง",
+  "commerce/post/unit/หน่วย": "หน่วย",
+  "commerce/post/unit/เครื่อง": "เครื่อง",
+  "commerce/post/unit/สัญญา/หน่วยบริการ": "สัญญาหรือหน่วยบริการ",
+  "commerce/post/category/agri": "เกษตรกรรมและอาหาร",
+  "commerce/post/category/energy": "พลังงานและเชื้อเพลิง",
+  "commerce/post/category/mining": "แร่และวัตถุดิบ",
+  "commerce/post/category/industrial": "เครื่องจักรและอุตสาหกรรม",
+  "commerce/post/category/tech": "เทคโนโลยีและสินค้าดิจิทัล",
+  "commerce/post/category/service": "บริการและสัญญา",
+  "commerce/post/category/other": "สินค้าทั่วไปและอื่นๆ",
+  "roles/naming/mode/code": "รหัสสกุลเงิน",
+  "roles/naming/mode/name": "ชื่อสกุลเงิน",
+  "roles/naming/mode/country": "ชื่อประเทศ",
+  "roles/naming/mode/code_country": "รหัสและประเทศ",
+  "rate/sort/change": "การเปลี่ยนแปลงมากที่สุด",
+  "rate/sort/code": "รหัสสกุลเงิน",
+  "rate/sort/rate": "อัตราแลกเปลี่ยน",
+  "rate/sort/week": "แนวโน้มเจ็ดวัน",
+  "events/status/accepted": "ยอมรับแล้ว",
+  "events/status/declined": "ปฏิเสธแล้ว",
+  "events/status/expired": "หมดเวลาตอบรับ",
+  "events/status/pending": "รอตอบรับ",
+  "events/status/all": "ทุกสถานะ",
+  "rep/add/role/official": "เจ้าหน้าที่รัฐ น้ำหนักสอง",
+  "rep/add/role/rep": "ผู้แทน น้ำหนักหนึ่ง",
+});
+const ENGLISH_CHOICE_NAMES = Object.freeze({
+  // Collective union cooperation and bilateral union offers.
+  "union-cooperation/scope/all": "All member countries",
+  "union-cooperation/scope/selected": "Selected member countries",
+  "union-offer/kind/trade": "Trade agreement",
+  "union-offer/kind/alliance": "Economic alliance",
+  "union-offer/kind/aid": "Financial assistance",
+  "union-offer/kind/project": "Joint investment project",
+  "union-offer/kind/security": "Security cooperation",
+  "union-offer/size/minor": "Minor",
+  "union-offer/size/moderate": "Moderate",
+  "union-offer/size/major": "Major",
+  "coop/propose/kind/trade": "Trade agreement",
+  "coop/propose/kind/alliance": "Economic alliance",
+  "coop/propose/kind/aid": "Financial assistance",
+  "coop/propose/kind/project": "Joint investment project",
+  "coop/propose/kind/security": "Security cooperation",
+  "coop/propose/size/minor": "Minor",
+  "coop/propose/size/moderate": "Moderate",
+  "coop/propose/size/major": "Major",
+  // Union and treasury configuration.
+  "union/create/type/union": "Union",
+  "union/create/type/continent": "Continental bloc",
+  "union/create/type/shared": "Shared currency",
+  "union/settings/type/union": "Union",
+  "union/settings/type/continent": "Continental bloc",
+  "union/settings/type/shared": "Shared currency",
+  "union/treasury/source-add/type/donation": "Voluntary donations",
+  "union/treasury/source-add/type/contribution": "Agreed member contributions",
+  "union/treasury/source-add/type/membership_fee": "Membership fees",
+  "union/treasury/source-add/type/tax_share": "Shared tax revenue",
+  "union/treasury/source-add/type/grant": "Grants and assistance",
+  "union/treasury/source-add/type/service": "Service and project revenue",
+  "union/treasury/source-add/type/other": "Other income",
+  "union/treasury/source-edit/type/donation": "Voluntary donations",
+  "union/treasury/source-edit/type/contribution": "Agreed member contributions",
+  "union/treasury/source-edit/type/membership_fee": "Membership fees",
+  "union/treasury/source-edit/type/tax_share": "Shared tax revenue",
+  "union/treasury/source-edit/type/grant": "Grants and assistance",
+  "union/treasury/source-edit/type/service": "Service and project revenue",
+  "union/treasury/source-edit/type/other": "Other income",
+  "union/treasury/fee-consent/decision/accept": "Consent to the fee",
+  "union/treasury/fee-consent/decision/decline": "Decline or withdraw consent",
+  "union/treasury/spend/category/infrastructure": "Shared infrastructure",
+  "union/treasury/spend/category/emergency": "Emergency assistance",
+  "union/treasury/spend/category/development": "Economic and social development",
+  "union/treasury/spend/category/research": "Research and innovation",
+  "union/treasury/spend/category/administration": "Union administration",
+  "union/treasury/spend/category/other": "Other",
+  // Economy setup, debt and policy.
+  "economy/setup/preset/small": "Small agricultural state",
+  "economy/setup/preset/dev": "Developing economy",
+  "economy/setup/preset/mid": "Upper-middle-income economy",
+  "economy/setup/preset/high": "High-income small state",
+  "economy/setup/preset/power": "Major economic power",
+  "economy/setup/government/ประชาธิปไตย": "Democracy",
+  "economy/setup/government/ราชาธิปไตย": "Monarchy",
+  "economy/setup/government/สาธารณรัฐ": "Republic",
+  "economy/setup/government/สหพันธรัฐ": "Federation",
+  "economy/setup/government/เผด็จการ": "Autocracy",
+  "economy/setup/government/อื่นๆ": "Other",
+  "economy/borrow/source/domestic": "Domestic bonds",
+  "economy/borrow/source/foreign": "International markets",
+  "economy/borrow/source/awb": "Anijin World Bank loan",
+  "economy/borrow/source/country": "Loan from another country",
+  "economy/repay/source/domestic": "Domestic debt",
+  "economy/repay/source/foreign": "International-market debt",
+  "economy/repay/source/awb": "Anijin World Bank debt",
+  "economy/repay/source/country": "Debt to another country",
+  "economy/borrow/purpose/budget": "Budget support",
+  "economy/borrow/purpose/invest": "Infrastructure investment",
+  "economy/borrow/purpose/recovery": "Post-crisis recovery",
+  "economy/borrow/purpose/reserves": "Increase foreign reserves",
+  "economy/top/by/gdp": "GDP",
+  "economy/top/by/pc": "GDP per capita",
+  "economy/top/by/growth": "Economic growth",
+  "economy/top/by/pop": "Population",
+  "economy/top/by/infl": "Highest inflation",
+  "economy/top/by/debt": "Highest debt-to-GDP ratio",
+  "economy/top/by/res": "Foreign reserves",
+  "economy/top/by/treasury": "Net treasury",
+  "economy/admin/action/broadcast": "Send setup form to all unconfigured countries",
+  "economy/admin/action/tick": "Run an economic quarter now",
+  "economy/admin/action/unlock": "Unlock setup changes",
+  "economy/admin/action/set": "Change a numeric value",
+  "economy/admin/action/on": "Enable the economy system",
+  "economy/admin/action/off": "Disable the economy system",
+  "economy/admin/action/remove": "Delete a country profile",
+  // General market, event and admin choices.
+  "top/period/1": "24 hours",
+  "top/period/7": "7 days",
+  "top/period/30": "30 days",
+  "top/order/up": "Strongest appreciation",
+  "top/order/down": "Strongest depreciation",
+  "event/rate/scope/state": "State-level event (daily)",
+  "event/rate/scope/multi": "Multi-country event (weekly)",
+  "event/rate/scope/all": "Global event (every two weeks)",
+  "index/rate/sort/change": "Largest change",
+  "index/rate/sort/code": "Currency code",
+  "index/rate/sort/rate": "Exchange rate",
+  "index/rate/sort/week": "Seven-day trend",
+  "index/rate/status/accepted": "Accepted",
+  "index/rate/status/declined": "Declined",
+  "index/rate/status/expired": "Expired",
+  "index/rate/status/pending": "Awaiting response",
+  "index/rate/status/all": "All statuses",
+  "index/rate/role/official": "Government official (weight 2)",
+  "index/rate/role/rep": "Representative (weight 1)",
+  "rate/sort/change": "Largest change",
+  "rate/sort/code": "Currency code",
+  "rate/sort/rate": "Exchange rate",
+  "rate/sort/week": "Seven-day trend",
+  "events/status/accepted": "Accepted",
+  "events/status/declined": "Declined",
+  "events/status/expired": "Expired",
+  "events/status/pending": "Awaiting response",
+  "events/status/all": "All statuses",
+  "rep/add/role/official": "Government official (weight 2)",
+  "rep/add/role/rep": "Representative (weight 1)",
+  "tradeadmin/review/action/clear": "No violation (restore access)",
+  "tradeadmin/review/action/confirm": "Confirm violation (suspend account)",
+  "admin/alert/direction/above": "At or above threshold",
+  "admin/alert/direction/below": "At or below threshold",
+  "treasury/withdraw/source/reserves": "Foreign-exchange reserves",
+  "treasury/withdraw/source/invest": "Infrastructure investment fund",
+  "treasury/deposit/target/reserves": "Foreign-exchange reserves",
+  "treasury/deposit/target/invest": "Infrastructure investment fund",
+  "treasury/fx/action/reserve_in": "Add foreign income to reserves",
+  "treasury/fx/action/intervention": "Buy back currency and absorb liquidity",
+  "treasury/rp/mode/on": "Enable",
+  "treasury/rp/mode/off": "Disable",
+  "treasury/post/scope/summary": "Quarterly summary",
+  "treasury/post/scope/details": "Detailed country reports",
+  "anijintime/convert/direction/ani": "Anijin time to real-world time",
+  "anijintime/convert/direction/real": "Real-world time to Anijin time",
+  // Operational commands.
+  "roles/naming/mode/code": "Currency code (e.g. THB)",
+  "roles/naming/mode/name": "Currency name",
+  "roles/naming/mode/country": "Country name",
+  "roles/naming/mode/code_country": "Code and country",
+  "commerce/post/unit/ชิ้น": "Piece",
+  "commerce/post/unit/ตัน": "Metric ton",
+  "commerce/post/unit/ลัง": "Case",
+  "commerce/post/unit/หน่วย": "Unit",
+  "commerce/post/unit/เครื่อง": "Machine",
+  "commerce/post/unit/สัญญา/หน่วยบริการ": "Service contract",
+  "commerce/post/category/agri": "Agriculture and food",
+  "commerce/post/category/energy": "Energy and fuels",
+  "commerce/post/category/mining": "Minerals and raw materials",
+  "commerce/post/category/industrial": "Machinery and industry",
+  "commerce/post/category/tech": "Technology and digital products",
+  "commerce/post/category/service": "Services and contracts",
+  "commerce/post/category/other": "General goods and other",
+  "commerce/offer/mode/direct": "Direct negotiation",
+  "commerce/offer/mode/bot": "Bot-mediated negotiation",
+  "gold/price/unit/baht": "Thai baht-weight gold",
+  "gold/price/unit/gram": "Gram",
+  "gold/price/unit/oz": "Troy ounce",
+  "gold/price/unit/kg": "Kilogram",
+  "gold/price/purity/9999": "99.99% pure gold",
+  "gold/price/purity/965": "Thai gold, 96.5% purity",
+  "gold/price/purity/750": "18-karat gold, 75% purity",
+  "gold/price/purity/585": "14-karat gold, 58.5% purity",
+  "learn/course/mandatory": "Courses 1–2 (required)"
+  ,"learn/course/analysis": "Course 3 (advanced, optional)",
+  // Event catalogue.
+  "event/multi/event/m_pact": "Regional economic cooperation pact",
+  "event/multi/event/m_corridor": "Cross-border transport corridor",
+  "event/multi/event/m_boom": "Regional industrial expansion",
+  "event/multi/event/m_drought": "Cross-border drought and disasters",
+  "event/multi/event/m_plague": "Cross-border disease outbreak",
+  "event/multi/event/m_energy": "Regional energy crisis",
+  "event/multi/event/m_contagion": "Cross-border financial contagion",
+  "event/multi/event/m_tension": "Regional diplomatic tensions",
+  "event/multi/event/m_refugee": "Cross-border refugee crisis",
+  "event/all/event/a_recovery": "Global economic recovery",
+  "event/all/event/a_tech": "Global technology breakthrough",
+  "event/all/event/a_peace": "Global peace and cooperation agreement",
+  "event/all/event/a_liquidity": "Global liquidity expansion",
+  "event/all/event/a_recession": "Global recession",
+  "event/all/event/a_crisis": "Global financial crisis",
+  "event/all/event/a_oil": "Global energy price surge",
+  "event/all/event/a_pandemic": "Global pandemic",
+  "event/all/event/a_tradewar": "Global trade war",
+  "event/all/event/a_climate": "Global climate disaster",
+  "event/all/event/a_cyber": "Global financial cyberattack",
+  // Operational and administration choices.
+  "logs/level/all": "All logs",
+  "logs/level/warn": "Warnings and errors",
+  "logs/level/error": "Errors only",
+  "attack/preview/strategy/market": "Market pressure",
+  "attack/preview/strategy/trade": "Trade disruption",
+  "attack/preview/strategy/confidence": "Confidence pressure",
+  "attack/odds/strategy/market": "Market pressure",
+  "attack/odds/strategy/trade": "Trade disruption",
+  "attack/odds/strategy/confidence": "Confidence pressure",
+  "attack/preview/doctrine/careful": "Cautious doctrine",
+  "attack/preview/doctrine/balanced": "Balanced doctrine",
+  "attack/preview/doctrine/decisive": "Decisive doctrine",
+  "attack/odds/doctrine/careful": "Cautious doctrine",
+  "attack/odds/doctrine/balanced": "Balanced doctrine",
+  "attack/odds/doctrine/decisive": "Decisive doctrine",
+  "attack/defend/type/all": "Balanced shield",
+  "attack/defend/type/market": "Market stability shield",
+  "attack/defend/type/trade": "Supply-chain shield",
+  "attack/defend/type/confidence": "Market confidence shield",
+  "autochannel/set/topic/rates": "Exchange-rate board",
+  "autochannel/set/topic/market": "Market overview",
+  "autochannel/set/topic/news": "World situation news",
+  "autochannel/set/topic/world": "World situation summary",
+  "autochannel/set/topic/events": "Events",
+  "autochannel/set/topic/economy": "Global economy",
+  "autochannel/set/topic/treasury": "Treasury reports",
+  "autochannel/set/topic/commerce": "Global trade market",
+  "autochannel/set/topic/promo": "Trade promotions",
+  "autochannel/set/topic/gold": "Gold market",
+  "autochannel/set/topic/log": "System logs",
+  "autochannel/set/topic/tickets": "Support ticket panel",
+  "autochannel/set/topic/ticket_category": "Support ticket category",
+  "autochannel/set/topic/ticket_ping_role": "Role to notify in tickets",
+  "autochannel/set/topic/ticket_ping_user": "User to notify in tickets",
+  "autochannel/set/topic/ticket_access_role": "Role with ticket access",
+  "autochannel/set/topic/ticket_access_user": "User with ticket access",
+  "autochannel/set/topic/guide": "User guide",
+  "autochannel/set/topic/commands": "Command reference",
+  "autochannel/set/topic/rules": "Rules and terms",
+  "autochannel/set/topic/faq": "Frequently asked questions",
+  "autochannel/set/topic/cooperation": "Cooperation registry",
+  "autochannel/set/topic/union_registry": "Union and membership registry",
+  "autochannel/set/topic/currency_registry": "Currency registry",
+  "autochannel/clear/topic/rates": "Exchange-rate board",
+  "autochannel/clear/topic/market": "Market overview",
+  "autochannel/clear/topic/news": "World situation news",
+  "autochannel/clear/topic/world": "World situation summary",
+  "autochannel/clear/topic/events": "Events",
+  "autochannel/clear/topic/economy": "Global economy",
+  "autochannel/clear/topic/treasury": "Treasury reports",
+  "autochannel/clear/topic/commerce": "Global trade market",
+  "autochannel/clear/topic/promo": "Trade promotions",
+  "autochannel/clear/topic/gold": "Gold market",
+  "autochannel/clear/topic/log": "System logs",
+  "autochannel/clear/topic/tickets": "Support ticket panel",
+  "autochannel/clear/topic/ticket_category": "Support ticket category",
+  "autochannel/clear/topic/ticket_ping_role": "Role to notify in tickets",
+  "autochannel/clear/topic/ticket_ping_user": "User to notify in tickets",
+  "autochannel/clear/topic/ticket_access_role": "Role with ticket access",
+  "autochannel/clear/topic/ticket_access_user": "User with ticket access",
+  "autochannel/clear/topic/guide": "User guide",
+  "autochannel/clear/topic/commands": "Command reference",
+  "autochannel/clear/topic/rules": "Rules and terms",
+  "autochannel/clear/topic/faq": "Frequently asked questions",
+  "autochannel/clear/topic/cooperation": "Cooperation registry",
+  "autochannel/clear/topic/union_registry": "Union and membership registry",
+  "autochannel/clear/topic/currency_registry": "Currency registry",
+  "treasury/draw/category/defense": "Defense and security",
+  "treasury/draw/category/edu": "Education",
+  "treasury/draw/category/health": "Public health",
+  "treasury/draw/category/infra": "Infrastructure",
+  "treasury/draw/category/welfare": "Social welfare",
+  "treasury/draw/category/admin": "Public administration",
+  "treasury/draw/category/other": "Other spending",
+  "anijintime/convert/unit/ปี": "Year",
+  "anijintime/convert/unit/เดือน": "Month",
+  "anijintime/convert/unit/ไตรมาส": "Quarter",
+  "anijintime/convert/unit/วัน": "Day",
+  "anijintime/convert/unit/ชั่วโมง": "Hour",
+  "anijintime/convert/unit/นาที": "Minute",
+  "anijintime/convert/unit/วินาที": "Second",
+  "gold/price/unit/baht": "Thai baht-weight",
+  "commerce/post/category/agri": "Agriculture and food",
+  "commerce/post/category/energy": "Energy and fuels",
+  "commerce/post/category/mining": "Mining and raw materials",
+  "commerce/post/category/industrial": "Machinery and industry",
+  "commerce/post/category/tech": "Technology and digital goods",
+  "commerce/post/category/service": "Services and contracts",
+  "commerce/post/category/other": "General goods and other",
+  "commerce/list/category/agri": "Agriculture and food",
+  "commerce/list/category/energy": "Energy and fuels",
+  "commerce/list/category/mining": "Mining and raw materials",
+  "commerce/list/category/industrial": "Machinery and industry",
+  "commerce/list/category/tech": "Technology and digital goods",
+  "commerce/list/category/service": "Services and contracts",
+  "commerce/list/category/other": "General goods and other"
+});
+
+const hasThai = value => /[\u0E00-\u0E7F]/u.test(String(value || ""));
+const hasLatin = value => /[A-Za-z]/u.test(String(value || ""));
+const THAI_VALUE_FALLBACK = Object.freeze({
+  trade: "การค้า", alliance: "พันธมิตร", aid: "ความช่วยเหลือ", project: "โครงการ", security: "ความมั่นคง",
+  minor: "ขนาดเล็ก", moderate: "ขนาดปานกลาง", major: "ขนาดใหญ่", small: "ขนาดเล็ก", dev: "กำลังพัฒนา", mid: "รายได้ปานกลาง", high: "รายได้สูง", power: "มหาอำนาจ",
+  domestic: "ในประเทศ", foreign: "ต่างประเทศ", awb: "ธนาคารโลกอนิจิน", country: "ประเทศอื่น", budget: "งบประมาณ", invest: "การลงทุน", recovery: "การฟื้นฟู", reserves: "ทุนสำรอง",
+  gdp: "ผลิตภัณฑ์มวลรวม", pc: "รายได้ต่อหัว", growth: "การเติบโต", pop: "ประชากร", infl: "เงินเฟ้อ", debt: "หนี้สิน", res: "ทุนสำรอง", treasury: "เงินคลัง",
+  broadcast: "ประกาศ", tick: "ประมวลผลรอบ", unlock: "ปลดล็อก", set: "ตั้งค่า", on: "เปิด", off: "ปิด", remove: "ลบ",
+  state: "ระดับประเทศ", multi: "หลายประเทศ", all: "ทั้งหมด", change: "การเปลี่ยนแปลง", code: "รหัส", rate: "อัตรา", week: "แนวโน้มรายสัปดาห์",
+  accepted: "ยอมรับแล้ว", declined: "ปฏิเสธแล้ว", expired: "หมดอายุ", pending: "รอดำเนินการ", official: "เจ้าหน้าที่รัฐ", rep: "ผู้แทน", clear: "ไม่พบความผิด", confirm: "ยืนยันความผิด",
+  above: "สูงกว่าหรือเท่ากับ", below: "ต่ำกว่าหรือเท่ากับ", agri: "เกษตรกรรม", energy: "พลังงาน", mining: "เหมืองแร่", industrial: "อุตสาหกรรม", tech: "เทคโนโลยี", service: "บริการ", other: "อื่นๆ",
+  direct: "เจรจาโดยตรง", bot: "ผ่านบอท", baht: "บาททองคำ", gram: "กรัม", oz: "ออนซ์", kg: "กิโลกรัม", defense: "กลาโหม", edu: "การศึกษา", health: "สาธารณสุข", infra: "โครงสร้างพื้นฐาน", welfare: "สวัสดิการ", admin: "บริหารราชการ",
+  reserve_in: "เพิ่มทุนสำรอง", intervention: "แทรกแซงตลาด", careful: "ระมัดระวัง", balanced: "สมดุล", decisive: "บุกหนัก", market: "ตลาด", confidence: "ความเชื่อมั่น", warn: "คำเตือน", error: "ข้อผิดพลาด",
+  "9999": "ทองคำบริสุทธิ์ 99.99 เปอร์เซ็นต์", "965": "ทองคำความบริสุทธิ์ 96.5 เปอร์เซ็นต์", "750": "ทองคำ 18 กะรัต", "585": "ทองคำ 14 กะรัต",
+});
+const ENGLISH_VALUE_FALLBACK = Object.freeze({
+});
+function pureThaiChoice(raw, rawValue) {
+  if (THAI_VALUE_FALLBACK[rawValue]) return THAI_VALUE_FALLBACK[rawValue];
+  if (hasThai(raw)) {
+    const thaiOnly = raw.replace(/[A-Za-z][A-Za-z0-9_-]*/gu, "").replace(/[·:|]+/gu, " ").replace(/[()]/gu, " ").replace(/\s+/gu, " ").trim();
+    if (hasThai(thaiOnly)) return thaiOnly;
+  }
+  if (/^\d+(?:\.\d+)?%?$/.test(raw)) return raw;
+  const mapped = THAI_VALUE_FALLBACK[rawValue.toLowerCase()];
+  if (mapped) return mapped;
+  // Unknown internal enum values must never leak English into the Thai menu.
+  return /^\d+(?:\.\d+)?%?$/u.test(rawValue) ? `ตัวเลือก ${rawValue}` : "ตัวเลือกอื่น";
+}
+function pureEnglishChoice(raw, rawValue) {
+  if (ENGLISH_VALUE_FALLBACK[rawValue]) return ENGLISH_VALUE_FALLBACK[rawValue];
+  if (!hasThai(raw)) return raw;
+  const cleanValue = rawValue.replace(/[_-]+/gu, " ").trim();
+  if (/^\d+(?:\.\d+)?%?$/.test(raw)) return raw;
+  const latin = raw.match(/[A-Za-z][A-Za-z0-9 _-]*/gu)?.join(" ").replace(/\s+/gu, " ").trim();
+  if (latin && latin.toLowerCase() !== cleanValue.toLowerCase()) return latin;
+  if (/^[A-Za-z0-9 _-]+$/u.test(cleanValue) && cleanValue) return cleanValue.replace(/\b\w/g, ch => ch.toUpperCase());
+  return "Other option";
+}
+// Discord CHAT_INPUT command and option names must be 1-32 characters and
+// match its supported name character set. Thai labels therefore omit spaces
+// and punctuation; descriptions and choice labels remain natural language.
+function normalizeSlashName(value) {
+  return Array.from(String(value || "").normalize("NFKC")
+    .replace(/\s+/gu, "")
+    .replace(/[^\p{L}\p{N}\p{sc=Thai}_-]/gu, ""))
+    .slice(0, 32)
+    .join("");
+}
+
+function localDescription(value, pathKey, thaiName, englishName, locale, isRoot) {
+  if (locale === "th") {
+    if (THAI_DESCRIPTIONS[pathKey]) return THAI_DESCRIPTIONS[pathKey];
+    if (!hasLatin(value.description)) return value.description;
+    return isRoot ? `ใช้${thaiName}` : value.type === 1 || value.type === 2 ? `ดำเนินการ${thaiName}` : `ระบุ${thaiName}`;
+  }
+  if (!hasThai(value.description)) return value.description;
+  return isRoot ? `Manage ${englishName}` : value.type === 1 || value.type === 2 ? `Run ${englishName}` : `Specify ${englishName}`;
+}
+
+/** Apply complete Thai/English localization recursively while preserving canonical handler identifiers. */
 export function localizeCommandJSON(value, parentPath = []) {
   if (Array.isArray(value)) return value.map(item => localizeCommandJSON(item, parentPath));
   if (!value || typeof value !== "object") return value;
 
-  // Discord command, subcommand and option objects all have both name/description.
-  // Choice objects have no description, so their already-human labels are left alone.
   const isNamedCommandPart = typeof value.name === "string" && typeof value.description === "string";
   const path = isNamedCommandPart ? [...parentPath, value.name] : parentPath;
   const pathKey = path.join("/");
   const out = {};
   for (const [key, child] of Object.entries(value)) {
-    out[key] = key === "options" && Array.isArray(child)
+    out[key] = (key === "options" || key === "choices") && Array.isArray(child)
       ? child.map(item => localizeCommandJSON(item, path))
       : localizeCommandJSON(child, parentPath);
   }
 
   if (isNamedCommandPart) {
     const thaiName = THAI_CONTEXTUAL_NAMES[pathKey] || THAI_COMMAND_NAMES[value.name];
-    if (thaiName) {
-      out.name_localizations = {
-        ...(value.name_localizations || {}),
-        th: thaiName,
-      };
+    const englishName = ENGLISH_CONTEXTUAL_NAMES[pathKey] || ENGLISH_COMMAND_NAMES[value.name];
+    const labels = {};
+    const safeThaiName = thaiName ? normalizeSlashName(thaiName) : "";
+    const safeEnglishName = englishName ? normalizeSlashName(englishName).toLowerCase() : "";
+    if (safeThaiName && safeThaiName !== value.name) labels.th = safeThaiName;
+    if (safeEnglishName && safeEnglishName !== value.name) {
+      labels["en-US"] = safeEnglishName;
+      labels["en-GB"] = safeEnglishName;
     }
+    if (Object.keys(labels).length) out.name_localizations = { ...(value.name_localizations || {}), ...labels };
+
+    const thaiLabel = thaiName || value.name;
+    const englishLabel = englishName || ENGLISH_LABELS[value.name] || value.name.replace(/[_-]+/g, " ");
+    const descriptions = {};
+    const thDescription = localDescription(value, pathKey, thaiLabel, englishLabel, "th", parentPath.length === 0);
+    if (thDescription && thDescription !== value.description) descriptions.th = thDescription.slice(0, 100);
+    const enDescription = localDescription(value, pathKey, thaiLabel, englishLabel, "en-US", parentPath.length === 0);
+    if (enDescription && enDescription !== value.description) {
+      descriptions["en-US"] = enDescription.slice(0, 100);
+      descriptions["en-GB"] = enDescription.slice(0, 100);
+    }
+    if (Object.keys(descriptions).length) out.description_localizations = { ...(value.description_localizations || {}), ...descriptions };
+  } else if (typeof value.name === "string" && Object.prototype.hasOwnProperty.call(value, "value")) {
+    const choicePath = parentPath.join("/");
+    const choiceKey = `${choicePath}/${String(value.value)}`;
+    const rawChoice = String(value.name || "").trim();
+    const rawValue = String(value.value ?? "").trim();
+    const thaiChoice = THAI_CHOICE_NAMES[choiceKey] || pureThaiChoice(rawChoice, rawValue);
+    const englishChoice = ENGLISH_CHOICE_NAMES[choiceKey] || pureEnglishChoice(rawChoice, rawValue);
+    const labels = {};
+    if (thaiChoice && hasThai(thaiChoice) && !hasLatin(thaiChoice)) labels.th = thaiChoice.slice(0, 100);
+    if (englishChoice && hasLatin(englishChoice) && !hasThai(englishChoice)) {
+      labels["en-US"] = englishChoice.slice(0, 100);
+      labels["en-GB"] = englishChoice.slice(0, 100);
+    }
+    if (Object.keys(labels).length) out.name_localizations = { ...(value.name_localizations || {}), ...labels };
   }
   return out;
 }

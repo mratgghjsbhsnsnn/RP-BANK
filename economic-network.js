@@ -54,10 +54,24 @@ export async function syncEconomicNetworkEdges({ force = false } = {}) {
       left join currencies l on l.code=d.lender
       where d.status='active' and d.kind='country' and d.lender is not null`),
     q(`select c.proposer_code,c.target_code,c.impact_proposer,c.impact_target,
-        coalesce(p.kind,'rp') as proposer_kind,coalesce(t.kind,'rp') as target_kind
+        coalesce(p.kind,'rp') as proposer_kind,coalesce(t.kind,'rp') as target_kind,'cooperation' as relation
       from coop_proposals c left join currencies p on p.code=c.proposer_code
       left join currencies t on t.code=c.target_code
-      where c.status='accepted' and c.proposer_code<>c.target_code`),
+      where c.status='accepted' and c.proposer_code<>c.target_code
+      union all
+      select c.source_union_code as proposer_code,c.target_code,0 as impact_proposer,0 as impact_target,
+        'union' as proposer_kind,coalesce(t.kind,c.target_kind,'rp') as target_kind,'union_cooperation' as relation
+      from union_cooperation_contracts c left join currencies t on t.code=c.target_code
+      where c.status='accepted' and c.source_union_code<>c.target_code and coalesce(c.signing_scope,'all')='all'
+      union all
+      select s.member_code as proposer_code,c.target_code,0 as impact_proposer,0 as impact_target,
+        'rp' as proposer_kind,coalesce(t.kind,c.target_kind,'rp') as target_kind,'union_cooperation_selected' as relation
+      from union_cooperation_contracts c
+      join union_cooperation_signers s on s.contract_id=c.id
+      left join currencies t on t.code=c.target_code
+      where c.status='accepted' and coalesce(c.signing_scope,'all')='selected'
+        and s.status='signed' and s.side in ('source','both') and s.member_code is not null
+        and c.source_union_code<>c.target_code`),
     q(`select cr.region_id,cr.code,coalesce(c.kind,'rp') as kind from currency_regions cr
       join currencies c on c.code=cr.code order by cr.region_id,cr.code`),
     q("select code,gdp from economies where gdp>0"),
@@ -81,10 +95,14 @@ export async function syncEconomicNetworkEdges({ force = false } = {}) {
   }
   for (const row of coops) {
     const strength = clamp(0.22 + (Math.abs(Number(row.impact_proposer) || 0) + Math.abs(Number(row.impact_target) || 0)) * 0.015, 0.2, 0.5);
-    const proposerNode = row.proposer_kind === "union" ? unionNode(row.proposer_code) : countryNode(row.proposer_code);
+    const selectedUnionBeneficiary = row.relation === "union_cooperation_selected";
+    const proposerNode = selectedUnionBeneficiary ? countryNode(row.proposer_code)
+      : row.proposer_kind === "union" ? unionNode(row.proposer_code) : countryNode(row.proposer_code);
     const targetNode = row.target_kind === "union" ? unionNode(row.target_code) : countryNode(row.target_code);
-    edges.push(dynamicEdge(proposerNode, targetNode, "cooperation", strength, `coop:${row.proposer_code}:${row.target_code}`));
-    edges.push(dynamicEdge(targetNode, proposerNode, "cooperation", strength, `coop:${row.proposer_code}:${row.target_code}:reverse`));
+    const relation = String(row.relation || "") .startsWith("union_cooperation") ? "union_cooperation" : "cooperation";
+    const edgeWeight = selectedUnionBeneficiary ? clamp(strength * 0.92, 0.18, 0.46) : strength;
+    edges.push(dynamicEdge(proposerNode, targetNode, relation, edgeWeight, `${relation}:${row.proposer_code}:${row.target_code}`));
+    edges.push(dynamicEdge(targetNode, proposerNode, relation, edgeWeight, `${relation}:${row.proposer_code}:${row.target_code}:reverse`));
   }
   // Region nodes act as hubs (hyper-edges). This connects every currency in a region
   // without an O(n²) pairwise edge explosion or an arbitrary 80-country cutoff.
@@ -94,7 +112,7 @@ export async function syncEconomicNetworkEdges({ force = false } = {}) {
     edges.push(dynamicEdge(member, region, "regional", 0.16, `region:${row.region_id}:${row.code}:in`));
     edges.push(dynamicEdge(region, member, "regional", 0.16, `region:${row.region_id}:${row.code}:out`));
   }
-  await q("update economic_network_edges set active=0 where relation in ('union_member','foreign_credit','cooperation','regional')");
+  await q("update economic_network_edges set active=0 where relation in ('union_member','foreign_credit','cooperation','union_cooperation','regional')");
   await storeEdges(edges);
   await q("update economic_network_edges set active=0 where expires_at is not null and expires_at<=datetime('now')");
   await q("delete from economic_network_edges where active=0 and expires_at is not null and expires_at<=datetime('now','-180 days')");
