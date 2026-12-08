@@ -4,7 +4,7 @@ import {
 } from "discord.js";
 import { ctx, q, qBatch, sq, dm, COL, foot, unix } from "./lib.js";
 import { syncEconomicNetworkEdges } from "./economic-network.js";
-import { createUnionOffer } from "./coop.js";
+import { createUnionOffer, addTermOptions, readTermOptions, KIND_CHOICES, CoopRefusal } from "./coop.js";
 import {
   buildSignerRoster, selectSourceMembers, decideSigner, summarizeSigners,
   collectiveOutcome, beneficiaryCodes,
@@ -225,16 +225,19 @@ async function createContract(i, say) {
 }
 
 async function createUnionOfferCommand(i, say) {
+  let termsInput;
+  try { termsInput = readTermOptions(i); } catch (e) { if (e instanceof CoopRefusal) return say(e.message); throw e; }
   const result = await createUnionOffer({
     actorId: i.user.id,
     target: i.options.getString("target"),
     unionCode: i.options.getString("from"),
     kind: i.options.getString("kind"),
     detail: i.options.getString("detail"),
-    size: i.options.getString("size") || "moderate",
+    size: termsInput.size || "moderate",
+    termsInput,
   });
   if (!result.ok) return say(result.message || "ไม่สามารถส่งข้อเสนอความร่วมมือจากสหภาพได้");
-  return say(`ส่งข้อเสนอความร่วมมือจากสหภาพ ${result.unionCode} ไปยังประเทศ ${result.targetCode} แล้ว · เลขข้อเสนอ #${result.id}\nประเทศปลายทางจะได้รับข้อเสนอแบบเดียวกับความร่วมมือระหว่างประเทศทั่วไป และต้องกดยอมรับก่อนจึงเกิดผลต่อค่าเงินและโครงข่ายเศรษฐกิจ`);
+  return say(`ส่งข้อเสนอความร่วมมือจากสหภาพ ${result.unionCode} ไปยังประเทศ ${result.targetCode} แล้ว · เลขข้อเสนอ #${result.id}\nประเทศปลายทางจะได้รับข้อเสนอแบบเดียวกับความร่วมมือระหว่างประเทศทั่วไป และต้องกดยอมรับก่อนจึงเกิดผลต่อค่าเงินและโครงข่ายเศรษฐกิจ\nดูเงื่อนไขและผลวิเคราะห์ได้ด้วย /coop view id:${result.id}`);
 }
 
 async function listContracts(i, say) {
@@ -294,20 +297,11 @@ export const commands = [
       { name: "Selected member countries", value: "selected" },
     ))
     .addStringOption(o => o.setName("members").setDescription("Required for selected scope: comma-separated member currency codes or country names").setMaxLength(400)),
-  new SlashCommandBuilder().setName("union-offer").setDescription("Send an ordinary bilateral cooperation offer from your union to a country")
+  addTermOptions(new SlashCommandBuilder().setName("union-offer").setDescription("Send an ordinary bilateral cooperation offer from your union to a country")
     .addStringOption(o => o.setName("target").setDescription("Target country currency code").setRequired(true).setMaxLength(8).setAutocomplete(true))
-    .addStringOption(o => o.setName("kind").setDescription("Type of cooperation").setRequired(true).addChoices(
-      { name: "Trade agreement", value: "trade" },
-      { name: "Economic alliance", value: "alliance" },
-      { name: "Financial aid", value: "aid" },
-      { name: "Joint investment project", value: "project" },
-      { name: "Security cooperation", value: "security" },
-    ))
+    .addStringOption(o => o.setName("kind").setDescription("Type of cooperation").setRequired(true).addChoices(...Object.entries(KIND_CHOICES).map(([value, k]) => ({ name: k[0], value }))))
     .addStringOption(o => o.setName("detail").setDescription("Proposal details").setRequired(true).setMaxLength(500))
-    .addStringOption(o => o.setName("from").setDescription("Source union (optional; defaults to your primary union)").setMaxLength(8).setAutocomplete(true))
-    .addStringOption(o => o.setName("size").setDescription("Expected scale").addChoices(
-      { name: "Minor", value: "minor" }, { name: "Moderate", value: "moderate" }, { name: "Major", value: "major" },
-    )),
+    .addStringOption(o => o.setName("from").setDescription("Source union (optional; defaults to your primary union)").setMaxLength(8).setAutocomplete(true))),
   new SlashCommandBuilder().setName("union-agreement").setDescription("View or manage your union cooperation agreements")
     .addSubcommand(s => s.setName("list").setDescription("List agreements involving you"))
     .addSubcommand(s => s.setName("cancel").setDescription("Withdraw a pending collective agreement you opened")
