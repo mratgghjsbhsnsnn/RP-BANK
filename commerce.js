@@ -257,10 +257,10 @@ async function remove(i, say) {
 }
 
 // ================= ดีลและการเจรจา =================
-async function makeDeal(i, say, { mode, qtyOverride = null, priceOverride = null, note = null, listingId = null } = {}) {
+async function makeDeal(i, say, { mode, qtyOverride = null, priceOverride = null, note = null, listingId = null, requirePublic = false } = {}) {
   const g = await gate(i, say); if (g.err) return say(g.err);
   const id = listingId ?? i.options.getInteger("id");
-  const l = (await q("select * from trade_listings where id=? and status='active'", [id]))[0];
+  const l = (await q("select * from trade_listings where id=? and status='active' and (?=0 or secret=0)", [id, requirePublic ? 1 : 0]))[0];
   if (!l) return say("ไม่พบรายการที่เปิดขายด้วยรหัสนี้");
   if (l.seller_id === i.user.id) return say("ไม่สามารถเสนอซื้อสินค้าของตนเองได้");
   // รายการลับ: ไม่ขึ้นในตลาดสาธารณะ แต่ผู้ขายเชิญคู่ค้าเฉพาะเจาะจงผ่าน /commerce offer รหัสรายการได้ (ทุกขั้นตอนไม่ลงฟีด)
@@ -657,3 +657,64 @@ export async function tick() {
   } catch (e) { console.error("commerce.tick:", e.message); }
 }
 
+
+// ---------- Agent action adapters (called only after the explicit approval button) ----------
+function agentInteraction(userId, values = {}) {
+  return {
+    user: { id: String(userId) },
+    options: {
+      getInteger: name => values[name] == null ? null : Number(values[name]),
+      getNumber: name => values[name] == null ? null : Number(values[name]),
+      getString: name => values[name] == null ? null : String(values[name]),
+      getBoolean: name => values[name] == null ? null : Boolean(values[name]),
+    },
+  };
+}
+
+export async function createDealOfferForAgent({ userId, listingId, quantity, unitPrice = null, mode = "direct", message = "ข้อเสนอซื้อผ่านอานี Agent" } = {}) {
+  const uid = String(userId || "");
+  const id = Number(listingId), qty = Number(quantity), price = unitPrice == null ? null : Number(unitPrice);
+  if (!uid || !Number.isSafeInteger(id) || id <= 0 || !(qty > 0) || (price != null && !(price > 0))) return { ok: false, message: "ข้อมูลข้อเสนอซื้อไม่ถูกต้อง" };
+  // Recheck public visibility at execution time, not only when the approval card was created.
+  const [currentListing] = await q("select status,secret from trade_listings where id=?", [id]);
+  if (!currentListing || currentListing.status !== "active" || Number(currentListing.secret) !== 0) return { ok: false, message: "รายการสินค้านี้ไม่เปิดขายแบบสาธารณะแล้ว หรือถูกปิด/ลบ/เปลี่ยนเป็นรายการลับ" };
+  const [prior] = await q("select coalesce(max(id),0) as id from trade_deals where buyer_id=? and listing_id=?", [uid, id]);
+  const priorId = Number(prior?.id || 0);
+  let result = null;
+  const fake = agentInteraction(uid, { id, qty, price, message });
+  await makeDeal(fake, async value => { result = value; return value; }, { mode: mode === "bot" ? "bot" : "direct", qtyOverride: qty, priceOverride: price, note: String(message || "").slice(0, 600), listingId: id, requirePublic: true });
+  const [deal] = await q("select id,buyer_code,seller_code,qty,unit_price,total_usd,status from trade_deals where buyer_id=? and listing_id=? and id>? order by id desc limit 1", [uid, id, priorId]);
+  if (!deal || deal.status !== "proposed") return { ok: false, message: typeof result === "string" ? result : "ระบบสร้างข้อเสนอซื้อไม่สำเร็จ กรุณาตรวจเงื่อนไขและเงินคงคลัง" };
+  return { ok: true, dealId: deal.id, buyer: deal.buyer_code, seller: deal.seller_code, quantity: Number(deal.qty), unitPriceUsd: Number(deal.unit_price), totalUsd: Number(deal.total_usd),
+    note: "สร้างข้อเสนอซื้อแล้ว ผู้ขายต้องตอบรับและทั้งสองฝ่ายต้องเซ็นแยกกันก่อนส่งมอบ" };
+}
+
+export async function signTradeDealForAgent({ userId, dealId } = {}) {
+  const uid = String(userId || ""), id = Number(dealId);
+  if (!uid || !Number.isSafeInteger(id) || id <= 0) return { ok: false, message: "บัญชีผู้ใช้หรือรหัสดีลไม่ถูกต้อง" };
+  const [before] = await q("select * from trade_deals where id=? and (buyer_id=? or seller_id=?)", [id, uid, uid]);
+  if (!before) return { ok: false, message: "ดีลนี้ไม่ใช่ของผู้ใช้ปัจจุบัน" };
+  if (before.status !== "agreed") return { ok: false, message: `ดีลยังไม่อยู่ในสถานะตกลงราคา (สถานะปัจจุบัน: ${DEAL_TH[before.status] || before.status})` };
+  const column = String(before.buyer_id) === uid ? "buyer_signed" : "seller_signed";
+  if (Number(before[column] || 0)) return { ok: false, message: "บัญชีนี้ลงนามในดีลนี้ไปแล้ว" };
+  let result;
+  await signDeal(agentInteraction(uid, { id }), async value => { result = value; return value; });
+  const [after] = await q("select status,buyer_signed,seller_signed from trade_deals where id=?", [id]);
+  if (!after || !Number(after[column] || 0)) return { ok: false, message: typeof result === "string" ? result : "ระบบยังไม่ได้บันทึกลายเซ็น" };
+  return { ok: true, dealId: id, signedBy: String(before.buyer_id) === uid ? "buyer" : "seller", status: after.status,
+    note: after.status === "signed" ? "ทั้งสองฝ่ายลงนามครบแล้ว รอผู้ขายส่งมอบ" : "บันทึกลายเซ็นของผู้ใช้แล้ว รออีกฝ่ายลงนาม" };
+}
+
+export async function executeTradeDeliveryForAgent({ userId, dealId } = {}) {
+  const uid = String(userId || ""), id = Number(dealId);
+  if (!uid || !Number.isSafeInteger(id) || id <= 0) return { ok: false, message: "บัญชีผู้ใช้หรือรหัสดีลไม่ถูกต้อง" };
+  const [before] = await q("select id,buyer_code,buyer_id,seller_code,seller_id,qty,total_usd,status from trade_deals where id=? and seller_id=?", [id, uid]);
+  if (!before) return { ok: false, message: "เฉพาะผู้ขายเจ้าของดีลนี้เท่านั้นที่ส่งมอบได้" };
+  if (before.status !== "signed") return { ok: false, message: `ต้องเซ็นสัญญาครบทั้งสองฝ่ายก่อน (สถานะปัจจุบัน: ${DEAL_TH[before.status] || before.status})` };
+  let result;
+  await execute(agentInteraction(uid, { id }), async value => { result = value; return value; });
+  const [after] = await q("select status from trade_deals where id=?", [id]);
+  if (after?.status !== "executed") return { ok: false, message: typeof result === "string" ? result : "การส่งมอบไม่สำเร็จ ระบบไม่ได้ยืนยันธุรกรรม" };
+  return { ok: true, dealId: id, buyer: before.buyer_code, seller: before.seller_code, quantity: Number(before.qty), totalUsd: Number(before.total_usd),
+    note: "ส่งมอบและบันทึกผลทางเศรษฐกิจแล้ว" };
+}

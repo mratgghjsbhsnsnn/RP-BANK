@@ -9,7 +9,7 @@ export const REGISTRY_TOPICS = {
   currency_registry: { th: "ทะเบียนสกุลเงินทั้งหมด", about: "ทะเบียนสกุลเงินทุกประเภทในระบบ พร้อมชื่อ ประเทศ/องค์กร เจ้าของ และอัตราแลกเปลี่ยน" },
 };
 
-const STATUS = { pending: "รอตอบรับ", accepted: "ยอมรับแล้ว", declined: "ปฏิเสธแล้ว", expired: "หมดเวลา", cancelled: "ยกเลิกแล้ว" };
+const STATUS = { pending: "รอตอบรับ", accepted: "ยอมรับแล้ว", declined: "ปฏิเสธแล้ว", expired: "หมดเวลา", cancelled: "ยกเลิกแล้ว", ended: "ครบกำหนดแล้ว" };
 const MEMBER_STATUS = { active: "สมาชิกปัจจุบัน", left: "ถอนตัวแล้ว" };
 const KIND = { rp: "สกุลเงินประเทศ", union: "สกุลเงินรวม", real: "สกุลเงินจริง", gold: "ทองคำ" };
 const clean = (x, max = 120) => String(x ?? "-").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").slice(0, max);

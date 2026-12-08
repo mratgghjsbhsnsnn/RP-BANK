@@ -40,6 +40,7 @@ import * as economy from "./economy.js";
 import * as ra from "./reanalysis.js";
 import * as aimodels from "./aimodels.js";
 import * as ani from "./ani.js";                  // อานี: ผู้ช่วยสนทนาแบบ @mention แยกจาก AI วิเคราะห์หลัก
+import * as agent from "./agent.js";                // อานี Agent: API Key รายผู้ใช้ เข้ารหัสก่อนเก็บใน D1
 import * as recheck from "./currency-recheck.js";
 import * as featc from "./featcontract.js";          // v5.0 สัญญาระบบตลาดโลก/เศรษฐกิจขยาย (แยกจากสัญญาหลัก ไม่ลบของเดิม)
 import * as commerce from "./commerce.js";            // v5.0 ตลาดการค้าโลก ดีล เจรจา บอทกลาง และศุลกากร
@@ -1044,12 +1045,12 @@ const commands = [
   serverAccess.command,
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
   ...attack.commands, ...region.commands, ...economy.commands, ...treasury.commands, ...perms.commands, ...anitime.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...unionCooperation.commands, ...diplomaticRp.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
-  ...featc.commands, ...commerce.commands, ...bw.commands, ...training.commands, ...countryForums.commands, ...ani.commands,
+  ...featc.commands, ...commerce.commands, ...bw.commands, ...training.commands, ...countryForums.commands, ...ani.commands, ...agent.commands,
 ];
 const COMMANDS_WITH_VISIBILITY = applyCommandVisibility(commands, ADMIN);
 
 // รายการตัวจัดการต้องตรงกับลำดับ dispatch ด้านล่างเสมอ เพื่อให้ตรวจเส้นทางคำสั่งได้จากจุดเดียว
-const COMMAND_HANDLERS = [events, feed, logger, extras, trade, webacct, coop, unionCooperation, diplomaticRp, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, perms, anitime, ra, aimodels, recheck, featc, commerce, bw, training, countryForums, ani];
+const COMMAND_HANDLERS = [events, feed, logger, extras, trade, webacct, coop, unionCooperation, diplomaticRp, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, perms, anitime, ra, aimodels, recheck, featc, commerce, bw, training, countryForums, ani, agent];
 const DIRECT_COMMAND_ROUTES = new Set([
   "help", "helpadmin", "market", "convert", "createcurrency", "situation", "notify", "audit",
   "analyze", "delcurrency", "addreal", "rep", "contract", "announce", "watch", "dbusage",
@@ -1079,7 +1080,7 @@ ani.setCommandReference([...commandDefinitions.values()]);
 
 const ADMIN_CMDS = new Set(ADMIN_ONLY_COMMANDS);
 const ownerCurrencyLimitForRuntime = kind => effectiveOwnerCurrencyLimit(kind, E.UNION_MAX);
-const EPH = new Set(["rpforum", "treasury", "permcheck", "anijintime", "serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "learn", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "union-offer", "diplomatic-communique", "state-visit", "pressure", "logs", "บัญชี", "bubblecheck"]);
+const EPH = new Set(["rpforum", "treasury", "permcheck", "anijintime", "serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "learn", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "union-offer", "diplomatic-communique", "state-visit", "pressure", "logs", "บัญชี", "bubblecheck", "agent", "ผู้ช่วย"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -1200,7 +1201,7 @@ async function sendContract(uid, code, payload) {
 }
 
 async function onCommand(i) {
-  const n = i.commandName;
+  const n = ["agent", "ผู้ช่วย"].includes(i.commandName) ? "agent" : i.commandName;
   const sub = i.options.getSubcommand(false);
   if ((ADMIN_CMDS.has(n) || (n === "audit" && !["code", "why"].includes(sub))) && !hasAdmin(i)) return i.editReply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ" });
   // InteractionCreate จะ defer ก่อนตรวจนโยบาย/เรียก D1 เพื่อให้ Discord รับคำสั่งภายใน deadline
@@ -1965,6 +1966,7 @@ bot.on(Events.InteractionCreate, async i => {
     if (i.isButton()) {
       const [kind, act, arg] = i.customId.split(":");
       console.log(`[btn] ${i.user?.tag || i.user?.id} (${i.user?.id}) ${i.customId}`);
+      if (kind === "agent") return await agent.onButton(i);
       if (kind === "rc") return await recheck.onButton(i, act, arg);
       if (kind === "ev") return await events.onButton(i, act, arg);
       if (kind === "coop") return await coop.onButton(i, act, arg);
@@ -1980,6 +1982,7 @@ bot.on(Events.InteractionCreate, async i => {
       if (kind === "uc") return await unionCooperation.onButton(i, act, arg);
       return;
     }
+    if (i.isModalSubmit?.() && i.customId.startsWith("agent:key:")) return await agent.onModal(i);
     if (i.isModalSubmit?.() && i.customId.startsWith("learn:")) return await training.onModal(i);
     if (i.isModalSubmit?.() && i.customId.startsWith("trm:")) return await treasury.onModal(i);
     if (i.isStringSelectMenu?.() && i.customId.startsWith("rg:")) return await region.onSelect(i);
@@ -1991,7 +1994,8 @@ bot.on(Events.InteractionCreate, async i => {
       return;
     }
     const t0 = Date.now(), sub = (() => { try { return i.options.getSubcommand(false) || ""; } catch { return ""; } })();
-    const opts = (i.options?.data || []).flatMap(o => o.options ? o.options : [o]).map(o => `${o.name}=${String(o.value ?? "").replace(/\s+/g, " ").slice(0, 60)}`).join(" ");
+    // Agent prompts may contain private text or credentials: never copy option values into logs.
+    const opts = ["agent", "ผู้ช่วย"].includes(i.commandName) ? "" : (i.options?.data || []).flatMap(o => o.options ? o.options : [o]).map(o => `${o.name}=${String(o.value ?? "").replace(/\s+/g, " ").slice(0, 60)}`).join(" ");
     console.log(`[cmd] ${i.user?.tag || i.user?.id} (${i.user?.id}) /${i.commandName}${sub ? " " + sub : ""}${opts ? " " + opts : ""} | ack=${ackElapsedMs}ms policy=${policyElapsedMs}ms`);
     // v5.0.6: กันค้าง "กำลังคิด": หากเกิน 25 วินาทียังไม่ตอบ แจ้งผู้ใช้ว่ากำลังประมวลผล (คำตอบจริงจะมาแทนที่ข้อความนี้)
     const watchdog = setTimeout(() => {

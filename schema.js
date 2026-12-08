@@ -959,6 +959,36 @@ export const SCHEMA = [
      primary key (user_id, version)
    );`,
   `create index if not exists ix_fa_version on feat_acks(version, status);`,
+  // API credentials for each user's personal AI Agent. The API key is AES-256-GCM ciphertext only.
+  `create table if not exists agent_credentials (
+     guild_id text not null,
+     user_id text not null,
+     provider text not null check(provider in ('openrouter','google','groq')),
+     model text not null,
+     encrypted_key text,
+     created_at text default (datetime('now')),
+     updated_at text default (datetime('now')),
+     primary key (guild_id,user_id)
+   );`,
+  `create index if not exists ix_agent_credentials_updated on agent_credentials(updated_at);`,
+  // Agent write operations are staged as single-use approvals. Payloads contain action data only, never provider credentials.
+  `create table if not exists agent_action_approvals (
+     id integer primary key autoincrement,
+     guild_id text not null,
+     requester_id text not null,
+     action_type text not null,
+     payload_json text not null,
+     status text not null default 'pending' check(status in ('pending','executing','executed','rejected','expired','failed')),
+     result_text text,
+     created_at text default (datetime('now')),
+     expires_at text not null,
+     approved_at text,
+     approved_by text,
+     executed_at text
+   );`,
+  `create index if not exists ix_agent_approvals_owner on agent_action_approvals(guild_id,requester_id,status,id);`,
+  `create index if not exists ix_agent_approvals_expiry on agent_action_approvals(status,expires_at);`,
+
 ];
 
 // คอลัมน์ใหม่ของตารางเดิม (เพิ่มได้ครั้งเดียว: ถ้ามีอยู่แล้วให้ข้าม)
@@ -1028,6 +1058,10 @@ const ALTERS = [
   "alter table union_cooperation_contracts add column signing_scope text not null default 'all'",
   "alter table union_cooperation_signers add column member_code text",
   "alter table coop_proposals add column created_by text",
+  // v5.0.52: เงื่อนไขสนธิสัญญา (ประเภท ขนาด ระยะเวลา ภาคเศรษฐกิจ วงเงิน ฯลฯ) ผลวิเคราะห์ และวันสิ้นสุดข้อตกลง
+  "alter table coop_proposals add column terms text",
+  "alter table coop_proposals add column analysis text",
+  "alter table coop_proposals add column ends_at text",
 ];
 
 // ตรวจและเพิ่มคอลัมน์ให้ตาราง Ticket ที่มีอยู่ก่อนหน้า โดยไม่ลบหรือสร้างตารางทับข้อมูลเดิม
