@@ -338,7 +338,7 @@ export const THAI_COMMAND_NAMES = Object.freeze({
   trims: "รายการที่ตัดออก",
   unbind: "ยกเลิกการผูก",
   untrim: "คืนรายการ",
-  withdraw: "ถอนเงิน",
+  withdraw: "ถอนเงินสด",
   world: "โลก",
 });
 

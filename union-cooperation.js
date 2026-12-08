@@ -296,7 +296,6 @@ export const commands = [
     .addStringOption(o => o.setName("members").setDescription("Required for selected scope: comma-separated member currency codes or country names").setMaxLength(400)),
   new SlashCommandBuilder().setName("union-offer").setDescription("Send an ordinary bilateral cooperation offer from your union to a country")
     .addStringOption(o => o.setName("target").setDescription("Target country currency code").setRequired(true).setMaxLength(8).setAutocomplete(true))
-    .addStringOption(o => o.setName("from").setDescription("Source union (optional; defaults to your primary union)").setMaxLength(8).setAutocomplete(true))
     .addStringOption(o => o.setName("kind").setDescription("Type of cooperation").setRequired(true).addChoices(
       { name: "Trade agreement", value: "trade" },
       { name: "Economic alliance", value: "alliance" },
@@ -305,6 +304,7 @@ export const commands = [
       { name: "Security cooperation", value: "security" },
     ))
     .addStringOption(o => o.setName("detail").setDescription("Proposal details").setRequired(true).setMaxLength(500))
+    .addStringOption(o => o.setName("from").setDescription("Source union (optional; defaults to your primary union)").setMaxLength(8).setAutocomplete(true))
     .addStringOption(o => o.setName("size").setDescription("Expected scale").addChoices(
       { name: "Minor", value: "minor" }, { name: "Moderate", value: "moderate" }, { name: "Major", value: "major" },
     )),
