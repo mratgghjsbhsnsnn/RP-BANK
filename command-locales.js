@@ -529,6 +529,10 @@ const THAI_DESCRIPTIONS = Object.freeze({
 });
 
 const THAI_CHOICE_NAMES = Object.freeze({
+  // Preserve official provider brand names in the Thai setup menu.
+  "agent/setup/provider/openrouter": "OpenRouter",
+  "agent/setup/provider/google": "Google AI Studio",
+  "agent/setup/provider/groq": "Groq",
   "union-cooperation/scope/all": "ทุกประเทศสมาชิก",
   "union-cooperation/scope/selected": "เฉพาะประเทศที่เลือก",
   "union-offer/kind/trade": "ข้อตกลงการค้า",
@@ -656,6 +660,9 @@ const THAI_CHOICE_NAMES = Object.freeze({
   "rep/add/role/rep": "ผู้แทน น้ำหนักหนึ่ง",
 });
 const ENGLISH_CHOICE_NAMES = Object.freeze({
+  "agent/setup/provider/openrouter": "OpenRouter",
+  "agent/setup/provider/google": "Google AI Studio",
+  "agent/setup/provider/groq": "Groq",
   // Collective union cooperation and bilateral union offers.
   "union-cooperation/scope/all": "All member countries",
   "union-cooperation/scope/selected": "Selected member countries",
@@ -1052,7 +1059,7 @@ export function localizeCommandJSON(value, parentPath = []) {
     const thaiChoice = THAI_CHOICE_NAMES[choiceKey] || pureThaiChoice(rawChoice, rawValue);
     const englishChoice = ENGLISH_CHOICE_NAMES[choiceKey] || pureEnglishChoice(rawChoice, rawValue);
     const labels = {};
-    if (thaiChoice && hasThai(thaiChoice) && !hasLatin(thaiChoice)) labels.th = thaiChoice.slice(0, 100);
+    if (thaiChoice && ((hasThai(thaiChoice) && !hasLatin(thaiChoice)) || Object.hasOwn(THAI_CHOICE_NAMES, choiceKey))) labels.th = thaiChoice.slice(0, 100);
     if (englishChoice && hasLatin(englishChoice) && !hasThai(englishChoice)) {
       labels["en-US"] = englishChoice.slice(0, 100);
       labels["en-GB"] = englishChoice.slice(0, 100);
