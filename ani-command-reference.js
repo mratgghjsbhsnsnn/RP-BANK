@@ -1,11 +1,10 @@
 // Build a user-safe, up-to-date command reference from Discord slash-command JSON.
 import { splitChunks } from "./ani-knowledge.js";
 
-const PUBLIC_ROOT_COMMANDS = new Set([
-  "createcurrency", "mycurrency", "rate", "market", "convert", "events", "situation",
-  "economy", "treasury", "union", "trade", "coop", "commerce", "contract", "region",
-  "terms", "dealterms", "gold", "help",
-]);
+// เดิมใช้รายการอนุญาตแบบตายตัว ทำให้คำสั่งใหม่ (/agent, /dispute, /attack, ความร่วมมือสหภาพ ฯลฯ) ไม่เคยเข้าสู่ความรู้ของอานี
+// ตอนนี้ดึงคำสั่งที่ผู้ใช้ทั่วไปเห็นทั้งหมดอัตโนมัติ และตัดเฉพาะคำสั่งที่เป็นเครื่องมือของผู้ดูแลระบบ/เซิร์ฟเวอร์
+// (คำสั่งที่ตั้งสิทธิ์ผู้ดูแลระบบอยู่แล้วจะถูกกรองจากสิทธิ์หรือจากรายการที่ผู้เรียกส่งมา)
+const EXCLUDED_ROOT_COMMANDS = new Set(["reanalyze", "permcheck", "rpforum", "serveradmin", "web"]);
 const HIDDEN_SUBCOMMANDS = new Set([
   "admin", "review", "sendall", "pending", "resend", "remove", "reset", "purge",
 ]);
@@ -29,7 +28,7 @@ export function buildCommandReference(commandDefinitions = []) {
   const chunks = [];
   const docs = [];
   for (const command of commandDefinitions) {
-    if (!command || !PUBLIC_ROOT_COMMANDS.has(command.name)) continue;
+    if (!command || EXCLUDED_ROOT_COMMANDS.has(command.name)) continue;
     if (command.default_member_permissions != null) continue;
     const commandTitle = `/${command.name}`;
     const sections = [`# ${commandTitle}\n${clean(command.description)}`];

@@ -5,8 +5,8 @@ import {
 } from "discord.js";
 import { q, E } from "./lib.js";
 import {
-  AGENT_PROVIDERS, decryptAgentSecret, encryptAgentSecret, redactAgentInput, runAgent,
-  splitAgentText, validateAgentModel, validateAgentProvider,
+  AGENT_PROVIDERS, decryptAgentSecret, describeAgentError, encryptAgentSecret, redactAgentInput, runAgent,
+  splitAgentText, testAgentConnection, validateAgentModel, validateAgentProvider,
 } from "./agent-core.js";
 import * as agentActions from "./agent-actions.js";
 
@@ -32,6 +32,7 @@ const command = new SlashCommandBuilder()
   .addSubcommand(s => s.setName("chat").setDescription("สั่งงานอานี Agent")
     .addStringOption(o => o.setName("prompt").setDescription("งานที่ต้องการให้อานีดำเนินการ").setRequired(true).setMaxLength(4000)))
   .addSubcommand(s => s.setName("status").setDescription("ตรวจสอบการตั้งค่า Agent ของตนเอง"))
+  .addSubcommand(s => s.setName("test").setDescription("ทดสอบการเชื่อมต่อ API จริงด้วยคีย์และโมเดลที่ตั้งไว้"))
   .addSubcommand(s => s.setName("remove").setDescription("ลบการตั้งค่าและ API Key ของตนเอง"));
 
 export const commands = [command];
@@ -88,18 +89,44 @@ async function status(i, say) {
   return say({ content: `**สถานะอานี Agent**\nผู้ให้บริการ: **${providerLabel(row.provider)}**\nโมเดล: \`${row.model}\`\nAPI Key: **${keyState}**\nปรับปรุงล่าสุด: ${row.updated_at || "ไม่ทราบ"}`, components: row.encrypted_key ? [] : [keyButton(i.user.id)] });
 }
 
+// ถอดรหัสคีย์ของผู้ใช้ปัจจุบัน; คืน { apiKey } หรือ { problem } เป็นข้อความ/payload สำหรับตอบผู้ใช้
+function openUserKey(row, i) {
+  const keyProblem = masterKeyError();
+  if (keyProblem) return { problem: `${keyProblem}\nAPI Key ที่เข้ารหัสไว้จะไม่สามารถถอดรหัสได้จนกว่าจะตั้งค่ากุญแจหลักเดิมกลับมา` };
+  try { return { apiKey: decryptAgentSecret(row.encrypted_key, KEY_MASTER(), aad(i.guildId, i.user.id)) }; }
+  catch { return { problem: { content: "ถอดรหัส API Key ไม่สำเร็จ อาจเกิดจากการเปลี่ยน `AGENT_ENCRYPTION_KEY` หรือข้อมูลรับรองเสียหาย กรุณากรอก API Key ใหม่", components: [keyButton(i.user.id)] } }; }
+}
+
+async function connectionReport(row, apiKey) {
+  try {
+    const result = await testAgentConnection({ provider: row.provider, model: row.model, apiKey });
+    return { ok: true, text: `เชื่อมต่อ **${providerLabel(row.provider)}** สำเร็จ · โมเดล \`${row.model}\` ตอบกลับใน ${(result.latencyMs / 1000).toFixed(1)} วินาที` };
+  } catch (error) {
+    console.warn(`[agent] connection test failed provider=${row.provider} status=${Number(error?.status) || 0} code=${String(error?.message || "").slice(0, 48)}`);
+    return { ok: false, text: describeAgentError(error, providerLabel(row.provider)) };
+  }
+}
+
+async function testConnection(i, say) {
+  const row = await getConfig(i.guildId, i.user.id);
+  if (!row) return say("ยังไม่ได้ตั้งค่า Agent ใช้ `/agent setup` เพื่อเลือกผู้ให้บริการและโมเดลก่อน");
+  if (!row.encrypted_key) return say({ content: "ยังไม่มี API Key กรุณากรอกผ่านปุ่มด้านล่างก่อนทดสอบ", components: [keyButton(i.user.id)] });
+  const opened = openUserKey(row, i);
+  if (opened.problem) return say(opened.problem);
+  let apiKey = opened.apiKey;
+  try {
+    const report = await connectionReport(row, apiKey);
+    return say({ content: report.ok ? `✅ ${report.text}\nใช้ \`/agent chat\` ได้เลย` : `❌ ${report.text}`, components: report.ok ? [] : [keyButton(i.user.id)] });
+  } finally { apiKey = ""; }
+}
+
 async function chat(i, say) {
   const row = await getConfig(i.guildId, i.user.id);
   if (!row) return say("ยังไม่ได้ตั้งค่า Agent ใช้ `/agent setup` ก่อนนะ");
   if (!row.encrypted_key) return say({ content: "ยังไม่มี API Key กรุณาตั้งค่าผ่านปุ่มด้านล่าง", components: [keyButton(i.user.id)] });
-  const keyProblem = masterKeyError();
-  if (keyProblem) return say(`${keyProblem}\nAPI Key ที่เข้ารหัสไว้จะไม่สามารถถอดรหัสได้จนกว่าจะตั้งค่ากุญแจหลักเดิมกลับมา`);
-
-  let apiKey;
-  try { apiKey = decryptAgentSecret(row.encrypted_key, KEY_MASTER(), aad(i.guildId, i.user.id)); }
-  catch {
-    return say({ content: "ถอดรหัส API Key ไม่สำเร็จ อาจเกิดจากการเปลี่ยน `AGENT_ENCRYPTION_KEY` หรือข้อมูลรับรองเสียหาย กรุณากรอก API Key ใหม่", components: [keyButton(i.user.id)] });
-  }
+  const opened = openUserKey(row, i);
+  if (opened.problem) return say(opened.problem);
+  let apiKey = opened.apiKey;
 
   const prompt = i.options.getString("prompt", true).trim();
   const key = sessionKey(i.guildId, i.user.id);
@@ -116,7 +143,8 @@ async function chat(i, say) {
         return request;
       },
     });
-    const answer = String(result.answer || "").trim() || "ยังไม่ได้รับคำตอบจากโมเดล ลองเรียกอีกครั้งนะ";
+    let answer = String(result.answer || "").trim() || "ยังไม่ได้รับคำตอบจากโมเดล ลองเรียกอีกครั้งนะ";
+    if (result.toolsUnavailable) answer = `_หมายเหตุ: โมเดล \`${row.model}\` ไม่รองรับการเรียกเครื่องมือ จึงตอบโดยไม่ได้อ่านข้อมูลจากฐานข้อมูลและสร้างคำขออนุมัติไม่ได้ ใช้โมเดลที่รองรับ function calling หากต้องการให้ Agent จัดการงานให้_\n\n${answer}`;
     const nextHistory = [...history, { role: "user", content: safePrompt }, { role: "assistant", content: answer }].slice(-MAX_HISTORY);
     sessions.set(key, { at: Date.now(), messages: nextHistory });
     for (const [id, value] of sessions) if (Date.now() - value.at > SESSION_TTL_MS) sessions.delete(id);
@@ -128,16 +156,11 @@ async function chat(i, say) {
       if (card) await i.followUp({ ...card, ...eph, allowedMentions: { parse: [] } });
     }
   } catch (error) {
-    // Do not log provider response bodies, API credentials, or the user's prompt.
+    // ไม่บันทึกเนื้อหา prompt หรือคีย์ลง log; แสดงเฉพาะข้อความผิดพลาดที่ล้างคีย์แล้วให้เจ้าของคำสั่งเห็น (ephemeral)
     const status = Number(error?.status) || 0;
     const code = String(error?.message || "");
-    console.warn(`[agent] request failed provider=${row.provider} status=${status} code=${code.slice(0, 48)}`);
-    let errorText = "อานี Agent ติดต่อผู้ให้บริการไม่สำเร็จหรือใช้เวลานานเกินกำหนด กรุณาลองอีกครั้งและตรวจสถานะ API ของผู้ให้บริการ";
-    if (status === 401 || status === 403) errorText = "ผู้ให้บริการปฏิเสธ API Key นี้ กรุณาตรวจสอบคีย์และสิทธิ์การใช้งาน แล้วตั้งค่าใหม่";
-    else if (status === 404) errorText = "ไม่พบโมเดลนี้ หรือโมเดลไม่รองรับการเรียกเครื่องมือ กรุณาตรวจรหัสโมเดลและความสามารถด้าน tool/function calling ของรุ่นนั้น";
-    else if (status === 429) errorText = "ผู้ให้บริการแจ้งว่าเกินโควตาหรือเรียกถี่เกินไป กรุณาตรวจเครดิตและ rate limit ของ API Key";
-    else if (status === 400) errorText = "คำขอถูกผู้ให้บริการปฏิเสธ โมเดลอาจไม่รองรับเครื่องมือของ Agent หรือรูปแบบคำขอนี้ กรุณาลองโมเดลที่รองรับ function calling";
-    else if (code === "AGENT_TOOL_ROUND_LIMIT" || code === "AGENT_TOOL_CALL_LIMIT") errorText = "งานนี้ต้องใช้เครื่องมือหลายรอบเกินขอบเขตความปลอดภัยที่ตั้งไว้ ลองแบ่งเป็นงานย่อยนะ";
+    console.warn(`[agent] request failed provider=${row.provider} model=${row.model} status=${status} code=${code.slice(0, 48)}`);
+    const errorText = describeAgentError(error, providerLabel(row.provider));
     await say(errorText);
     // If tool calls already created approval records before the provider failed, still expose
     // their private approval cards so the user can review/reject them instead of leaving orphans.
@@ -158,13 +181,14 @@ export async function handle(i, say) {
   if (sub === "setup") return configure(i, say);
   if (sub === "chat") return chat(i, say);
   if (sub === "status") return status(i, say);
+  if (sub === "test") return testConnection(i, say);
   if (sub === "remove") {
     await q("delete from agent_credentials where guild_id=? and user_id=?", [String(i.guildId), String(i.user.id)]);
     await q("update agent_action_approvals set status='rejected',result_text='Agent configuration removed' where guild_id=? and requester_id=? and status='pending'", [String(i.guildId), String(i.user.id)]);
     sessions.delete(sessionKey(i.guildId, i.user.id));
     return say("ลบการตั้งค่าและ API Key ที่เข้ารหัสของท่านออกจากฐานข้อมูลแล้ว");
   }
-  return say("ใช้ `/agent setup`, `/agent chat`, `/agent status` หรือ `/agent remove`");
+  return say("ใช้ `/agent setup`, `/agent chat`, `/agent test`, `/agent status` หรือ `/agent remove`");
 }
 
 export async function onButton(i) {
@@ -188,22 +212,32 @@ export async function onModal(i) {
   if (action !== "key" || String(ownerId) !== String(i.user.id) || !i.guildId) {
     return i.reply({ content: "คำขอตั้งค่าไม่ถูกต้องหรือหมดอายุแล้ว", ...eph });
   }
+  // ตอบรับก่อน แล้วค่อยบันทึก/ทดสอบการเชื่อมต่อ (การทดสอบอาจใช้หลายวินาที เกินเวลา 3 วินาทีของ Discord)
+  await i.deferReply(eph);
   const keyProblem = masterKeyError();
-  if (keyProblem) return i.reply({ content: keyProblem, ...eph });
+  if (keyProblem) return i.editReply({ content: keyProblem });
   const value = i.fields.getTextInputValue("api_key").trim().replace(/^Bearer\s+/i, "");
   let row;
   try { row = await getConfig(i.guildId, i.user.id); }
-  catch { return i.reply({ content: "อ่านการตั้งค่าไม่สำเร็จ กรุณาลองใหม่", ...eph }); }
-  if (!row) return i.reply({ content: "ไม่พบการตั้งค่า Agent กรุณาใช้ `/agent setup` อีกครั้ง", ...eph });
+  catch { return i.editReply({ content: "อ่านการตั้งค่าไม่สำเร็จ กรุณาลองใหม่" }); }
+  if (!row) return i.editReply({ content: "ไม่พบการตั้งค่า Agent กรุณาใช้ `/agent setup` อีกครั้ง" });
   try {
     const ciphertext = encryptAgentSecret(value, KEY_MASTER(), aad(i.guildId, i.user.id));
     await q(`update agent_credentials set encrypted_key=?,updated_at=datetime('now') where guild_id=? and user_id=?`,
       [ciphertext, String(i.guildId), String(i.user.id)]);
-    return i.reply({ content: `บันทึก API Key ของ **${providerLabel(row.provider)}** แบบเข้ารหัสแล้ว คีย์จะไม่ถูกแสดงในข้อความหรือสถานะของบอท`, ...eph });
   } catch (error) {
     const message = error?.message === "INVALID_AGENT_API_KEY" ? "รูปแบบ API Key ไม่ถูกต้อง กรุณาตรวจสอบแล้วลองใหม่" : "ไม่สามารถเข้ารหัสและบันทึก API Key ได้ กรุณาตรวจ Environment และฐานข้อมูล";
-    return i.reply({ content: message, ...eph });
+    return i.editReply({ content: message });
   }
+  // ทดสอบเชื่อมต่อจริงทันที เพื่อให้รู้ว่าคีย์/โมเดลใช้ได้ก่อนเริ่มสั่งงาน
+  const report = await connectionReport(row, value);
+  const saved = `บันทึก API Key ของ **${providerLabel(row.provider)}** แบบเข้ารหัสแล้ว คีย์จะไม่ถูกแสดงในข้อความหรือสถานะของบอท`;
+  return i.editReply({
+    content: report.ok
+      ? `${saved}\n✅ ${report.text}\nใช้ \`/agent chat\` ได้เลย`
+      : `${saved}\n❌ ทดสอบเชื่อมต่อไม่ผ่าน: ${report.text}`,
+    components: report.ok ? [] : [keyButton(i.user.id)],
+  });
 }
 
 export const _agentModuleTest = { aad, sessionKey, masterKeyError, SESSION_TTL_MS, MAX_HISTORY };

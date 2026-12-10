@@ -330,7 +330,7 @@ export function pickOpenRouterModel(models) {
   const score = m => { let s = Math.min(Number(m.context_length || 0), 262144) / 100000; for (const [re, b] of FAMILY) if (re.test(m.id)) { s += b; break; } const sz = /(\d+)b/i.exec(m.id); if (sz) s += Math.min(Number(sz[1]), 400) / 10; return s; };
   return cands.sort((a, b) => score(b) - score(a))[0]?.id || null;
 }
-async function getJSON(url, headers = {}) { const r = await fetch(url, { headers }); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); }
+async function getJSON(url, headers = {}) { const r = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) }); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); }
 // ค้นหาโมเดลที่ใช้ได้ตอนนี้ แล้วจำไว้ (kind = gemini | openrouter | groq | all)
 export async function discoverModels(kind = "all", { force = false } = {}) {
   const out = {};
@@ -421,8 +421,20 @@ function durationMs(value) {
   return total;
 }
 
+// ทุกการเรียก AI ต้องมีเวลาสูงสุด ไม่เช่นนั้นผู้ให้บริการที่ค้างจะทำให้คำสั่งค้างที่ "กำลังคิด" ตลอดไป
+const AI_HTTP_TIMEOUT_MS = Math.max(10_000, Math.min(180_000, Number(process.env.AI_HTTP_TIMEOUT_MS) || 60_000));
 async function post(url, headers, body) {
-  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+  let r;
+  try {
+    r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(AI_HTTP_TIMEOUT_MS) });
+  } catch (cause) {
+    if (cause?.name === "TimeoutError" || cause?.name === "AbortError") {
+      const e = new Error(`AI ไม่ตอบกลับภายใน ${Math.round(AI_HTTP_TIMEOUT_MS / 1000)} วินาที`);
+      e.status = 408; e.timedOut = true;
+      throw e;
+    }
+    throw cause;
+  }
   let j = null; try { j = await r.json(); } catch { /* ไม่ใช่ JSON */ }
   if (!r.ok) {
     const message = j?.error?.message || j?.message || JSON.stringify(j?.error || j || "");
@@ -542,6 +554,7 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
           await discoverModels(p.kind, { force: true });
           break;
         }
+        if (e.timedOut) { cooldown.set(p.name, now() + 30000); break; }   // ผู้ให้บริการค้าง: ไปตัวถัดไปทันที ไม่รอซ้ำ
         if (e.status === 401 || e.status === 403) { cooldown.set(p.name, now() + 60 * 60000); break; }
         if (e.status === 400 && /json|validat|failed_generation/i.test(e.message)) { cooldown.set(p.name, now() + 30000); break; }
         if (t === 0) await sleep(2500);

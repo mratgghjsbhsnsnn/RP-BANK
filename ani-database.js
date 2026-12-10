@@ -1,16 +1,23 @@
 // Read-only, curated AWB database context for Ani.
 // Never expose credentials, user IDs, ownership identifiers, or private account data.
+import { TYPES as TREATY_TYPES, SIZE_TH as TREATY_SIZE_TH, DURATION_TH as TREATY_DURATION_TH } from "./treaty-terms.js";
+
 async function q(...args) {
   const lib = await import("./lib.js");
   return lib.q(...args);
 }
 
 const CATALOG_TTL_MS = 30_000;
-const MAX_CONTEXT_CHARS = 12_000;
+const MAX_CONTEXT_CHARS = 16_000;
+const MAX_CONTEXT_CHARS_ALL = 28_000;   // คำถามที่ขอ "ทุกสกุล/ทุกประเทศ" ต้องมีที่พอให้ตอบครบ
 const DATA_INTENT = /(?:ข้อมูล|ฐานข้อมูล|ล่าสุด|ตอนนี้|ปัจจุบัน|สถานะ|เศรษฐกิจ|ประเทศ|สกุลเงิน|ค่าเงิน|อัตราแลกเปลี่ยน|ตลาด|สินค้า|ซื้อขาย|GDP|จีดีพี|ประชากร|เงินเฟ้อ|ว่างงาน|การเติบโต|เติบโต|ทุนสำรอง|เงินคลัง|คลังเงิน|งบประมาณ|รายรับ|รายจ่าย|ภาษี|หนี้|ดอกเบี้ย|เครดิตเรตติ้ง|ส่งออก|นำเข้า|ดุลการค้า|เหตุการณ์|สถานการณ์โลก|ข่าว|สหภาพ|เงินรวม|ยอดเงิน|หนี้สิน|ทรัพย์สิน|trade|exchange rate|currency|economy|economic|inflation|unemployment|reserves|treasury|budget|debt|interest|GDP|latest|current|status|event|world situation)/iu;
 const WORLD_INTENT = /(?:ภาพรวม|ทั่วโลก|ทุกประเทศ|ประเทศ(?:ไหน|ใด)|ชาติไหน|มั่งคั่ง|ร่ำรวย|ยากจน|อันดับ|จัดอันดับ|สูงสุด|ต่ำสุด|มากที่สุด|น้อยที่สุด|เปรียบเทียบ|เปรียบเทียบกัน|worldwide|global|top countries|rank|compare|highest|lowest|countr(?:y|ies)|nations?|richest|poorest)/iu;
 const EVENT_INTENT = /(?:เหตุการณ์|สถานการณ์|ข่าว|ความเคลื่อนไหว|เกิดอะไร|ล่าสุด|event|news|situation|what happened)/iu;
 const MARKET_INTENT = /(?:ตลาด|สินค้า|ซื้อขาย|เทรด|ประกาศขาย|trade market|listing|deal)/iu;
+const ALL_INTENT = /(?:ทุกสกุล|ทุกประเทศ|ทุกชาติ|ทั้งหมด|ทั้งโลก|ครบทุก|ทั้งระบบ|all (?:the )?(?:currencies|countries|nations)|every (?:country|currency|nation))/iu;
+const TREATY_INTENT = /(?:สนธิสัญญา|ข้อตกลง|ความร่วมมือ|พันธมิตร|เขตการค้าเสรี|สหภาพศุลกากร|สวอป|ผ่อนปรนหนี้|treaty|treaties|alliance|cooperation|\bfta\b|swap)/iu;
+const REGION_INTENT = /(?:ภูมิภาค|ทวีป|region)/iu;
+const REP_INTENT = /(?:ผู้แทน|เจ้าหน้าที่รัฐ|representative|\brep\b)/iu;
 const UNION_INTENT = /(?:สหภาพ|สหพันธ์|เงินรวม|คลังสหภาพ|union|federation)/iu;
 const TREASURY_INTENT = /(?:คลัง|เงินคงคลัง|เงินคงเหลือ|ยอดเงิน|รายรับ|รายจ่าย|งบประมาณ|ภาษี|เบิก|ถอน|ฝาก|โอน|ledger|treasury|budget|cash balance)/iu;
 const MY_INTENT = /(?:ของฉัน|ของผม|ของเรา|ประเทศฉัน|ประเทศของฉัน|ประเทศที่ฉัน|ที่ฉันดูแล|ที่ฉันเป็นเจ้าของ|สกุลเงินของฉัน|my country|my currency|my countries)/iu;
@@ -79,6 +86,7 @@ function shouldLoadDatabase(question) {
   const text = String(question || "");
   return DATA_INTENT.test(text) || WORLD_INTENT.test(text) || EVENT_INTENT.test(text)
     || MARKET_INTENT.test(text) || UNION_INTENT.test(text) || MY_INTENT.test(text)
+    || TREATY_INTENT.test(text) || REGION_INTENT.test(text) || REP_INTENT.test(text) || ALL_INTENT.test(text)
     || /(^|[^A-Za-z0-9])[A-Z0-9]{3,8}($|[^A-Za-z0-9])/i.test(text);
 }
 
@@ -162,19 +170,70 @@ async function countryContext(currency, question) {
 
 async function worldContext(question) {
   const parts = [];
+  const wantsAll = ALL_INTENT.test(question);
   const orderBy = /เงินเฟ้อ|inflation/iu.test(question) ? "e.infl desc"
     : /ว่างงาน|unemployment/iu.test(question) ? "e.unemp desc"
       : /เติบโต|growth/iu.test(question) ? "e.growth desc"
         : /ประชากร|population/iu.test(question) ? "e.pop desc"
           : /ค่าเงิน|อัตราแลกเปลี่ยน|exchange rate|currency rate/iu.test(question) ? "c.rate desc"
             : "e.gdp desc";
-  const rows = await safeQuery(`select c.code,c.name,c.country,c.rate,e.gdp,e.pop,e.growth,e.infl,e.unemp,e.rating
+  const limit = wantsAll ? 120 : 15;
+  const rows = await safeQuery(`select c.code,c.name,c.country,c.rate,e.gdp,e.pop,e.growth,e.infl,e.unemp,e.rating,e.policy_rate,e.stab
     from currencies c left join economies e on e.code=c.code
-    where coalesce(c.kind,'rp')='rp' and upper(c.code)!='USD' order by ${orderBy} limit 15`);
+    where coalesce(c.kind,'rp')='rp' and upper(c.code)!='USD' order by ${orderBy} limit ${limit}`);
   if (rows.length) {
-    parts.push(`ภาพรวมประเทศจากฐานข้อมูล (แสดงไม่เกิน 15 ประเทศ เรียงตามเกณฑ์ที่ถาม):\n${rows.map((r, i) => `${i + 1}. ${clean(r.country || r.name || r.code, 80)} (${r.code}) · ค่าเงิน ${number(r.rate)} USD · GDP ${money(r.gdp)} · ประชากร ${number(r.pop)} · โต ${percent(r.growth)} · เงินเฟ้อ ${percent(r.infl)} · ว่างงาน ${percent(r.unemp)} · เรตติ้ง ${clean(r.rating, 12) || "-"}`).join("\n")}`);
+    const line = (r, i) => wantsAll
+      ? `${i + 1}. ${clean(r.country || r.name || r.code, 60)} [${r.code}] · ${number(r.rate)} USD · GDP ${money(r.gdp)} · ปชก. ${number(r.pop)} · โต ${percent(r.growth)} · เฟ้อ ${percent(r.infl)} · ว่างงาน ${percent(r.unemp)} · ดอกเบี้ย ${percent(r.policy_rate)} · เสถียรภาพ ${number(r.stab)} · ${clean(r.rating, 12) || "-"}`
+      : `${i + 1}. ${clean(r.country || r.name || r.code, 80)} (${r.code}) · ค่าเงิน ${number(r.rate)} USD · GDP ${money(r.gdp)} · ประชากร ${number(r.pop)} · โต ${percent(r.growth)} · เงินเฟ้อ ${percent(r.infl)} · ว่างงาน ${percent(r.unemp)} · เรตติ้ง ${clean(r.rating, 12) || "-"}`;
+    parts.push(`${wantsAll ? `ข้อมูลเศรษฐกิจครบทุกประเทศในระบบ (${rows.length} ประเทศ เรียงตามเกณฑ์ที่ถาม)` : "ภาพรวมประเทศจากฐานข้อมูล (แสดงไม่เกิน 15 ประเทศ เรียงตามเกณฑ์ที่ถาม)"}:\n${rows.map(line).join("\n")}`);
   }
   return parts.filter(Boolean).join("\n\n");
+}
+
+// ความสัมพันธ์ของประเทศ: สนธิสัญญา/ความร่วมมือ ภูมิภาค และจำนวนผู้แทน (ไม่แสดงรหัสผู้ใช้และไม่แสดงตัวเลขผลกระทบภายใน)
+function describeTerms(raw) {
+  if (!raw) return "";
+  let t = null;
+  try { t = typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return ""; }
+  if (!t || typeof t !== "object") return "";
+  const bits = [];
+  if (t.type && TREATY_TYPES[t.type]) bits.push(TREATY_TYPES[t.type].th);
+  if (t.size && TREATY_SIZE_TH[t.size]) bits.push(`ขนาด${TREATY_SIZE_TH[t.size]}`);
+  if (t.duration != null) bits.push(`ระยะเวลา ${TREATY_DURATION_TH(t.duration)}`);
+  return bits.join(" · ");
+}
+
+async function relationsContext(code) {
+  const parts = [];
+  let coopRows = await safeQuery(`select kind,title,proposer_code,target_code,status,terms,created_at,decided_at,expires_at from coop_proposals
+    where (proposer_code=? or target_code=?) and status in ('accepted','pending','ended') order by id desc limit 12`, [code, code]);
+  if (!coopRows.length) coopRows = await safeQuery(`select kind,title,proposer_code,target_code,status,created_at,decided_at,expires_at from coop_proposals
+    where (proposer_code=? or target_code=?) and status in ('accepted','pending','ended') order by id desc limit 12`, [code, code]);
+  if (coopRows.length) {
+    const label = { accepted: "มีผลแล้ว", pending: "รอการตอบรับ", ended: "สิ้นสุดแล้ว" };
+    parts.push(`ความร่วมมือ/สนธิสัญญาของ ${code}:\n${coopRows.map(r => {
+      const partner = r.proposer_code === code ? r.target_code : r.proposer_code;
+      const role = r.proposer_code === code ? "เป็นฝ่ายเสนอ" : "เป็นฝ่ายรับข้อเสนอ";
+      const terms = describeTerms(r.terms);
+      return `- ${clean(r.title, 110)} · คู่สัญญา ${partner} · ${role} · ${label[r.status] || r.status}${terms ? ` · ${terms}` : ""} · ${clean(r.decided_at || r.created_at, 20)}`;
+    }).join("\n")}`);
+  }
+  const unionRows = await safeQuery(`select source_union_code,target_code,status,signing_scope,signed_at,created_at from union_cooperation_contracts
+    where (source_union_code=? or target_code=?) and status in ('accepted','pending') order by id desc limit 8`, [code, code]);
+  if (unionRows.length) parts.push(`ความร่วมมือระดับสหภาพของ ${code}:\n${unionRows.map(r => `- ${r.source_union_code} → ${r.target_code} · ${r.status === "accepted" ? "มีผลแล้ว" : "รอการลงนาม"} · ขอบเขตการลงนาม ${r.signing_scope === "selected" ? "เฉพาะสมาชิกที่ลงนาม" : "สมาชิกทั้งหมด"} · ${clean(r.signed_at || r.created_at, 20)}`).join("\n")}`);
+  const [region] = await safeQuery(`select r.name,r.emoji from currency_regions cr join regions r on r.id=cr.region_id where cr.code=? limit 1`, [code]);
+  parts.push(region ? `ภูมิภาค: ${clean(region.name, 60)}` : "ภูมิภาค: ยังไม่ได้เลือก");
+  const reps = await safeQuery("select role,count(*) as n from representatives where upper(code)=? group by role", [code]);
+  if (reps.length) parts.push(`ผู้แทนที่ยืนยันแล้ว: ${reps.map(r => `${r.role === "official" ? "เจ้าหน้าที่รัฐ" : "ผู้แทน"} ${number(r.n)} คน`).join(" · ")}`);
+  else parts.push("ผู้แทนที่ยืนยันแล้ว: ยังไม่มี (เจ้าของสกุลเงินเพิ่มได้ด้วย /rep add)");
+  return parts.join("\n");
+}
+
+async function treatiesWorldContext() {
+  let rows = await safeQuery(`select kind,title,proposer_code,target_code,terms,decided_at from coop_proposals where status='accepted' order by id desc limit 15`);
+  if (!rows.length) rows = await safeQuery(`select kind,title,proposer_code,target_code,decided_at from coop_proposals where status='accepted' order by id desc limit 15`);
+  if (!rows.length) return "สนธิสัญญา/ความร่วมมือ: ยังไม่มีฉบับที่มีผลแล้วในระบบ";
+  return `สนธิสัญญา/ความร่วมมือที่มีผลล่าสุด:\n${rows.map(r => { const terms = describeTerms(r.terms); return `- ${clean(r.title, 110)} · ${r.proposer_code} ↔ ${r.target_code}${terms ? ` · ${terms}` : ""} · ${clean(r.decided_at, 20)}`; }).join("\n")}`;
 }
 
 async function unionContext() {
@@ -225,13 +284,18 @@ export async function loadAniDatabaseContext(question, userId = null) {
     if (needsOwn) parts.push("ยังไม่พบสกุลเงิน RP ที่เชื่อมกับเจ้าของข้อความนี้ในตาราง currencies");
     else parts.push("ยังระบุประเทศ/สกุลเงินเป้าหมายไม่ได้ จึงไม่ดึงข้อมูลเฉพาะประเทศมาเดา กรุณาระบุชื่อประเทศหรือรหัสสกุลเงิน เช่น ZRF");
   }
-  for (const currency of targets.slice(0, 5)) parts.push(await countryContext(currency, text));
+  const wantsRelations = TREATY_INTENT.test(text) || REGION_INTENT.test(text) || REP_INTENT.test(text);
+  for (const currency of targets.slice(0, 5)) {
+    parts.push(await countryContext(currency, text));
+    if (wantsRelations) parts.push(await relationsContext(currency.code));
+  }
+  if (TREATY_INTENT.test(text) && !targets.length) parts.push(await treatiesWorldContext());
   if (WORLD_INTENT.test(text)) parts.push(await worldContext(text));
   if (UNION_INTENT.test(text)) parts.push(await unionContext());
   if (EVENT_INTENT.test(text)) parts.push(await eventsContext());
   if (MARKET_INTENT.test(text)) parts.push(await marketContext());
-  const context = parts.join("\n\n").slice(0, MAX_CONTEXT_CHARS);
+  const context = parts.join("\n\n").slice(0, ALL_INTENT.test(text) ? MAX_CONTEXT_CHARS_ALL : MAX_CONTEXT_CHARS);
   return { context, error: catalog.error, used: true, matchedCodes: targets.map(row => row.code) };
 }
 
-export const _aniDatabaseTest = { normalize, clean, money, DATA_INTENT, WORLD_INTENT, EVENT_INTENT, TREASURY_INTENT, MY_INTENT, shouldLoadDatabase, matchAniCurrencies, MAX_CONTEXT_CHARS };
+export const _aniDatabaseTest = { ALL_INTENT, TREATY_INTENT, describeTerms, normalize, clean, money, DATA_INTENT, WORLD_INTENT, EVENT_INTENT, TREASURY_INTENT, MY_INTENT, shouldLoadDatabase, matchAniCurrencies, MAX_CONTEXT_CHARS };

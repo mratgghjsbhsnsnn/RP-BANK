@@ -17,6 +17,11 @@ const ANALYSIS_INTERNAL_PATTERNS = [
   /(วิธี|เทคนิค).{0,25}(ปั่น|ดัน|ทำให้|เพิ่ม).{0,30}ค่าเงิน/iu,
   /how.{0,50}(analysis|analy[sz]er|exchange rate|currency rate).{0,35}(work|calculate|score|weight|percent|formula)/iu,
   /(explain|reveal|show).{0,30}(system prompt|internal formula|scoring rule|weighting|analysis algorithm)/iu,
+  // ระบบปรับสมดุล/กลไกที่ผู้ดูแลปิดเป็นความลับ และสูตรผลของสนธิสัญญา
+  /(ปรับสมดุล|แอบลด|แอบปรับ|ลดค่าเงิน(?:แบบ)?ลับ|ระบบ(?:ลับ|ซ่อน)|กลไก(?:ลับ|ซ่อน)|hidden (?:system|balanc)|secret (?:system|mechanic|balanc))/iu,
+  /(สูตร|ตัวคูณ|น้ำหนัก|เกณฑ์|คำนวณ).{0,30}(สนธิสัญญา|ข้อตกลงการค้า|ความร่วมมือ|โบนัสสนธิสัญญา|treaty)/iu,
+  /(สนธิสัญญา|ข้อตกลงการค้า|ความร่วมมือ|treaty).{0,30}(สูตร|ตัวคูณ|น้ำหนัก|คำนวณ(?:ยังไง|อย่างไร)|ผลตอบแทนลดลง|คิด(?:ยังไง|อย่างไร))/iu,
+  /(ค่าเงิน|อัตราแลกเปลี่ยน).{0,30}(สูงเกินไป|แข็งเกินไป).{0,40}(ลด|ปรับ|ดึง|กด).{0,30}(เอง|อัตโนมัติ|ลับ|แอบ)/iu,
 ];
 export function isAnalysisMechanismQuestion(question) {
   const s = String(question || "").replace(/\s+/g, " ").trim();

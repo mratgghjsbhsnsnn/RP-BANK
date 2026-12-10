@@ -693,7 +693,7 @@ async function ensureDaily() {
 
 async function syncReal() {
   for (const r of await q("select code from currencies where kind='real'")) {
-    const d = await (await fetch(`${FX}/rate/USD/${r.code}`)).json();
+    const d = await (await fetch(`${FX}/rate/USD/${r.code}`, { signal: AbortSignal.timeout(15000) })).json();
     if (!(Number(d.rate) > 0)) continue;
     const u = p8(1 / Number(d.rate));
     await q([`update currencies set rate=${u} where code=${sq(r.code)};`,
@@ -1023,8 +1023,8 @@ const commands = [
     .addBooleanOption(o => o.setName("confirm").setDescription("ยืนยันเมื่อปรับมากกว่า 5 สกุลเงิน")),
   new SlashCommandBuilder().setName("delcurrency").setDescription("ยกเลิกสกุลเงิน (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN).addStringOption(codeOpt),
   new SlashCommandBuilder().setName("addreal").setDescription("เพิ่มสกุลเงินจริงจาก Frankfurter (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN).addStringOption(codeOpt),
-  new SlashCommandBuilder().setName("rep").setDescription("ยืนยันผู้แทนของประเทศหรือองค์กร (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN)
-    .addSubcommand(s => s.setName("add").setDescription("ยืนยันผู้ใช้เป็นผู้แทนของสกุลเงิน")
+  new SlashCommandBuilder().setName("rep").setDescription("เพิ่ม ถอน หรือดูผู้แทนของประเทศ (เจ้าของสกุลเงินจัดการประเทศของตนได้)")
+    .addSubcommand(s => s.setName("add").setDescription("ยืนยันผู้ใช้เป็นผู้แทนของสกุลเงินของท่าน")
       .addUserOption(o => o.setName("user").setDescription("ผู้แทน").setRequired(true)).addStringOption(codeOpt)
       .addStringOption(o => o.setName("role").setDescription("บทบาท").addChoices({ name: "เจ้าหน้าที่รัฐ (น้ำหนัก 2)", value: "official" }, { name: "ผู้แทน (น้ำหนัก 1)", value: "rep" })))
     .addSubcommand(s => s.setName("remove").setDescription("ถอนสถานะผู้แทน").addUserOption(o => o.setName("user").setDescription("ผู้แทน").setRequired(true)).addStringOption(codeOpt))
@@ -1076,7 +1076,7 @@ const commandDefinitions = new Map(commands.map(command => {
   const definition = command?.toJSON?.() || command;
   return [definition.name, definition];
 }));
-ani.setCommandReference([...commandDefinitions.values()]);
+ani.setCommandReference([...commandDefinitions.values()].filter(definition => !ADMIN_ONLY_COMMANDS.includes(definition.name)));
 
 const ADMIN_CMDS = new Set(ADMIN_ONLY_COMMANDS);
 const ownerCurrencyLimitForRuntime = kind => effectiveOwnerCurrencyLimit(kind, E.UNION_MAX);
@@ -1510,13 +1510,13 @@ async function onCommand(i) {
       if (matches.length > 1) return say(`พบข้อมูลรหัส ${code} ซ้ำอยู่ในทะเบียนเดิม กรุณาให้ผู้ดูแลระบบตรวจสอบก่อนเพิ่มสกุลเงินจริง`);
       const ex = matches[0];
       if (ex && ex.kind !== "real") return say(`รหัส ${code} ถูกใช้กับสกุลเงินประเภทอื่นอยู่แล้ว จึงไม่สามารถลงทะเบียนเป็นสกุลเงินจริงได้`);
-      const d = await (await fetch(`${FX}/rate/USD/${code}`)).json();
+      const d = await (await fetch(`${FX}/rate/USD/${code}`, { signal: AbortSignal.timeout(15000) })).json();
       if (!(Number(d.rate) > 0)) return say("ไม่พบสกุลเงินที่ระบุในบริการ Frankfurter");
       const usd = p8(1 / Number(d.rate)), name = new Intl.DisplayNames(["th"], { type: "currency" }).of(code), country = "สกุลเงินจริง (Frankfurter)";
       if (ex) await q("update currencies set code=?,name=?,country=?,rate=?,locked=1,kind='real' where upper(code)=?", [code, name, country, usd, code]);
       else await q("insert into currencies (code,name,country,rate,locked,kind) values (?,?,?,?,1,'real')", [code, name, country, usd]);
       try {
-        const j = await (await fetch(`${FX}/rates?from=${sqlTime(Date.now() - 90 * 864e5).slice(0, 10)}&base=USD&quotes=${code}`)).json();
+        const j = await (await fetch(`${FX}/rates?from=${sqlTime(Date.now() - 90 * 864e5).slice(0, 10)}&base=USD&quotes=${code}`, { signal: AbortSignal.timeout(15000) })).json();
         const vals = rows(j).filter(x => x.v > 0 && /^\d{4}-\d\d-\d\d/.test(x.d)).slice(-90)
           .map(x => { const u = p8(1 / x.v); return `(${sq(code)},${u},${u},'ข้อมูลจริงจาก Frankfurter',${sq(x.d.slice(0, 10) + " 12:00:00")})`; });
         await q("delete from rate_history where code=?", [code]);
@@ -1535,19 +1535,31 @@ async function onCommand(i) {
         const lines = [...ow.map(o => `${o.code} · ${ROLE_TH.owner} · <@${o.owner_id}>`), ...rs.map(r => `${r.code} · ${ROLE_TH[r.role] || r.role} · <@${r.user_id}> (${r.username || "-"})`)];
         return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("รายชื่อผู้แทนที่ได้รับการยืนยัน").setDescription(lines.join("\n").slice(0, 3900) || "ยังไม่มีรายการ").setFooter(foot())] });
       }
-      const u = i.options.getUser("user"), code = i.options.getString("code").toUpperCase();
+      const u = i.options.getUser("user"), code = i.options.getString("code").trim().toUpperCase();
+      // สิทธิ์: ผู้ดูแลระบบจัดการได้ทุกสกุล; ผู้ใช้ทั่วไปจัดการได้เฉพาะสกุลเงินประเทศที่ตนเป็นเจ้าของ
+      const [repCurrency] = await q("select code,owner_id,coalesce(kind,'rp') as kind from currencies where upper(code)=?", [code]);
+      const isRepAdmin = hasAdmin(i);
+      const isRepOwner = !!repCurrency?.owner_id && String(repCurrency.owner_id) === String(i.user.id);
+      // ผู้ดูแลระบบถอนผู้แทนค้างของสกุลที่ถูกลบไปแล้วได้ ส่วนการเพิ่มและการใช้งานของเจ้าของต้องมีสกุล RP จริง
+      if ((!repCurrency || repCurrency.kind !== "rp") && !(sub === "remove" && isRepAdmin)) return say("ไม่พบสกุลเงินในโลกโรลเพลย์ตามที่ระบุ");
+      if (!isRepAdmin && !isRepOwner) return say(`ท่านไม่ใช่เจ้าของสกุลเงิน ${code} จึงเพิ่มหรือถอนผู้แทนของสกุลนี้ไม่ได้ (ผู้ดูแลระบบจัดการได้ทุกสกุล)`);
       if (sub === "remove") {
-        await q("delete from representatives where user_id=? and code=?", [u.id, code]);
+        await q("delete from representatives where user_id=? and upper(code)=?", [u.id, code]);
         roles.queueSync(code);
         return say(`ถอนสถานะผู้แทนของ <@${u.id}> สำหรับสกุลเงิน ${code} เรียบร้อยแล้ว`);
       }
-      const [c] = await q("select code,coalesce(kind,'rp') as kind from currencies where code=?", [code]);
-      if (!c || c.kind !== "rp") return say("ไม่พบสกุลเงินในโลกโรลเพลย์ตามที่ระบุ");
       if (u.bot) return say("ไม่สามารถกำหนดบอทเป็นผู้แทนได้");
+      if (!isRepAdmin) {
+        if (String(u.id) === String(i.user.id)) return say("ท่านเป็นเจ้าของสกุลเงินนี้อยู่แล้ว ไม่ต้องเพิ่มตนเองเป็นผู้แทน");
+        // จำกัดจำนวนผู้แทนที่เจ้าของเพิ่มเองต่อสกุล เพื่อไม่ให้สะสมน้ำหนักในระบบวิเคราะห์ (ผู้ดูแลระบบไม่ถูกจำกัด)
+        const repLimit = Math.max(1, Math.min(20, Number(E.REP_OWNER_MAX) || 5));
+        const [cnt] = await q("select count(*) as n from representatives where upper(code)=? and user_id!=?", [code, u.id]);
+        if (Number(cnt?.n || 0) >= repLimit) return say(`สกุลเงิน ${code} มีผู้แทนครบ ${repLimit} คนแล้ว ถอนผู้แทนเดิมก่อน หรือให้ผู้ดูแลระบบเพิ่มให้`);
+      }
       { const tb = await trade.roleBlock(u.id, [code]); if (tb) return say(tb); }       // ผู้ที่ถือสกุลเงินนี้ในบัญชีเทรดต้องขายก่อน
-      const role = i.options.getString("role") || "rep";
+      const role = ["official", "rep"].includes(i.options.getString("role")) ? i.options.getString("role") : "rep";
       seen.delete(u.id); noteMember(u, i.options.getMember("user")?.displayName); await flush();
-      await q("insert or replace into representatives (user_id,code,role,weight,verified_by) values (?,?,?,?,?)", [u.id, code, role, ROLE_W[role], i.user.id]);
+      await q("insert or replace into representatives (user_id,code,role,weight,verified_by) values (?,?,?,?,?)", [u.id, repCurrency.code, role, ROLE_W[role], i.user.id]);
       roles.queueSync(code);
       return say({ embeds: [new EmbedBuilder().setColor(COL.up).setTitle("ยืนยันผู้แทนเรียบร้อยแล้ว")
         .setDescription(`<@${u.id}> (${u.username}) เป็นผู้แทนของสกุลเงิน **${code}**\nบทบาท: ${ROLE_TH[role]} · น้ำหนัก ${ROLE_W[role]}\nยืนยันโดย <@${i.user.id}>`).setFooter(foot())] });
@@ -1785,7 +1797,16 @@ async function finishStartup() {
     await serverAccess.ensureGuildRecord(g);
     const payload = await serverAccess.commandPayloadForGuild(g.id, json);
     const h = crypto.createHash("sha1").update(JSON.stringify(payload)).digest("hex");
-    if ((await getMeta("cmd_hash").catch(() => null)) !== h) { await g.commands.set(payload); await setMeta("cmd_hash", h).catch(() => {}); }
+    // ลงทะเบียนใหม่เมื่อ hash เปลี่ยน หรือเมื่อรายการคำสั่งจริงบน Discord ไม่ตรงกับที่โค้ดต้องการ
+    // (เช่น คำสั่งหายจากเมนู/สิทธิ์การมองเห็นเพี้ยน) ไม่เช่นนั้น hash เดิมจะทำให้ไม่ซิงก์ซ้ำตลอดไป
+    const signature = list => list.map(c => `${c.name}:${c.default_member_permissions ?? c.defaultMemberPermissions?.bitfield ?? ""}`).sort().join("|");
+    let liveDiffers = false;
+    try {
+      const live = await g.commands.fetch();
+      liveDiffers = signature([...live.values()]) !== signature(payload);
+      if (liveDiffers) console.warn(`[commands] รายการคำสั่งบน Discord (${live.size}) ไม่ตรงกับโค้ด (${payload.length}) จะซิงก์ใหม่`);
+    } catch (e) { console.warn("[commands] ตรวจรายการคำสั่งบน Discord ไม่สำเร็จ:", e.message); }
+    if (liveDiffers || (await getMeta("cmd_hash").catch(() => null)) !== h) { await g.commands.set(payload); await setMeta("cmd_hash", h).catch(() => {}); }
     // เก็บทะเบียนทุกเซิร์ฟเวอร์ที่บอทอยู่ แต่เซิร์ฟเวอร์อื่นมีเฉพาะคำสั่งจัดการของผู้สร้าง
     for (const other of bot.guilds.cache.values()) {
       if (other.id === g.id) continue;
@@ -2001,7 +2022,16 @@ bot.on(Events.InteractionCreate, async i => {
     const watchdog = setTimeout(() => {
       if (i.deferred && !i.replied) i.editReply({ content: "กำลังประมวลผล ใช้เวลานานกว่าปกติเล็กน้อย กรุณารอสักครู่ ผลจะแสดงที่ข้อความนี้", allowedMentions: { parse: [] } }).catch(() => {});
     }, 25000);
-    try { await onCommand(i); } finally { clearTimeout(watchdog); }
+    // เพดานเวลาสูงสุดของคำสั่ง: หากตัวจัดการค้างจริง (เช่น ผู้ให้บริการภายนอกไม่ตอบ) ต้องแจ้งผู้ใช้เสมอ
+    // ผลจริงที่มาถึงทีหลังจะเขียนทับข้อความนี้เอง จึงไม่ยกเลิกงานที่ยังทำอยู่
+    const hardLimitMs = Math.max(30_000, Math.min(600_000, Number(E.COMMAND_HARD_TIMEOUT_MS) || 120_000));
+    const hardTimer = setTimeout(() => {
+      if (i.deferred && !i.replied) {
+        console.error(`[cmd-timeout] /${i.commandName}${sub ? " " + sub : ""} ยังไม่ตอบหลัง ${Math.round(hardLimitMs / 1000)} วินาที`);
+        i.editReply({ content: `คำสั่งนี้ใช้เวลานานผิดปกติ (เกิน ${Math.round(hardLimitMs / 1000)} วินาที) อาจเป็นเพราะบริการภายนอกหรือฐานข้อมูลตอบช้า กรุณาลองใหม่อีกครั้ง หากเกิดซ้ำให้แจ้งผู้ดูแลระบบพร้อมรหัส CMD_TIMEOUT`, allowedMentions: { parse: [] } }).catch(() => {});
+      }
+    }, hardLimitMs);
+    try { await onCommand(i); } finally { clearTimeout(watchdog); clearTimeout(hardTimer); }
     if (i.deferred && !i.replied) {
       console.error(`[cmd-route] /${i.commandName}${sub ? " " + sub : ""} ออกจาก onCommand โดยไม่มีการตอบกลับ`);
       await i.editReply({ content: "ระบบรับคำสั่งแล้ว แต่ยังไม่มีผลลัพธ์จากตัวจัดการ (CMD_NO_FINAL_REPLY) กรุณาแจ้งผู้ดูแลระบบ", allowedMentions: { parse: [] } }).catch(() => {});

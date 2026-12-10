@@ -4,10 +4,12 @@
 // Server Settings > Integrations > RP-BANK > Manage.
 // The bot cannot write role-specific command overwrites with a bot token.
 
+// หมายเหตุ: /rep ไม่อยู่ในรายการนี้แล้ว (v5.0.55) เจ้าของสกุลเงินต้องเพิ่ม/ถอนผู้แทนของประเทศตนเองได้
+// สิทธิ์ละเอียดตรวจในตัวจัดการ: เจ้าของสกุลเงินจัดการได้เฉพาะสกุลของตน ผู้ดูแลระบบจัดการได้ทุกสกุล
 export const ADMIN_ONLY_COMMANDS = Object.freeze([
   "recheck", "dbusage", "roles", "reconcile", "resetall", "goldadmin",
   "resetrate", "test", "analyze", "setrate", "delcurrency", "addreal",
-  "announce", "autochannel", "event", "watch", "rep", "contract",
+  "announce", "autochannel", "event", "watch", "contract",
   "tradeadmin", "pressure", "logs", "บัญชี", "aimodels", "helpadmin", "bubblecheck", "aniroom",
 ]);
 

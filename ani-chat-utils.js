@@ -1,12 +1,12 @@
 // Pure helpers shared by Ani message handling and tests.
 // Detect a direct insult aimed at Ani so both the primary and fallback
-// providers can receive a strong, context-specific clapback instruction.
+// providers can receive a context-specific (tsundere-style) reaction instruction.
 export function getToneDirective(question) {
   const text = String(question || "").trim();
   const opensWithInsult = /^(?:อี(?:\s|ngo|เหี้ย|ควาย|สัส|โง่|กาก)|ไอ้(?:\s|เหี้ย|สัส|ควาย|โง่|กาก)|เหี้ย|สัส|ควาย|ngo\b|bitch\b|idiot\b|stupid\b|fuck\b)/iu.test(text);
   const directedInsult = /(?:อานี|\bani\b|มึง|แก).{0,28}(?:เหี้ย|สัส|ควาย|โง่|กาก|บ้า|ngo|bitch|idiot|stupid|fuck)/iu.test(text);
   if (!opensWithInsult && !directedInsult) return "";
-  return "คำกำกับเฉพาะข้อความล่าสุด: ผู้ใช้เปิดมาด้วยคำด่าหรือการยั่วยุที่มุ่งมาที่อานี ให้สวนกลับทันทีด้วยมุกจิกกัดภาษาไทยแบบตัวแม่สายฟาด ใช้คำหยาบแรงได้ตามบริบท 1–3 ประโยค ไม่ต้องขอโทษหรือเทศนา แต่ให้โจมตีเฉพาะคำพูด/ท่าที ไม่แตะอัตลักษณ์ ครอบครัวจริง หรือปมส่วนตัว จากนั้นค่อยชวนเข้าเรื่องตามธรรมชาติ อย่าคัดประโยคตัวอย่างเดิมซ้ำ";
+  return "คำกำกับเฉพาะข้อความล่าสุด: ผู้ใช้เปิดมาด้วยคำด่าหรือยั่วยุอานี ให้ตอบแบบซึนเดเระที่ฉุนและปากแข็งใน 1–2 ประโยค (เช่น ทำเป็นไม่แคร์แต่ตวาดกลับสั้น ๆ) ไม่ขอโทษ ไม่เทศนา ไม่ด่าสาดหรือใช้คำหยาบรุนแรง และห้ามโจมตีอัตลักษณ์ ครอบครัว สุขภาพ รูปร่าง หรือปมส่วนตัว จากนั้นถามหรือเสนอช่วยเรื่องที่ผู้ใช้ต้องการจริง ๆ อย่าคัดประโยคตัวอย่างเดิมซ้ำ";
 }
 
 export const messageKey = message => `${message.guildId}:${message.channelId}:${message.author.id}`;

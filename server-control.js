@@ -123,7 +123,12 @@ export async function isGuildBlocked(guildId) {
 
 export async function commandPayloadForGuild(guildId, mainCommands = []) {
   const policy = await getGuildPolicy(guildId);
-  if (String(guildId) === String(E.GUILD_ID) && !policy.blocked && !policy.error) return mainCommands;
+  if (String(guildId) === String(E.GUILD_ID)) {
+    // เซิร์ฟเวอร์หลัก: ลงทะเบียนชุดคำสั่งเต็มเสมอ เว้นแต่ถูกบล็อกจริง (มีแถวใน bot_guilds และ blocked=1)
+    // ห้ามถอนคำสั่งทั้งหมดเพียงเพราะอ่าน D1 ชั่วคราวไม่ได้ (policy.error) เพราะค่า hash จะถูกบันทึกไว้
+    // และคำสั่งจะหายจากเมนูไปจนกว่าจะเปลี่ยนโค้ด; ด่าน guildInteractionDecision ยัง fail-closed ตอนใช้งานจริง
+    if (!(policy.blocked && !policy.error)) return mainCommands;
+  }
   // เซิร์ฟเวอร์อื่นจะมีเฉพาะเครื่องมือผู้สร้างบอท ไม่เปิดระบบธนาคารที่ใช้ค่าตั้งค่าร่วมกัน
   return [commandJSON()];
 }

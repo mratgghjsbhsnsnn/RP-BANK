@@ -397,6 +397,7 @@ export const THAI_CONTEXTUAL_NAMES = Object.freeze({
   "agent/chat": "สั่งงาน",
   "agent/status": "ดูสถานะ",
   "agent/remove": "ลบการตั้งค่า",
+  "agent/test": "ทดสอบการเชื่อมต่อ",
   "agent/setup/provider": "ผู้ให้บริการ API",
   "agent/setup/model": "รหัสโมเดล",
   "agent/chat/prompt": "งานที่ต้องการให้ทำ",
