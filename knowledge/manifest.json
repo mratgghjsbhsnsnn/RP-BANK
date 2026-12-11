@@ -53,6 +53,26 @@
     {
       "file": "ANI-AGENT-AND-FEATURES.md",
       "title": "อานี Agent และฟีเจอร์เสริม (ตลาดการค้า ภูมิภาค ข้อพิพาท สงครามค่าเงิน เศรษฐกิจ)"
+    },
+    {
+      "file": "ANI-CONTRACT-RULES.md",
+      "title": "กติกาหลักของ AWB ตามสัญญา"
+    },
+    {
+      "file": "ANI-COMMERCE-RULES.md",
+      "title": "กติกาตลาดการค้าโลกและเศรษฐกิจขยาย"
+    },
+    {
+      "file": "ANI-GOALS-TO-COMMANDS.md",
+      "title": "อยากทำอะไร ใช้คำสั่งไหน"
+    },
+    {
+      "file": "ANI-TROUBLESHOOTING.md",
+      "title": "แก้ปัญหาที่พบบ่อย"
+    },
+    {
+      "file": "ANI-GLOSSARY.md",
+      "title": "คำศัพท์และแนวคิดพื้นฐาน"
     }
   ]
 }
