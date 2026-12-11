@@ -2,17 +2,20 @@
 // Never expose credentials, user IDs, ownership identifiers, or private account data.
 import { TYPES as TREATY_TYPES, SIZE_TH as TREATY_SIZE_TH, DURATION_TH as TREATY_DURATION_TH } from "./treaty-terms.js";
 
+let queryOverride = null;   // ใช้ในการทดสอบเท่านั้น
 async function q(...args) {
+  if (queryOverride) return queryOverride(...args);
   const lib = await import("./lib.js");
   return lib.q(...args);
 }
+export function _setAniQueryForTest(fn) { queryOverride = fn; catalogCache = { at: 0, rows: [], error: null }; identityCache.clear(); }
 
 const CATALOG_TTL_MS = 30_000;
 const MAX_CONTEXT_CHARS = 16_000;
 const MAX_CONTEXT_CHARS_ALL = 28_000;   // คำถามที่ขอ "ทุกสกุล/ทุกประเทศ" ต้องมีที่พอให้ตอบครบ
-const DATA_INTENT = /(?:ข้อมูล|ฐานข้อมูล|ล่าสุด|ตอนนี้|ปัจจุบัน|สถานะ|เศรษฐกิจ|ประเทศ|สกุลเงิน|ค่าเงิน|อัตราแลกเปลี่ยน|ตลาด|สินค้า|ซื้อขาย|GDP|จีดีพี|ประชากร|เงินเฟ้อ|ว่างงาน|การเติบโต|เติบโต|ทุนสำรอง|เงินคลัง|คลังเงิน|งบประมาณ|รายรับ|รายจ่าย|ภาษี|หนี้|ดอกเบี้ย|เครดิตเรตติ้ง|ส่งออก|นำเข้า|ดุลการค้า|เหตุการณ์|สถานการณ์โลก|ข่าว|สหภาพ|เงินรวม|ยอดเงิน|หนี้สิน|ทรัพย์สิน|trade|exchange rate|currency|economy|economic|inflation|unemployment|reserves|treasury|budget|debt|interest|GDP|latest|current|status|event|world situation)/iu;
+const DATA_INTENT = /(?:ฐานข้อมูล|เศรษฐกิจ|ประเทศ|สกุลเงิน|ค่าเงิน|อัตราแลกเปลี่ยน|ซื้อขาย|GDP|จีดีพี|ประชากร|เงินเฟ้อ|ว่างงาน|การเติบโต|เติบโต|ทุนสำรอง|เงินคลัง|คลังเงิน|งบประมาณ|รายรับ|รายจ่าย|ภาษี|หนี้|ดอกเบี้ย|เครดิตเรตติ้ง|ส่งออก|นำเข้า|ดุลการค้า|สถานการณ์โลก|สหภาพ|เงินรวม|ยอดเงิน|หนี้สิน|exchange rate|currency|economy|economic|inflation|unemployment|reserves|treasury|budget|debt|world situation)/iu;
 const WORLD_INTENT = /(?:ภาพรวม|ทั่วโลก|ทุกประเทศ|ประเทศ(?:ไหน|ใด)|ชาติไหน|มั่งคั่ง|ร่ำรวย|ยากจน|อันดับ|จัดอันดับ|สูงสุด|ต่ำสุด|มากที่สุด|น้อยที่สุด|เปรียบเทียบ|เปรียบเทียบกัน|worldwide|global|top countries|rank|compare|highest|lowest|countr(?:y|ies)|nations?|richest|poorest)/iu;
-const EVENT_INTENT = /(?:เหตุการณ์|สถานการณ์|ข่าว|ความเคลื่อนไหว|เกิดอะไร|ล่าสุด|event|news|situation|what happened)/iu;
+const EVENT_INTENT = /(?:เหตุการณ์|สถานการณ์|ข่าว(?:โลก|ประเทศ|ล่าสุด)|ความเคลื่อนไหว|เกิดอะไรขึ้น(?:ใน|กับ)|world event|what happened)/iu;
 const MARKET_INTENT = /(?:ตลาด|สินค้า|ซื้อขาย|เทรด|ประกาศขาย|trade market|listing|deal)/iu;
 const ALL_INTENT = /(?:ทุกสกุล|ทุกประเทศ|ทุกชาติ|ทั้งหมด|ทั้งโลก|ครบทุก|ทั้งระบบ|all (?:the )?(?:currencies|countries|nations)|every (?:country|currency|nation))/iu;
 const TREATY_INTENT = /(?:สนธิสัญญา|ข้อตกลง|ความร่วมมือ|พันธมิตร|เขตการค้าเสรี|สหภาพศุลกากร|สวอป|ผ่อนปรนหนี้|treaty|treaties|alliance|cooperation|\bfta\b|swap)/iu;
@@ -20,7 +23,7 @@ const REGION_INTENT = /(?:ภูมิภาค|ทวีป|region)/iu;
 const REP_INTENT = /(?:ผู้แทน|เจ้าหน้าที่รัฐ|representative|\brep\b)/iu;
 const UNION_INTENT = /(?:สหภาพ|สหพันธ์|เงินรวม|คลังสหภาพ|union|federation)/iu;
 const TREASURY_INTENT = /(?:คลัง|เงินคงคลัง|เงินคงเหลือ|ยอดเงิน|รายรับ|รายจ่าย|งบประมาณ|ภาษี|เบิก|ถอน|ฝาก|โอน|ledger|treasury|budget|cash balance)/iu;
-const MY_INTENT = /(?:ของฉัน|ของผม|ของเรา|ประเทศฉัน|ประเทศของฉัน|ประเทศที่ฉัน|ที่ฉันดูแล|ที่ฉันเป็นเจ้าของ|สกุลเงินของฉัน|my country|my currency|my countries)/iu;
+const MY_INTENT = /(?:(?:ประเทศ|สกุลเงิน|ค่าเงิน|เศรษฐกิจ|คลัง|งบ|หนี้|ภาษี|gdp|จีดีพี|เงินเฟ้อ|รัฐบาล|ตลาด|สนธิสัญญา|ผู้แทน|ภูมิภาค)\s*(?:ของ\s*)?(?:ฉัน|ผม|หนู|เรา|กู|ข้า|ดิฉัน|เค้า|ตัวเอง|ข้าพเจ้า)|บ้านเรา|ชาติเรา|ประเทศเรา|ที่ฉัน(?:ดูแล|เป็นเจ้าของ)|my (?:country|currency|economy|treasury|debt|gdp|region)|our (?:country|currency|economy))/iu;
 const normalize = value => String(value || "").normalize("NFKC").toLocaleLowerCase("th-TH")
   .replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/[^\p{L}\p{N}]+/gu, "").trim();
 const clean = (value, max = 450) => String(value ?? "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, " ")
@@ -86,8 +89,7 @@ function shouldLoadDatabase(question) {
   const text = String(question || "");
   return DATA_INTENT.test(text) || WORLD_INTENT.test(text) || EVENT_INTENT.test(text)
     || MARKET_INTENT.test(text) || UNION_INTENT.test(text) || MY_INTENT.test(text)
-    || TREATY_INTENT.test(text) || REGION_INTENT.test(text) || REP_INTENT.test(text) || ALL_INTENT.test(text)
-    || /(^|[^A-Za-z0-9])[A-Z0-9]{3,8}($|[^A-Za-z0-9])/i.test(text);
+    || TREATY_INTENT.test(text) || REGION_INTENT.test(text) || REP_INTENT.test(text) || ALL_INTENT.test(text);
 }
 
 async function safeQuery(sql, params = []) {
@@ -260,42 +262,87 @@ async function marketContext() {
   return `ประกาศขายสินค้า/บริการสาธารณะที่เปิดอยู่:\n${rows.map(r => `- ${clean(r.title, 100)} · ผู้ขาย ${clean(r.seller_code, 12)} · ${money(r.price)}/${clean(r.unit, 18) || "หน่วย"} · คงเหลือ ${number(Number(r.qty || 0) - Number(r.qty_sold || 0))} · ${clean(r.category, 30)}${r.promo ? " · โปรโมชัน" : ""}${r.detail ? ` · ${clean(r.detail, 130)}` : ""}${r.spec ? ` · สเปก ${clean(r.spec, 120)}` : ""}`).join("\n")}`;
 }
 
+// รู้ว่าผู้ถามคือใคร: เจ้าของสกุลเงิน ผู้แทน หรือผู้ถือยศสกุลเงิน (ยศ Discord) แล้วคืนสกุลเงินที่เกี่ยวข้องทั้งหมด
+const identityCache = new Map();
+const IDENTITY_TTL_MS = 60_000;
+const SOURCE_RANK = { owner: 0, rep: 1, role: 2, member: 3 };
+const SOURCE_TH = { owner: "เจ้าของสกุลเงิน", rep: "ผู้แทน", role: "ถือยศสกุลเงิน", member: "สมาชิกสหภาพ" };
+export async function resolveUserCurrencies(userId, roleIds = []) {
+  if (!userId) return [];
+  const ids = [...new Set((roleIds || []).map(String).filter(id => /^\d{5,25}$/.test(id)))].slice(0, 250);
+  const cacheKey = `${userId}:${ids.length}:${ids.slice(0, 30).join(",")}`;
+  const cached = identityCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < IDENTITY_TTL_MS) return cached.rows;
+  const found = new Map();   // code -> { code,name,country,kind,sources:Set }
+  const add = (row, source) => {
+    if (!row?.code || String(row.code).toUpperCase() === "USD") return;
+    const code = String(row.code);
+    const entry = found.get(code) || { code, name: row.name, country: row.country, kind: row.kind || "rp", sources: new Set() };
+    entry.sources.add(source);
+    found.set(code, entry);
+  };
+  const owned = await safeQuery("select code,name,country,coalesce(kind,'rp') as kind from currencies where owner_id=? and coalesce(kind,'rp') in ('rp','union') order by code limit 10", [String(userId)]);
+  owned.forEach(r => add(r, "owner"));
+  const reps = await safeQuery("select c.code,c.name,c.country,coalesce(c.kind,'rp') as kind from representatives r join currencies c on upper(c.code)=upper(r.code) where r.user_id=? limit 10", [String(userId)]);
+  reps.forEach(r => add(r, "rep"));
+  const grants = await safeQuery("select c.code,c.name,c.country,coalesce(c.kind,'rp') as kind,g.kind as grant_kind from role_grants g join currencies c on c.code=g.code where g.user_id=? limit 20", [String(userId)]);
+  grants.forEach(r => add(r, r.grant_kind === "member" ? "member" : "role"));
+  if (ids.length) {
+    const marks = ids.map(() => "?").join(",");
+    const byRole = await safeQuery(`select c.code,c.name,c.country,coalesce(c.kind,'rp') as kind,cr.kind as role_kind from currency_roles cr join currencies c on c.code=cr.code where cr.role_id in (${marks}) limit 20`, ids);
+    byRole.forEach(r => add(r, r.role_kind === "member" ? "member" : "role"));
+  }
+  const rows = [...found.values()].map(e => ({ ...e, sources: [...e.sources].sort((a, b) => SOURCE_RANK[a] - SOURCE_RANK[b]) }))
+    .sort((a, b) => SOURCE_RANK[a.sources[0]] - SOURCE_RANK[b.sources[0]] || (a.kind === "rp" ? -1 : 1) - (b.kind === "rp" ? -1 : 1));
+  identityCache.set(cacheKey, { at: Date.now(), rows });
+  if (identityCache.size > 500) identityCache.delete(identityCache.keys().next().value);
+  return rows;
+}
+
 async function ownedCurrencies(userId) {
   if (!userId) return [];
   return safeQuery(`select code,name,country,coalesce(kind,'rp') as kind from currencies where owner_id=? and coalesce(kind,'rp')='rp' order by code limit 10`, [String(userId)]);
 }
 
-export async function loadAniDatabaseContext(question, userId = null) {
+export async function loadAniDatabaseContext(question, userId = null, { roleIds = [] } = {}) {
   const text = String(question || "");
   const hasDataIntent = shouldLoadDatabase(text);
   // The currency catalog is cached for 30 seconds, so looking for a named country
   // on every @mention is inexpensive and lets users ask by name without keywords.
   const catalog = await loadCatalog();
   const matched = matchAniCurrencies(text, catalog.rows);
-  if (!hasDataIntent && !matched.length) return { context: "", error: null, used: false };
-  const parts = [`ข้อมูลฐานข้อมูล AWB ณ ${new Date().toISOString()} (เป็นข้อมูลอ่านอย่างเดียว; ตัวเลขมาจากตารางระบบ)`];
   const needsOwn = MY_INTENT.test(text);
+  if (!hasDataIntent && !matched.length && !needsOwn) return { context: "", error: null, used: false };
+  const parts = [`ข้อมูลฐานข้อมูล AWB ณ ${new Date().toISOString()} (เป็นข้อมูลอ่านอย่างเดียว; ตัวเลขมาจากตารางระบบ)`];
   let targets = matched;
-  if (!targets.length && needsOwn && userId) {
-    const own = await ownedCurrencies(userId);
-    targets = own.map(row => ({ ...row, rate: catalog.rows.find(c => c.code === row.code)?.rate ?? null, locked: false }));
+  const generalIntent = WORLD_INTENT.test(text) || EVENT_INTENT.test(text) || UNION_INTENT.test(text) || MARKET_INTENT.test(text) || ALL_INTENT.test(text);
+  // ไม่ได้ระบุประเทศ แต่พูดถึง “ของฉัน/ประเทศเรา” หรือถามเรื่องเศรษฐกิจลอย ๆ → รู้เองว่าผู้ถามคือใครจากเจ้าของ/ผู้แทน/ยศ
+  const implicitSelf = hasDataIntent && !matched.length && !generalIntent;
+  let identity = [];
+  if (!targets.length && (needsOwn || implicitSelf) && userId) {
+    identity = await resolveUserCurrencies(userId, roleIds);
+    const rate = code => catalog.rows.find(c => c.code === code)?.rate ?? null;
+    const rpOwn = identity.filter(c => c.kind === "rp");
+    targets = rpOwn.map(c => ({ code: c.code, name: c.name, country: c.country, rate: rate(c.code), locked: false }));
+    if (identity.length) {
+      parts.push(`ผู้ถามเกี่ยวข้องกับ: ${identity.map(c => `${clean(c.country || c.name || c.code, 60)} [${c.code}] ในฐานะ${c.sources.map(source => SOURCE_TH[source]).join("/")}`).join(" · ")} (ระบุจากบัญชีและยศ จึงไม่ต้องถามชื่อประเทศซ้ำ)`);
+      if (!rpOwn.length) parts.push(await unionContext());
+    } else if (needsOwn) {
+      parts.push("ไม่พบสกุลเงินที่ผูกกับบัญชีหรือยศของผู้ถามในระบบ (ถ้าผู้ถามต้องการข้อมูลเฉพาะประเทศ ค่อยถามชื่อประเทศหรือรหัสสกุลเงินสั้น ๆ หนึ่งครั้ง)");
+    }
   }
-  if (hasDataIntent && !targets.length && matched.length === 0 && !WORLD_INTENT.test(text) && !EVENT_INTENT.test(text) && !UNION_INTENT.test(text) && !MARKET_INTENT.test(text)) {
-    if (needsOwn) parts.push("ยังไม่พบสกุลเงิน RP ที่เชื่อมกับเจ้าของข้อความนี้ในตาราง currencies");
-    else parts.push("ยังระบุประเทศ/สกุลเงินเป้าหมายไม่ได้ จึงไม่ดึงข้อมูลเฉพาะประเทศมาเดา กรุณาระบุชื่อประเทศหรือรหัสสกุลเงิน เช่น ZRF");
-  }
-  const wantsRelations = TREATY_INTENT.test(text) || REGION_INTENT.test(text) || REP_INTENT.test(text);
   for (const currency of targets.slice(0, 5)) {
     parts.push(await countryContext(currency, text));
-    if (wantsRelations) parts.push(await relationsContext(currency.code));
+    if (TREATY_INTENT.test(text) || REGION_INTENT.test(text) || REP_INTENT.test(text)) parts.push(await relationsContext(currency.code));
   }
   if (TREATY_INTENT.test(text) && !targets.length) parts.push(await treatiesWorldContext());
   if (WORLD_INTENT.test(text)) parts.push(await worldContext(text));
+  else if (ALL_INTENT.test(text) && hasDataIntent) parts.push(await worldContext(text));
   if (UNION_INTENT.test(text)) parts.push(await unionContext());
   if (EVENT_INTENT.test(text)) parts.push(await eventsContext());
   if (MARKET_INTENT.test(text)) parts.push(await marketContext());
   const context = parts.join("\n\n").slice(0, ALL_INTENT.test(text) ? MAX_CONTEXT_CHARS_ALL : MAX_CONTEXT_CHARS);
-  return { context, error: catalog.error, used: true, matchedCodes: targets.map(row => row.code) };
+  return { context, error: catalog.error, used: true, matchedCodes: targets.map(row => row.code), identity: identity.map(row => row.code) };
 }
 
-export const _aniDatabaseTest = { ALL_INTENT, TREATY_INTENT, describeTerms, normalize, clean, money, DATA_INTENT, WORLD_INTENT, EVENT_INTENT, TREASURY_INTENT, MY_INTENT, shouldLoadDatabase, matchAniCurrencies, MAX_CONTEXT_CHARS };
+export const _aniDatabaseTest = { MY_INTENT, ALL_INTENT, TREATY_INTENT, describeTerms, normalize, clean, money, DATA_INTENT, WORLD_INTENT, EVENT_INTENT, TREASURY_INTENT, MY_INTENT, shouldLoadDatabase, matchAniCurrencies, MAX_CONTEXT_CHARS };

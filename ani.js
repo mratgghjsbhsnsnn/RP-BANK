@@ -10,6 +10,7 @@ import { getGuildMedia, parseAniMediaResponse } from "./ani-media.js";
 import { getKlipyStatus, searchKlipyMedia, registerKlipyShare } from "./klipy-media.js";
 import { loadAniDatabaseContext } from "./ani-database.js";
 import { messageKey, stripAniMention, discordSafeMarkdown, getToneDirective } from "./ani-chat-utils.js";
+import { isCasualChat, CASUAL_DIRECTIVE } from "./ani-chat-utils.js";
 import { createAniMessageQueue } from "./ani-message-queue.js";
 import { SlashCommandBuilder } from "discord.js";
 import { q, hasAdmin } from "./lib.js";
@@ -104,7 +105,7 @@ async function loadKnowledge({ force = false } = {}) {
 
 
 function systemPrompt(context, databaseContext = "", mediaPrompt = "", recentGifs = [], toneDirective = "") {
-  return `คุณคือ “อานี” (Ani) ผู้ช่วยคู่คิดและผู้ช่วยความรู้ประจำ Anijin World Bank (AWB)
+  return `คุณคือ “อานี” (Ani) สาวซึนเดเระประจำ Anijin World Bank (AWB) คุยทั่วไปได้ทุกเรื่อง และเชี่ยวชาญระบบ AWB เมื่อผู้ใช้ถามถึงเท่านั้น
 ${toneDirective}
 
 บุคลิก — ซึนเดเระ (คาแรกเตอร์เดียวเท่านั้น):
@@ -128,6 +129,11 @@ ${toneDirective}
 - ไม่ต้องฝืนโยงทุกบทสนทนาเข้ากับ AWB ถ้าผู้ใช้ชวนคุยเรื่องทั่วไป ให้คุยตามปกติ
 - อย่าแกล้งอ้างว่ามีเหตุการณ์ ข่าว ตัวเลข หรือการกระทำเกิดขึ้นจริงในระบบหากไม่มีข้อมูลรองรับ และอย่าอ้างว่าได้ทำธุรกรรมหรือแก้ข้อมูลให้แล้ว
 - จำบริบทจากข้อความก่อนหน้า ตอบต่อเนื่อง ถ้าผู้ใช้ถามต่อสั้น ๆ (เช่น “แล้วประเทศนั้นล่ะ”) ให้ตีความจากประเทศ/หัวข้อที่เพิ่งคุยกัน อย่าถามซ้ำสิ่งที่ผู้ใช้เพิ่งบอก
+
+คุยเล่นและไม่ยัดเยียด:
+- ถ้าผู้ใช้คุยเล่น ทักทาย บ่น เล่าเรื่อง หรือถามเรื่องทั่วไปที่ไม่เกี่ยวกับ AWB ให้คุยเรื่องนั้นตามธรรมชาติ ห้ามโยงเข้าเศรษฐกิจ ค่าเงิน หรือ AWB เอง ห้ามถามกลับเรื่องงาน
+- ห้ามแนะนำคำสั่ง ฟีเจอร์ หรือวิธีใช้ระบบ และห้ามปิดท้ายด้วยข้อเสนอแบบ “อยากให้ช่วยอะไรต่อไหม” เว้นแต่ผู้ใช้ขอ ผู้ใช้ถามอะไรตอบเท่านั้น
+- เมื่อผู้ใช้พูดถึงตัวเอง (“เศรษฐกิจของฉัน”, “ประเทศฉัน”, “คลังเรา”) ให้ดูจากบรรทัด “ผู้ถามเกี่ยวข้องกับ” ใน DATABASE CONTEXT ซึ่งระบุสกุลเงินจากเจ้าของ ผู้แทน และยศ แล้วตอบข้อมูลของประเทศนั้นทันที ห้ามถามชื่อประเทศซ้ำ ถามเฉพาะเมื่อบริบทบอกว่าไม่พบสกุลเงินของผู้ถามเท่านั้น และถ้าผู้ถามเกี่ยวข้องกับหลายสกุลเงิน ให้ตอบทุกสกุลแบบสั้น ๆ หรือถามว่าหมายถึงสกุลไหนเพียงครั้งเดียว
 
 ตอบให้ตรงคำถามและห้ามตอบลวก ๆ:
 - ก่อนตอบให้ระบุในใจว่าผู้ใช้ต้องการอะไรจริง ๆ (ค่าตัวเลข / วิธีทำ / เหตุผล / เปรียบเทียบ / ความเห็น) แล้วตอบประเด็นนั้นให้ตรงที่สุด อย่าตอบกว้าง ๆ เลี่ยงคำถาม หรือยกคำอธิบายทั่วไปมาแทนคำตอบ
@@ -237,7 +243,11 @@ export async function answerQuestion(question, { mediaPrompt = "", databaseConte
   }
   // คำถามต่อเนื่องสั้น ๆ (“แล้วประเทศนั้นล่ะ”, “ทำไมล่ะ”) ต้องค้นด้วยบริบทก่อนหน้าด้วย ไม่เช่นนั้นจะหาความรู้และข้อมูลสดไม่เจอแล้วตอบมั่ว
   const searchText = buildSearchQuery(question, history);
-  const hits = searchKnowledge(searchText, combinedChunksCache.chunks, TOP_K);
+  // คุยเล่นทั่วไป (ไม่มีคำเกี่ยวกับ AWB/เศรษฐกิจ ทั้งในข้อความนี้และบริบทที่ต่อเนื่อง) → ไม่ดึงเอกสารมายัด เพื่อไม่ให้โมเดลโยงทุกอย่างเข้าเศรษฐกิจ
+  const casual = isCasualChat(searchText);
+  let hits = casual ? [] : searchKnowledge(searchText, combinedChunksCache.chunks, TOP_K);
+  // ตัดเอกสารที่ตรงเพียงเล็กน้อยทิ้ง เหลือเฉพาะที่เกี่ยวข้องจริงเทียบกับผลอันดับหนึ่ง
+  if (hits.length) { const top = hits[0].score; hits = hits.filter(hit => hit.score >= top * 0.3); }
   const context = hits.map((h, i) => `[เอกสาร ${i + 1}: ${h.source} / ${h.heading}]\n${h.text}`).join("\n\n---\n\n").slice(0, 14_000);
   let dbContext = databaseContext;
   if (!dbContext) {
@@ -245,7 +255,7 @@ export async function answerQuestion(question, { mediaPrompt = "", databaseConte
     dbContext = db.context || "";
   }
   let provider = "Mistral API", result;
-  const options = { mediaPrompt, databaseContext: dbContext, history, recentGifs, toneDirective: getToneDirective(question) };
+  const options = { mediaPrompt, databaseContext: dbContext, history, recentGifs, toneDirective: getToneDirective(question) || (casual && !dbContext ? CASUAL_DIRECTIVE : "") };
   try {
     result = await askMistral(question, context, options);
   } catch (mistralError) {
@@ -487,11 +497,11 @@ async function processQueuedAniMessage(message, preflight = null) {
     const reference = await quotedMessageContext(message);
     const question = `${stripAniMention(message.content, botId)}${reference}`.trim();
     if (!question) {
-      await safeReply(message, { content: "เรียกเรามีอะไรเอ่ย 😏 ถามมาได้เลย จะเรื่อง AWB ประเทศ ค่าเงิน เศรษฐกิจ หรือจะมาปั่นประสาทก็รับมือไหว", allowedMentions: { parse: [], repliedUser: false } });
+      await safeReply(message, { content: "ฮึ่ม เรียกทำไมล่ะ มีอะไรก็พูดมาสิ", allowedMentions: { parse: [], repliedUser: false } });
       return true;
     }
     if (question.length < 2) {
-      await safeReply(message, { content: "พิมพ์เพิ่มอีกนิดนะ ไม่งั้นอานีต้องเปิดไพ่ทำนายแล้ว 🔮", allowedMentions: { parse: [], repliedUser: false } });
+      await safeReply(message, { content: "สั้นไปหน่อยนะ พิมพ์มาอีกนิดสิ ฉันไม่ใช่หมอดูนะ!", allowedMentions: { parse: [], repliedUser: false } });
       return true;
     }
 
@@ -502,8 +512,9 @@ async function processQueuedAniMessage(message, preflight = null) {
       ? "KLIPY พร้อมใช้งาน: ค้น GIF จริงด้วย [[ANI_GIF:search phrase]] หรือสติกเกอร์เคลื่อนไหวด้วย [[ANI_KLIPY_STICKER:search phrase]] ใช้คำค้นที่ตรงอารมณ์"
       : "KLIPY ยังไม่พร้อมใช้งาน: ห้ามสร้างคำสั่ง ANI_GIF หรือ ANI_KLIPY_STICKER; ใช้ได้เฉพาะสติกเกอร์เซิร์ฟเวอร์/อีโมจิที่ให้มา";
     const mediaPrompt = `${guildMedia.prompt}\n\n${klipyPrompt}`;
-    const database = await loadAniDatabaseContext(question, message.author.id);
-    const databaseContext = database.context || (database.error ? `ฐานข้อมูลยังอ่านไม่สำเร็จในรอบนี้: ${database.error}` : "");
+    const roleIds = [...(message.member?.roles?.cache?.keys?.() || [])];
+    const database = await loadAniDatabaseContext(buildSearchQuery(question, conversation.history), message.author.id, { roleIds });
+    const databaseContext = database.context || (database.used && database.error ? `ฐานข้อมูลยังอ่านไม่สำเร็จในรอบนี้: ${database.error}` : "");
     await message.channel.sendTyping().catch(() => {});
     typingTimer = setInterval(() => message.channel.sendTyping().catch(() => {}), 8000);
 
@@ -515,7 +526,7 @@ async function processQueuedAniMessage(message, preflight = null) {
       userId: message.author.id,
     });
     const parsed = parseAniMediaResponse(result.answer, guildMedia);
-    const messages = splitDiscordMessages(parsed.text || "อ้าว คำตอบหายไปไหนไม่รู้ ขอประมวลผลใหม่แป๊บ 😅");
+    const messages = splitDiscordMessages(parsed.text || "คำตอบหายไปไหนก็ไม่รู้ ถามใหม่อีกทีสิ");
     await sendTextChunks(message, messages);
     const sentMedia = await sendMedia(message, parsed, { recentGifs: conversation.recentGifs });
 
@@ -532,7 +543,7 @@ async function processQueuedAniMessage(message, preflight = null) {
       for (const [oldKey] of stale) conversationMemory.delete(oldKey);
     }
   } catch (error) {
-    const friendly = "เมื่อกี้อานีสะดุดล้มทางความคิดนิดหน่อย 😵‍💫 ลองแท็กถามใหม่อีกครั้งนะ";
+    const friendly = "เอ๊ะ ฉันสะดุดนิดหน่อย… แท็กถามใหม่อีกทีสิ ไม่ใช่ความผิดฉันนะ!";
     await safeReply(message, { content: friendly, allowedMentions: { parse: [], repliedUser: false } }).catch(() => {});
     console.error("[ani] mention handler:", error?.stack || error);
   } finally {
