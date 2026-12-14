@@ -106,7 +106,7 @@ function overwritesFor(category, guild, openerId, extraRoleId = null, extraUserI
 const safeName = value => String(value || "member").toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 22) || "member";
 
 async function activeTicket(guildId, userId, type) {
-  const rows = await q("select id,channel_id,status from support_tickets where guild_id=? and user_id=? and ticket_type=? and status in ('creating','open') order by created_at desc limit 1", [guildId, userId, type]);
+  const rows = await q("select id,channel_id,status from ticket_rooms where guild_id=? and user_id=? and ticket_type=? and status in ('creating','open') order by created_at desc limit 1", [guildId, userId, type]);
   return rows[0] || null;
 }
 
@@ -127,7 +127,7 @@ async function openTicket(i, type) {
 
   // คูลดาวน์เป็นรายบุคคลเท่านั้น ไม่ใช่คูลดาวน์ทั้งเซิร์ฟเวอร์: ผู้ใช้คนอื่นเปิดพร้อมกันได้ตามปกติ
   const [recent] = await q(`select created_at, cast(strftime('%s','now') - strftime('%s',created_at) as integer) as elapsed
-    from support_tickets where guild_id=? and user_id=? and status in ('creating','open','closed')
+    from ticket_rooms where guild_id=? and user_id=? and status in ('creating','open','closed')
     order by created_at desc limit 1`, [i.guildId, i.user.id]);
   if (recent && Number(recent.elapsed) < TICKET_COOLDOWN_SECONDS) {
     const wait = Math.max(1, TICKET_COOLDOWN_SECONDS - Number(recent.elapsed));
@@ -135,23 +135,25 @@ async function openTicket(i, type) {
   }
 
   // ปลดล็อกแถวที่ค้างจากการหยุดทำงานระหว่างสร้างห้อง
-  await q("update support_tickets set status='failed' where status='creating' and created_at < datetime('now','-10 minutes')");
+  await q("update ticket_rooms set status='failed' where status='creating' and created_at < datetime('now','-10 minutes')");
   const old = await activeTicket(i.guildId, i.user.id, type);
   if (old?.status === "open" && old.channel_id) {
     const oldChannel = await i.guild.channels.fetch(old.channel_id).catch(() => null);
     if (oldChannel) return i.editReply({ content: `ท่านมี Ticket ประเภทนี้ที่เปิดอยู่แล้ว: <#${oldChannel.id}>` });
-    await q("update support_tickets set status='failed' where id=?", [old.id]);
+    await q("update ticket_rooms set status='failed' where id=?", [old.id]);
   } else if (old?.status === "creating") {
     return i.editReply({ content: "ระบบกำลังสร้าง Ticket ของท่านอยู่ กรุณารอสักครู่แล้วตรวจสอบอีกครั้ง" });
   }
 
   const id = i.id;
   try {
-    await q("insert into support_tickets (id,guild_id,user_id,ticket_type,status) values (?,?,?,?,'creating')", [id, i.guildId, i.user.id, type]);
+    await q("insert into ticket_rooms (id,guild_id,user_id,ticket_type,status) values (?,?,?,?,'creating')", [id, i.guildId, i.user.id, type]);
   } catch (e) {
+    console.error("ticket.insert:", e?.stack || e);
     const current = await activeTicket(i.guildId, i.user.id, type).catch(() => null);
     if (current?.channel_id) return i.editReply({ content: `ท่านมี Ticket ประเภทนี้อยู่แล้ว: <#${current.channel_id}>` });
-    return i.editReply({ content: "ระบบกำลังเปิด Ticket ของท่านอยู่ กรุณารอสักครู่แล้วตรวจสอบอีกครั้ง · ผู้ใช้อื่นยังสามารถเปิด Ticket ประเภทเดียวกันพร้อมกันได้ตามปกติ" });
+    if (current?.status === "creating") return i.editReply({ content: "ระบบกำลังเปิด Ticket ของท่านอยู่ กรุณารอสักครู่แล้วตรวจสอบอีกครั้ง" });
+    return i.editReply({ content: "เปิด Ticket ไม่สำเร็จ: บันทึกข้อมูลลงฐานข้อมูลไม่ได้ กรุณาแจ้งผู้ดูแลระบบ" });
   }
 
   let channel = null;
@@ -186,18 +188,18 @@ async function openTicket(i, type) {
     const mentions = [pingRole ? `<@&${pingRole}>` : "", pingUser ? `<@${pingUser}>` : ""].filter(Boolean).join(" ");
     await channel.send({ content: mentions || undefined, embeds: [intro], components: [closeRow],
       allowedMentions: { parse: [], users: [i.user.id, ...(pingUser ? [pingUser] : [])], roles: pingRole ? [pingRole] : [] } });
-    await q("update support_tickets set channel_id=?,status='open' where id=?", [channel.id, id]);
+    await q("update ticket_rooms set channel_id=?,status='open' where id=?", [channel.id, id]);
     return i.editReply({ content: `สร้าง Ticket เรียบร้อยแล้ว: <#${channel.id}>` });
   } catch (e) {
     if (channel) await channel.delete("ยกเลิกการสร้าง Ticket เนื่องจากขั้นตอนเริ่มต้นไม่สำเร็จ").catch(() => {});
-    await q("update support_tickets set status='failed' where id=?", [id]).catch(() => {});
+    await q("update ticket_rooms set status='failed' where id=?", [id]).catch(() => {});
     console.error("ticket.open:", e?.stack || e);
     return i.editReply({ content: `ไม่สามารถสร้าง Ticket ได้: ${String(e?.message || "เกิดข้อผิดพลาด").slice(0, 250)}\nตรวจสอบสิทธิ์บอทในหมวดหมู่ Ticket (View Channel, Send Messages, Read Message History, Manage Channels) แล้วลองใหม่` });
   }
 }
 
 async function closeTicket(i, id) {
-  const [ticket] = await q("select * from support_tickets where id=? and guild_id=?", [id, i.guildId]);
+  const [ticket] = await q("select * from ticket_rooms where id=? and guild_id=?", [id, i.guildId]);
   if (!ticket || ticket.status !== "open") return i.editReply({ content: "Ticket นี้ถูกปิดไปแล้วหรือไม่พบข้อมูล" });
   if (ticket.channel_id !== i.channelId) return i.editReply({ content: "ปุ่มนี้ไม่ใช่ของห้อง Ticket ปัจจุบัน" });
 
@@ -216,7 +218,7 @@ async function closeTicket(i, id) {
       AttachFiles: false,
     });
     if (!channel.name.startsWith("closed-")) await channel.setName(`closed-${channel.name}`.slice(0, 100));
-    await q("update support_tickets set status='closed',closed_at=datetime('now'),closed_by=? where id=?", [i.user.id, id]);
+    await q("update ticket_rooms set status='closed',closed_at=datetime('now'),closed_by=? where id=?", [i.user.id, id]);
     const disabled = new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId(`tk:close:${id}`).setLabel("ปิด Ticket แล้ว").setStyle(ButtonStyle.Secondary).setDisabled(true),
     );

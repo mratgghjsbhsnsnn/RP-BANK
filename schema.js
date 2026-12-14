@@ -449,6 +449,26 @@ export const SCHEMA = [
   `create table if not exists shared_role_grants (
      user_id text primary key, granted_at text default (datetime('now'))
    );`,
+  // ห้อง Ticket จากปุ่มแผง: ใช้ตารางของตัวเอง เพราะฐานข้อมูลเดิมมี support_tickets โครงสร้างเก่า (subject NOT NULL)
+  `create table if not exists ticket_rooms (
+     id text primary key,
+     guild_id text not null,
+     channel_id text,
+     user_id text not null,
+     ticket_type text not null,            -- help | suggestion
+     status text not null default 'creating', -- creating | open | closed | failed
+     created_at text default (datetime('now')),
+     closed_at text,
+     closed_by text
+   );`,
+  // ราคาแร่ (Beta): แถวในตารางนี้มีผลเหนือราคาอ้างอิงในโค้ด
+  `create table if not exists minerals (
+     key text primary key, name text not null, unit text not null,
+     price real not null, base real not null, prev real,
+     origin text not null default 'catalog', -- catalog | ai | custom
+     description text, creator_id text, analysis text, analyzed_at text,
+     created_at text default (datetime('now'))
+   );`,
   // Ticket สำหรับสอบถาม/แจ้งปัญหา และข้อเสนอแนะ
   `create table if not exists support_tickets (
      id text primary key,
@@ -1428,8 +1448,9 @@ export async function ensureSchema() {
   await ensureSupportTicketColumns();
   await ensureStrategicShieldColumns();
   await qBatch([
-    "create unique index if not exists ix_support_ticket_active on support_tickets(guild_id,user_id,ticket_type) where status in ('creating','open')",
-    "create index if not exists ix_support_ticket_channel on support_tickets(channel_id)",
+    "drop index if exists ix_support_ticket_active",
+    "create unique index if not exists ix_ticket_room_active on ticket_rooms(guild_id,user_id,ticket_type) where status in ('creating','open')",
+    "create index if not exists ix_ticket_room_channel on ticket_rooms(channel_id)",
     "update strategic_operations set status='failed' where status='creating' and created_at<datetime('now','-10 minutes')",
     `update strategic_operations set status='failed' where status='creating'
       and id not in (select max(id) from strategic_operations where status='creating' group by attacker_code)`,

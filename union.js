@@ -374,6 +374,19 @@ export async function analyzeUnions(run, { issues, world, done }) {
   return { failed, n };
 }
 
+// หาสมาชิกจากรหัสสกุลเงิน: รหัสที่ลงทะเบียนไว้ → เจ้าของ/ผู้แทนของสกุลนั้น (เฉพาะแถวที่ไม่ได้ระบุรหัส) → ชื่อประเทศ
+async function findMembersByCurrency(members, input) {
+  const key = input.toUpperCase();
+  if (!key) return [];
+  let found = members.filter(m => String(m.member_code || "").toUpperCase() === key);
+  if (!found.length && /^[A-Z]{3}$/.test(key)) {
+    const ids = new Set((await q("select owner_id as id from currencies where code=? union select user_id as id from representatives where code=?", [key, key])).map(r => r.id));
+    found = members.filter(m => !m.member_code && ids.has(m.user_id));
+  }
+  if (!found.length) found = members.filter(m => String(m.country || "").trim().toUpperCase() === key);
+  return found;
+}
+
 // ---------- คำสั่ง ----------
 const codeOpt = o => o.setName("code").setDescription("รหัสสกุลเงินรวม").setRequired(true);
 const typeChoices = o => o.setName("type").setDescription("ประเภท").addChoices(...Object.entries(UTYPE).map(([v, l]) => ({ name: l, value: v })));
@@ -405,7 +418,8 @@ export const commands = [
     .addSubcommandGroup(g => g.setName("member").setDescription("จัดการประเทศสมาชิก (ผู้สร้าง)")
       .addSubcommand(s => memOpts(s.setName("add").setDescription("ลงทะเบียนสมาชิก"), true))
       .addSubcommand(s => memOpts(s.setName("edit").setDescription("แก้ไขประเทศ สกุลเงิน หรือน้ำหนักของสมาชิก"), false))
-      .addSubcommand(s => s.setName("remove").setDescription("ถอดสมาชิกออกจากสกุลเงินรวม").addStringOption(codeOpt).addUserOption(o => o.setName("user").setDescription("สมาชิก").setRequired(true)))
+      .addSubcommand(s => s.setName("remove").setDescription("ถอดประเทศสมาชิกด้วยรหัสสกุลเงิน (เฉพาะประธานสหภาพ)").addStringOption(codeOpt)
+        .addStringOption(o => o.setName("currency").setDescription("รหัสสกุลเงินของประเทศที่จะถอด (ถ้าไม่มีรหัส ให้ใส่ชื่อประเทศ)").setRequired(true).setMaxLength(40)))
       .addSubcommand(s => s.setName("list").setDescription("รายชื่อสมาชิกและน้ำหนัก").addStringOption(codeOpt)))
     .addSubcommandGroup(unionTreasury.treasuryGroup),
 ];
@@ -445,19 +459,25 @@ export async function handle(i, say, deps) {
   const code = i.options.getString("code").toUpperCase(), u = await getUnion(code);
   if (!u) return say("ไม่พบสกุลเงินรวมตามรหัสที่ระบุ");
 
+  if (grp === "member" && sub === "remove") {
+    // ถอดด้วยรหัสสกุลเงิน: ใช้ได้แม้สมาชิกออกจากเซิร์ฟเวอร์ไปแล้ว และสงวนให้ประธาน (ผู้สร้าง) เท่านั้น
+    if (!u.owner_id || u.owner_id !== uid) return say("เฉพาะประธานสหภาพ (ผู้สร้างสกุลเงินรวม) เท่านั้นที่ถอดถอนสมาชิกได้");
+    const input = String(i.options.getString("currency") || "").trim();
+    const found = await findMembersByCurrency(await getMembers(code), input);
+    if (!found.length) return say(`ไม่พบสมาชิกที่ตรงกับ "${input}" ใน ${code} ดูรหัสและชื่อประเทศได้ที่ /union member list`);
+    await q(`update union_members set status='left', left_at=datetime('now') where id in (${found.map(() => "?").join(",")})`, found.map(m => m.id));
+    queueSync(code);
+    const names = [...new Set(found.map(m => m.country))].join(", ");
+    announce({ embeds: [new EmbedBuilder().setColor(COL.down).setTitle(`ถอดประเทศสมาชิก · ${code}`).setDescription(`**${names}** ไม่ได้เป็นสมาชิกของ ${u.name} อีกต่อไป`).setFooter(foot()).setTimestamp()] });
+    return say(`ถอด ${names} ออกจาก ${code} แล้ว (${found.length} รายการ: ${found.map(m => `<@${m.user_id}>`).join(" ")}) การโต้ตอบหลังจากนี้ไม่มีน้ำหนัก`);
+  }
+
   if (grp === "member") {
     if (!canManage(i, u)) return say(MANAGE_TH);
     const user = i.options.getUser("user");
     if (sub === "list") { const ms = await getMembers(code, true); return say({ embeds: [new EmbedBuilder().setColor(COL.blue).setTitle(`สมาชิกของ ${code}`).setDescription(ms.map(memberLine).join("\n").slice(0, 3900) || "ยังไม่มีสมาชิก").setFooter(foot())] }); }
     if (user.bot) return say("ไม่สามารถกำหนดบอทเป็นสมาชิกได้");
     const [cur] = await q("select * from union_members where union_code=? and user_id=? and status='active'", [code, user.id]);
-    if (sub === "remove") {
-      if (!cur) return say("ผู้ใช้นี้ไม่ได้เป็นสมาชิกที่ใช้งานอยู่");
-      await q("update union_members set status='left', left_at=datetime('now') where id=?", [cur.id]);
-      queueSync(code);
-      announce({ embeds: [new EmbedBuilder().setColor(COL.down).setTitle(`ถอดประเทศสมาชิก · ${code}`).setDescription(`**${cur.country}** ไม่ได้เป็นสมาชิกของ ${u.name} อีกต่อไป`).setFooter(foot()).setTimestamp()] });
-      return say(`ถอด ${cur.country} (<@${user.id}>) ออกจาก ${code} แล้ว การโต้ตอบหลังจากนี้ไม่มีน้ำหนัก`);
-    }
     const country = i.options.getString("country")?.trim(), ccy = i.options.getString("currency")?.toUpperCase(), w = i.options.getNumber("weight");
     if (ccy) { const [c] = await q("select code from currencies where code=? and coalesce(kind,'rp')='rp'", [ccy]); if (!c) return say("ไม่พบรหัสสกุลเงินของประเทศนี้ในโลกโรลเพลย์"); }
     if (sub === "add") {

@@ -824,8 +824,10 @@ async function reviewFiscalUpdate(code, merged) {
 
 export async function onModal(i) {                                   // trm:<page> · trm:c<page> = ฟอร์มกรอกเงินในคลังแยกเดี่ยว
   const raw = i.customId.split(":")[1], standalone = raw.startsWith("c"), page = Number(raw.replace(/^c/, "")), p = PAGES.find(x => x.id === page);
+  // ตอบรับก่อนเสมอ เพราะการบันทึก/ตรวจด้วย AI ใช้เวลาเกิน 3 วินาทีได้
+  if (!i.deferred && !i.replied) await i.deferReply(eph);
   const c = await ownCurrency(i.user.id);
-  if (!p || !c) return i.reply({ content: "ไม่พบฟอร์มหรือสกุลเงินของท่าน", ...eph });
+  if (!p || !c) return i.editReply({ content: "ไม่พบฟอร์มหรือสกุลเงินของท่าน" });
   const patch = {}, errs = [];
   for (const f of p.fields) {
     const r = parseField(f, i.fields.getTextInputValue(f.key));
@@ -836,12 +838,12 @@ export async function onModal(i) {                                   // trm:<pag
   // แบบฟอร์มเงินในคลังแบบเดี่ยวมีไว้ตั้งยอดโดยตรงเท่านั้น: ห้ามตอบว่าสำเร็จเมื่อเว้นว่างหรือกรอกผิด
   if (standalone && (patch.cash_now == null || errs.length)) {
     const reason = errs.length ? `ยังไม่ได้บันทึกยอดเงินในคลัง:\n${errs.join("\n")}` : "กรุณาระบุยอดเงินในคลังเป็นตัวเลข เช่น 100,000 ล้าน หรือ 100B หากไม่ต้องการแก้ไขให้ปิดแบบฟอร์มได้เลย";
-    return i.reply({ content: reason, ...eph });
+    return i.editReply({ content: reason });
   }
   let directBalance = null;
   if (Object.prototype.hasOwnProperty.call(patch, "cash_now") && patch.cash_now != null) {
     directBalance = await ledger.setBalance(c.code, patch.cash_now, i.user.id, "เจ้าของประเทศกรอก/แก้ไขยอดเงินในคลังผ่านแบบฟอร์มการคลัง");
-    if (!directBalance.ok) return i.reply({ content: `บันทึกยอดเงินในคลังไม่สำเร็จ: ${directBalance.why}`, ...eph });
+    if (!directBalance.ok) return i.editReply({ content: `บันทึกยอดเงินในคลังไม่สำเร็จ: ${directBalance.why}` });
   }
   let fiscalReview = { changes: [], aiUsed: false, aiNote: "" };
   const hasFiscalFlow = Object.keys(patch).some(key => FISCAL_FLOW_KEYS.includes(key));
@@ -876,7 +878,7 @@ export async function onModal(i) {                                   // trm:<pag
   if (standalone) {                                                  // ตอบสั้นๆ เฉพาะเรื่องเงินในคลัง ไม่ปนรายการแบบละเอียด
     const money = new EmbedBuilder().setColor(COL.up).setTitle(`💰 บันทึกเงินในคลังแล้ว · ${c.code}`)
       .setDescription(clip4k(`บันทึก ${Object.keys(patch).length} ช่อง${errs.length ? `\n⚠ ช่องที่ไม่ผ่านและไม่ได้บันทึก:\n${errs.join("\n")}` : ""}${balanceNote}${bindNote || ""}\n\nข้อมูลการคลังอื่นๆ (ภาษีที่เก็บได้ต่อปี งบประมาณประจำปี ฯลฯ) แก้ไขได้ที่ /treasury fill`)).setFooter(foot());
-    return i.reply({ embeds: [money], ...eph });
+    return i.editReply({ embeds: [money] });
   }
-  return i.reply({ embeds: [progressEmbed(c, ext, note)], components: menuButtons(c.code, ext), ...eph });
+  return i.editReply({ embeds: [progressEmbed(c, ext, note)], components: menuButtons(c.code, ext) });
 }

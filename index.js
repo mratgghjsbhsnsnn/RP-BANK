@@ -48,6 +48,7 @@ import * as countryForums from "./country-forum.js";      // ฟอรัมโ�
 import * as anitime from "./anijin-time.js";
 import * as perms from "./perms.js";
 import * as treasury from "./treasury.js";
+import * as minerals from "./minerals.js";
 import * as bw from "./bubblewatch.js";              // v5.2 ฟองสบู่ลับสนิท: สอบ 20+ · เปราะบาง 40–50 · ราคาสูงเกิน 50 เริ่มมีแวว/60 แตกทันที · ลดค่าเงินลับ
 import { isRegisteredSubcommand, commandHandlerOutcome, findUnroutedCommands } from "./command-routing.js";
 import { externalSupport, exceptionalMoveAllowed } from "./rp-analysis.js";
@@ -1045,12 +1046,12 @@ const commands = [
   serverAccess.command,
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
   ...attack.commands, ...region.commands, ...economy.commands, ...treasury.commands, ...perms.commands, ...anitime.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...unionCooperation.commands, ...diplomaticRp.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
-  ...featc.commands, ...commerce.commands, ...bw.commands, ...training.commands, ...countryForums.commands, ...ani.commands, ...agent.commands,
+  ...minerals.commands, ...featc.commands, ...commerce.commands, ...bw.commands, ...training.commands, ...countryForums.commands, ...ani.commands, ...agent.commands,
 ];
 const COMMANDS_WITH_VISIBILITY = applyCommandVisibility(commands, ADMIN);
 
 // รายการตัวจัดการต้องตรงกับลำดับ dispatch ด้านล่างเสมอ เพื่อให้ตรวจเส้นทางคำสั่งได้จากจุดเดียว
-const COMMAND_HANDLERS = [events, feed, logger, extras, trade, webacct, coop, unionCooperation, diplomaticRp, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, perms, anitime, ra, aimodels, recheck, featc, commerce, bw, training, countryForums, ani, agent];
+const COMMAND_HANDLERS = [events, feed, logger, extras, trade, webacct, coop, unionCooperation, diplomaticRp, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, perms, anitime, ra, aimodels, recheck, featc, commerce, bw, training, countryForums, ani, agent, minerals];
 const DIRECT_COMMAND_ROUTES = new Set([
   "help", "helpadmin", "market", "convert", "createcurrency", "situation", "notify", "audit",
   "analyze", "delcurrency", "addreal", "rep", "contract", "announce", "watch", "dbusage",
@@ -1937,6 +1938,7 @@ bot.on(Events.InteractionCreate, async i => {
       if (!databaseReady || i.guildId !== E.GUILD_ID) return await i.respond([]).catch(() => {});
       if (ra.isBusy()) return await i.respond([]).catch(() => {});
       if (i.commandName === "region") await region.autocomplete(i);
+      else if (i.commandName === "mineral") await minerals.autocomplete(i);
       else if (["union-cooperation", "union-offer"].includes(i.commandName)) await unionCooperation.autocomplete(i);
       else if (["diplomatic-communique", "state-visit"].includes(i.commandName)) await diplomaticRp.autocomplete(i);
       else await acHandler(i);
@@ -1954,6 +1956,8 @@ bot.on(Events.InteractionCreate, async i => {
       await i.deferReply(privateReply ? eph : {});
       ackElapsedMs = Date.now() - interactionStartedAt;
     }
+    // แบบฟอร์มคลังมีการเรียก AI/D1 นานเกิน 3 วินาทีได้ ต้องตอบรับ Discord ก่อน (กัน 10062 Unknown interaction)
+    if (i.isModalSubmit?.() && i.customId.startsWith("trm:") && !i.deferred && !i.replied) await i.deferReply(eph);
 
     // ป้องกันคำสั่ง/ปุ่มที่ค้างอยู่ใน Discord จากการเข้าถึงตารางระหว่าง migration
     if (!databaseReady) {
@@ -1981,7 +1985,7 @@ bot.on(Events.InteractionCreate, async i => {
 
     // ระหว่างวิเคราะห์ใหม่ทั้งระบบ: ทุกคำสั่ง ปุ่ม เมนู ปิดหมด (เหลือเฉพาะ /reanalyze)
     if (ra.isBusy() && !(i.isChatInputCommand?.() && ["reanalyze", "serveradmin"].includes(i.commandName))) {
-      if (i.deferred && i.isChatInputCommand?.()) return await i.editReply({ content: ra.maintenanceText() }).catch(() => {});
+      if (i.deferred) return await i.editReply({ content: ra.maintenanceText() }).catch(() => {});
       return await i.reply({ content: ra.maintenanceText(), ...eph }).catch(() => {});
     }
     if (i.isButton()) {
