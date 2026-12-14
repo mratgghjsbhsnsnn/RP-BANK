@@ -122,6 +122,7 @@ export const THAI_COMMAND_NAMES = Object.freeze({
   mine: "ของฉัน",
   mode: "รูปแบบ",
   multi: "หลายประเทศ",
+  mineral: "แร่",
   mycurrency: "สกุลเงินของฉัน",
   name: "ชื่อ",
   naming: "รูปแบบชื่อยศ",
