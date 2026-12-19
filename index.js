@@ -3,11 +3,13 @@ import crypto from "crypto";
 import cron from "node-cron";
 import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
-import { applyUnverifiedBudget, unverifiedUsage, REAL_MULT, stricterReal, promptPanel, explainFields, fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce, hasAdmin, addBotOwners, permConfig, cleanupInboxes, qBatch } from "./lib.js";
+import { withTimeBudget, applyUnverifiedBudget, unverifiedUsage, REAL_MULT, stricterReal, promptPanel, explainFields, fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce, hasAdmin, addBotOwners, permConfig, cleanupInboxes, qBatch } from "./lib.js";
 import { ensureSchema } from "./schema.js";
+import { chunkD1Rows } from "./d1-batching.js";
 import { normalizeCurrencyCode, isValidCurrencyCode, isSameCurrencyRegistration, currencyCodeConflictText } from "./currency-codes.js";
 import { classifyCurrencyUniqueFailure, classifyCurrencyRegistrationState, ownerCurrencyLimit, effectiveOwnerCurrencyLimit } from "./currency-registration.js";
-import { filterInput, rebuild } from "./chatfilter.js";
+import { filterInput, rebuild, chunkInput, mergeIssues, cleanIssue } from "./chatfilter.js";
+import { MAX_MESSAGE_CHARS, ISSUE_CHUNK_CHARS } from "./analysis-policy.js";
 import { assessRemedies, applyRemedies } from "./remedy.js";
 import * as gold from "./gold.js";
 import * as union from "./union.js";
@@ -49,6 +51,10 @@ import * as anitime from "./anijin-time.js";
 import * as perms from "./perms.js";
 import * as treasury from "./treasury.js";
 import * as minerals from "./minerals.js";
+import * as rest from "./rest.js";
+import * as agentActions from "./agent-actions.js";
+import { buildCatalog } from "./agent-policy.js";
+import { createCommandFacade, resolveUsers, summarizeReplies } from "./agent-facade.js";
 import * as bw from "./bubblewatch.js";              // v5.2 ฟองสบู่ลับสนิท: สอบ 20+ · เปราะบาง 40–50 · ราคาสูงเกิน 50 เริ่มมีแวว/60 แตกทันที · ลดค่าเงินลับ
 import { isRegisteredSubcommand, commandHandlerOutcome, findUnroutedCommands } from "./command-routing.js";
 import { externalSupport, exceptionalMoveAllowed } from "./rp-analysis.js";
@@ -135,8 +141,8 @@ async function flush() {
   const rs = buf.splice(0), ms = mbuf.splice(0), rr = rbuf.splice(0);
   try {
     try {
-      for (let k = 0; k < rs.length; k += 16) {
-        const part = rs.slice(k, k + 16);
+      // D1 รับตัวแปรได้ไม่เกิน 100 ต่อคำสั่ง (เดิม 16 แถว x 7 = 112 ทำให้บันทึกข้อความไม่ได้และค้างคิว)
+      for (const part of chunkD1Rows(rs, 7)) {
         // trg_events_msg_id_dedupe ทำให้การส่งซ้ำหลัง timeout ไม่สร้างข้อความซ้ำ
         await q(`insert or ignore into events (channel,author,content,author_id,msg_id,ref_id,channel_id) values ${part.map(() => "(?,?,?,?,?,?,?)").join(",")}`, part.flat());
       }
@@ -145,8 +151,7 @@ async function flush() {
       buf = rs.concat(buf).slice(-2000);
     }
     try {
-      for (let k = 0; k < ms.length; k += 25) {
-        const part = ms.slice(k, k + 25);
+      for (const part of chunkD1Rows(ms, 4)) {
         await q(`insert into members (user_id,username,display_name,mention) values ${part.map(() => "(?,?,?,?)").join(",")} on conflict(user_id) do update set username=excluded.username, display_name=excluded.display_name, updated_at=datetime('now')`, part.flat());
       }
     } catch (e) {
@@ -157,10 +162,11 @@ async function flush() {
       let k = 0;
       while (k < rr.length) {
         const t = rr[k][0]; let j = k;
-        while (j < rr.length && rr[j][0] === t && j - k < 30) j++;
-        const part = rr.slice(k, j);
-        if (t === 1) await q(`insert or ignore into reactions (msg_id,user_id,emoji) values ${part.map(() => "(?,?,?)").join(",")}`, part.flatMap(x => x.slice(1)));
-        else await q(part.map(x => `delete from reactions where msg_id=${sq(x[1])} and user_id=${sq(x[2])} and emoji=${sq(x[3])};`).join("\n"));
+        while (j < rr.length && rr[j][0] === t) j++;
+        for (const group of chunkD1Rows(rr.slice(k, j), 3)) {
+          if (t === 1) await q(`insert or ignore into reactions (msg_id,user_id,emoji) values ${group.map(() => "(?,?,?)").join(",")}`, group.flatMap(x => x.slice(1)));
+          else await q(group.map(x => `delete from reactions where msg_id=${sq(x[1])} and user_id=${sq(x[2])} and emoji=${sq(x[3])};`).join("\n"));
+        }
         k = j;
       }
     } catch (e) {
@@ -417,13 +423,24 @@ async function processRun(run) {
     // ประเมินการสวมบทบาทแก้สถานการณ์หลังเหตุการณ์ ข้อความที่ใช้แล้วถูกตัดออกจากข่าว (ใช้ครั้งเดียว)
     const rem = await assessRemedies(inp0.kept), inp = rem.used.size ? { ...inp0, ...rebuild(inp0, rem.used) } : inp0;
     counts = { ...inp0.count, remedies: rem.results };
-    if (inp.story || inp.react) {
+    const chunks = chunkInput(inp0, rem.used, ISSUE_CHUNK_CHARS);   // ข้อความยาวถูกแบ่งเป็นชุด ไม่ตัดทิ้ง
+    if (chunks.length) {
       await replayProgress(run, "กำลังสกัดประเด็นสำคัญ", `ข้อความที่ผ่านการคัดกรอง ${inp.kept?.length || 0} ข้อความ · ส่งเข้าขั้นวิเคราะห์เนื้อหา`);
       const catalog = [...all.filter(c => !c.locked && c.kind === "rp" && c.code !== "USD").map(c => `${c.country}=${c.code}`), ...(await union.unionCatalog())].join(", ");
       const prev = JSON.parse((await getMeta("issues_ongoing")) || "[]");
-      const o = await askGemini(promptIssues(world, prev, catalog, await rosterText(reps), inp.story, inp.react), true, { deep: true });
+      const roster = await rosterText(reps), answers = [];
+      for (const [k, ch] of chunks.entries()) {
+        if (k) await sleep(2000);
+        answers.push({ o: await askGemini(promptIssues(world, prev, catalog, roster, ch.story, ch.react), true, { deep: true }), valid: ch.valid });
+      }
+      const o = { summary: answers.map(a => a.o?.summary).filter(Boolean).join(" ").slice(0, 600) };
       // ประเด็นต้องมีข้อความใหม่ที่ผ่านการคัดกรองรองรับ และมีความน่าเชื่อถือ×ความเกี่ยวข้องไม่ต่ำเกินไป (กันประเด็นที่ AI ดึงจากข้อมูลเก่า)
-      issues = (Array.isArray(o.issues) ? o.issues : []).filter(x => (Array.isArray(x.msgs) ? x.msgs : []).some(m => inp.valid.has(Number(m))) && (Number(x.credibility) || 0) * (Number(x.relevance) || 0) >= 0.08).slice(0, 30);
+      // ประเด็นที่ AI ตอบผิดรูปแบบถูกข้ามเป็นรายข้อ ไม่ทำให้ทั้งรอบล้ม และประเด็นซ้ำข้ามชุดถูกรวมกัน
+      const unit = v => { const n = Number(v); return Number.isFinite(n) ? Math.min(1, Math.max(0, n > 1 && n <= 100 ? n / 100 : n)) : NaN; };
+      issues = mergeIssues(answers.flatMap(({ o: ans, valid }) => (Array.isArray(ans?.issues) ? ans.issues : [])
+        .filter(x => x && typeof x === "object")
+        .map(x => ({ ...x, msgs: (Array.isArray(x.msgs) ? x.msgs : []).map(Number).filter(m => valid.has(m)), credibility: unit(x.credibility), relevance: unit(x.relevance) }))
+        .filter(x => cleanIssue(x) && x.credibility * x.relevance >= 0.08))).slice(0, 30);
       const supportByMessage = new Map((inp.rlItems || []).map(row => [Number(row.n), row]));
       const sourceByMessage = new Map((inp.kept || []).map(row => [Number(row.n), row]));
       issues = issues.map((s, k) => {
@@ -688,6 +705,7 @@ async function ensureDaily() {
     const title = `รายชั่วโมง (รอบ ${half}:00 น.)`;
     await feed.afterRun(r, title, reportEmbed(r, title));        // โพสต์แยกตามหัวข้อ (ไม่ได้ตั้งช่องหัวข้อเลย = รายงานรวมแบบเดิม)
     registries.syncAll().catch(e => console.error("registry after analysis:", e.message));
+    minerals.tick().catch(e => console.error("mineral.tick:", e.message));   // ตลาดแร่ขยับตามรอบวิเคราะห์
     notifyChanges(r.changes);
   } catch (e) { console.error("ensureDaily:", e.message); }
 }
@@ -1046,12 +1064,12 @@ const commands = [
   serverAccess.command,
   ...feed.commands, ...extras.commands, new SlashCommandBuilder().setName("dbusage").setDescription("ดูการใช้โควตา D1 วันนี้และคำสั่งที่กินโควตามากที่สุด (ผู้ดูแลระบบ)").setDefaultMemberPermissions(ADMIN),
   ...attack.commands, ...region.commands, ...economy.commands, ...treasury.commands, ...perms.commands, ...anitime.commands, ...ra.commands, ...aimodels.commands, ...recheck.commands, ...contractMod.commands, ...trade.commands, ...webacct.commands, ...coop.commands, ...unionCooperation.commands, ...diplomaticRp.commands, ...pressure.commands, ...worldbank.commands, ...logger.commands, ...gold.commands, ...union.commands, ...admin.commands, ...roles.commands,
-  ...minerals.commands, ...featc.commands, ...commerce.commands, ...bw.commands, ...training.commands, ...countryForums.commands, ...ani.commands, ...agent.commands,
+  ...minerals.commands, ...rest.commands, ...featc.commands, ...commerce.commands, ...bw.commands, ...training.commands, ...countryForums.commands, ...ani.commands, ...agent.commands,
 ];
 const COMMANDS_WITH_VISIBILITY = applyCommandVisibility(commands, ADMIN);
 
 // รายการตัวจัดการต้องตรงกับลำดับ dispatch ด้านล่างเสมอ เพื่อให้ตรวจเส้นทางคำสั่งได้จากจุดเดียว
-const COMMAND_HANDLERS = [events, feed, logger, extras, trade, webacct, coop, unionCooperation, diplomaticRp, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, perms, anitime, ra, aimodels, recheck, featc, commerce, bw, training, countryForums, ani, agent, minerals];
+const COMMAND_HANDLERS = [events, feed, logger, extras, trade, webacct, coop, unionCooperation, diplomaticRp, pressure, worldbank, multi, gold, union, admin, roles, attack, region, contractMod, economy, treasury, perms, anitime, ra, aimodels, recheck, featc, commerce, bw, training, countryForums, ani, agent, minerals, rest];
 const DIRECT_COMMAND_ROUTES = new Set([
   "help", "helpadmin", "market", "convert", "createcurrency", "situation", "notify", "audit",
   "analyze", "delcurrency", "addreal", "rep", "contract", "announce", "watch", "dbusage",
@@ -1081,7 +1099,7 @@ ani.setCommandReference([...commandDefinitions.values()].filter(definition => !A
 
 const ADMIN_CMDS = new Set(ADMIN_ONLY_COMMANDS);
 const ownerCurrencyLimitForRuntime = kind => effectiveOwnerCurrencyLimit(kind, E.UNION_MAX);
-const EPH = new Set(["rpforum", "treasury", "permcheck", "anijintime", "serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "learn", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "union-offer", "diplomatic-communique", "state-visit", "pressure", "logs", "บัญชี", "bubblecheck", "agent", "ผู้ช่วย"]);
+const EPH = new Set(["rest", "rpforum", "treasury", "permcheck", "anijintime", "serveradmin", "recheck", "aimodels", "reanalyze", "economy", "terms", "dealterms", "commerce", "region", "dbusage", "attack", "roles", "learn", "reconcile", "resetall", "goldadmin", "resetrate", "test", "alert", "editcurrency", "transfer", "watch", "createcurrency", "help", "helpadmin", "notify", "announce", "autochannel", "event", "situation", "rep", "contract", "watchlist", "dispute", "export", "whatif", "trade", "tradeadmin", "web", "coop", "union-offer", "diplomatic-communique", "state-visit", "pressure", "logs", "บัญชี", "bubblecheck", "agent", "ผู้ช่วย"]);
 let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
@@ -1468,6 +1486,7 @@ async function onCommand(i) {
       if (r.skipped) return say("ไม่มีรอบการวิเคราะห์ที่ต้องดำเนินการ");
       const emb = reportEmbed(r, "วิเคราะห์เร่งด่วนโดยผู้ดูแลระบบ");
       feed.afterRun(r, "วิเคราะห์เร่งด่วนโดยผู้ดูแลระบบ", i.channelId !== (await getMeta("announce")) ? emb : null);
+      minerals.tick().catch(e => console.error("mineral.tick:", e.message));
       notifyChanges(r.changes);
       return say({ embeds: [emb] });
     }
@@ -1874,6 +1893,52 @@ async function isTracked(id) {
   if (ok) { if (tracked.size > 5000) tracked.clear(); tracked.set(id, true); }
   return ok;
 }
+// ข้อความสำหรับวิเคราะห์: เนื้อหา + embed แบบ rich (เช่น Tupperbox/ประกาศจากบอท) + ข้อความที่ส่งต่อ ไม่รวมตัวอย่างลิงก์
+function captureText(m) {
+  const parts = [], embeds = [...(m.embeds || [])];
+  const body = m.cleanContent?.trim();
+  if (body) parts.push(body);
+  for (const snap of m.messageSnapshots?.values?.() || []) {
+    const forwarded = snap?.content?.trim();
+    if (forwarded) parts.push(`[ข้อความที่ส่งต่อ] ${forwarded}`);
+    embeds.push(...(snap?.embeds || []));
+  }
+  for (const e of embeds) {
+    if (e.data?.type && e.data.type !== "rich") continue;
+    const text = [e.title, e.description, ...(e.fields || []).map(f => `${f.name}: ${f.value}`), e.footer?.text].filter(Boolean).join(" · ");
+    if (text) parts.push(text);
+  }
+  return parts.join("\n").trim();
+}
+function sourceOf(m, text) {
+  const forumContext = countryForums.forumForMessage(m), th = m.channel.isThread();
+  const sourceName = forumContext?.code
+    ? `ประเทศ ${forumContext.country || forumContext.code} (${forumContext.code}) · ${m.channel.name}`
+    : forumContext?.isWorld
+      ? `สถานการณ์โลก · ยังไม่ระบุประเทศ · ${m.channel.name || "Forum สถานการณ์โลก"}`
+      : (th && m.channel.parent?.type !== ChannelType.GuildForum ? m.channel.parent?.name : m.channel.name) || "?";
+  const sourceText = forumContext?.code
+    ? `[ประเทศ ${forumContext.country || forumContext.code} (${forumContext.code})] ${text}`
+    : forumContext?.isWorld ? `[สถานการณ์โลก / ยังไม่ระบุประเทศ] ${text}` : text;
+  return { forumContext, sourceName, content: sourceText.slice(0, MAX_MESSAGE_CHARS) };
+}
+// แก้ไขข้อความที่ยังไม่ถูกวิเคราะห์: ใช้เนื้อหาล่าสุด (ข้อความที่วิเคราะห์ไปแล้วไม่ถูกเขียนทับ)
+bot.on(Events.MessageUpdate, async (_old, updated) => {
+  try {
+    if (!databaseReady) return;
+    const m = updated.partial ? await updated.fetch() : updated;
+    if (m.guildId !== E.GUILD_ID || !m.author || m.author.id === bot.user.id || (m.author.bot && E.READ_BOTS !== "true")) return;
+    if (m.mentions?.users?.has(bot.user.id)) return;
+    const text = captureText(m);
+    if (!text || !isWatched(m) || !(await isTracked(m.id))) return;
+    const { content } = sourceOf(m, text);
+    const queued = buf.find(row => row[4] === m.id);
+    if (queued) queued[2] = content;
+    else await q("update events set content=? where msg_id=? and analyzed=0", [content, m.id]);
+  } catch (e) {
+    console.error("[message-update] ประมวลผลข้อความที่แก้ไขไม่สำเร็จ:", e?.stack || e);
+  }
+});
 bot.on(Events.MessageCreate, async m => {
   if (!databaseReady || m.guildId !== E.GUILD_ID || m.author.id === bot.user.id) return;
   // Enqueue an Ani mention before the asynchronous access-policy lookup. The
@@ -1893,24 +1958,15 @@ bot.on(Events.MessageCreate, async m => {
     if (policy.blocked || policy.error) return;
     ra.onMessage(m);                                                    // ระหว่างล็อกการพิมพ์: ใส่ยศ NoText ให้ผู้ที่ยังไม่มีทันที (ทุกห้อง)
     if (m.author.bot && E.READ_BOTS !== "true") return;
-    const text = m.cleanContent?.trim();
+    const text = captureText(m);
     if (!text || !isWatched(m)) return;
-    const th = m.channel.isThread();
-    const forumContext = countryForums.forumForMessage(m);
+    const { forumContext, sourceName, content } = sourceOf(m, text);
     if (tracked.size > 5000) tracked.clear();
     tracked.set(m.id, true);
     noteMember(m.author, m.member?.displayName);
     treasury.onRpMessage(m, forumContext?.code || null).catch(e => console.error("[treasury] ประมวลผลข้อความโรลไม่สำเร็จ:", e?.stack || e));
-    const sourceName = forumContext?.code
-      ? `ประเทศ ${forumContext.country || forumContext.code} (${forumContext.code}) · ${m.channel.name}`
-      : forumContext?.isWorld
-        ? `สถานการณ์โลก · ยังไม่ระบุประเทศ · ${m.channel.name || "Forum สถานการณ์โลก"}`
-        : (th && m.channel.parent?.type !== ChannelType.GuildForum ? m.channel.parent?.name : m.channel.name) || "?";
-    const sourceText = forumContext?.code
-      ? `[ประเทศ ${forumContext.country || forumContext.code} (${forumContext.code})] ${text}`
-      : forumContext?.isWorld ? `[สถานการณ์โลก / ยังไม่ระบุประเทศ] ${text}` : text;
     buf.push([sourceName, m.member?.displayName || m.author.username,
-      sourceText.slice(0, 1000), m.author.id, m.id, m.reference?.messageId || null, m.channelId]);
+      content, m.author.id, m.id, m.reference?.messageId || null, m.channelId]);
   } catch (e) {
     console.error("[message-create] ประมวลผลข้อความไม่สำเร็จ:", e?.stack || e);
   }
@@ -1926,6 +1982,31 @@ for (const [ev, t] of [[Events.MessageReactionAdd, 1], [Events.MessageReactionRe
     } catch (e) { console.error("reaction:", e.message); }
   });
 }
+
+// ---------- ผู้ช่วยส่วนตัว (/agent): รันคำสั่งของบอทแทนผู้ใช้ ผ่านตัวจัดการและด่านสิทธิ์เดียวกับที่ผู้ใช้พิมพ์เอง ----------
+let agentCatalog = null;
+const getAgentCatalog = () => (agentCatalog ||= buildCatalog(COMMANDS_WITH_VISIBILITY.map(c => c.toJSON())));
+async function runCommandAsUser(base, prepared) {
+  const call = prepared.call, path = [call.command, call.group, call.subcommand].filter(Boolean).join(" ");
+  try {
+    if (!databaseReady) return { ok: false, text: "ระบบฐานข้อมูลยังไม่พร้อม" };
+    if (ra.isBusy()) return { ok: false, text: ra.maintenanceText() };
+    if (base.guildId !== E.GUILD_ID) return { ok: false, text: "คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์หลักของ AWB" };
+    const policy = await serverAccess.getGuildPolicy(base.guildId);
+    const decision = serverAccess.guildInteractionDecision(base.guildId, base.user?.id, call.command, policy);
+    if (!decision.allowed) return { ok: false, text: decision.message };
+    const { facade, replies } = createCommandFacade(base, call, { users: await resolveUsers(base, call) });
+    console.log(`[agent-cmd] ${base.user?.tag || base.user?.id} (${base.user?.id}) /${path}`);
+    let timer;
+    const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("คำสั่งใช้เวลานานเกิน 100 วินาที")), 100_000); });
+    try { await Promise.race([withTimeBudget(90_000, () => onCommand(facade)), timeout]); } finally { clearTimeout(timer); }
+    return { ok: true, text: summarizeReplies(replies) };
+  } catch (e) {
+    console.error(`[agent-cmd] /${path}:`, e?.message || e);
+    return { ok: false, text: `คำสั่งล้มเหลว: ${String(e?.message || e).slice(0, 300)}` };
+  }
+}
+agentActions.setCommandRunner({ catalog: getAgentCatalog, run: runCommandAsUser });
 
 bot.on(Events.InteractionCreate, async i => {
   const interactionStartedAt = Date.now();
@@ -2028,14 +2109,18 @@ bot.on(Events.InteractionCreate, async i => {
     }, 25000);
     // เพดานเวลาสูงสุดของคำสั่ง: หากตัวจัดการค้างจริง (เช่น ผู้ให้บริการภายนอกไม่ตอบ) ต้องแจ้งผู้ใช้เสมอ
     // ผลจริงที่มาถึงทีหลังจะเขียนทับข้อความนี้เอง จึงไม่ยกเลิกงานที่ยังทำอยู่
-    const hardLimitMs = Math.max(30_000, Math.min(600_000, Number(E.COMMAND_HARD_TIMEOUT_MS) || 120_000));
+    // /agent ทำงานหลายขั้นและรายงานความคืบหน้าเอง (token ของ interaction ใช้ได้ 15 นาที) จึงมีเพดานแยก
+    const isAgentCmd = ["agent", "ผู้ช่วย"].includes(i.commandName);
+    const hardLimitMs = isAgentCmd ? 840_000 : Math.max(30_000, Math.min(600_000, Number(E.COMMAND_HARD_TIMEOUT_MS) || 120_000));
     const hardTimer = setTimeout(() => {
       if (i.deferred && !i.replied) {
         console.error(`[cmd-timeout] /${i.commandName}${sub ? " " + sub : ""} ยังไม่ตอบหลัง ${Math.round(hardLimitMs / 1000)} วินาที`);
-        i.editReply({ content: `คำสั่งนี้ใช้เวลานานผิดปกติ (เกิน ${Math.round(hardLimitMs / 1000)} วินาที) อาจเป็นเพราะบริการภายนอกหรือฐานข้อมูลตอบช้า กรุณาลองใหม่อีกครั้ง หากเกิดซ้ำให้แจ้งผู้ดูแลระบบพร้อมรหัส CMD_TIMEOUT`, allowedMentions: { parse: [] } }).catch(() => {});
+        i.editReply({ content: `คำสั่ง /${i.commandName}${sub ? " " + sub : ""} ใช้เวลานานผิดปกติ (เกิน ${Math.round(hardLimitMs / 1000)} วินาที) อาจเป็นเพราะบริการภายนอกหรือฐานข้อมูลตอบช้า กรุณาลองใหม่อีกครั้ง หากเกิดซ้ำให้แจ้งผู้ดูแลระบบพร้อมรหัส CMD_TIMEOUT`, allowedMentions: { parse: [] } }).catch(() => {});
       }
     }, hardLimitMs);
-    try { await onCommand(i); } finally { clearTimeout(watchdog); clearTimeout(hardTimer); }
+    // งบเวลาการเรียก AI ของคำสั่งนี้ต้องหมดก่อนเพดานเสมอ เพื่อให้ผู้ใช้ได้ข้อความสาเหตุที่ชัดเจนแทน CMD_TIMEOUT
+    const aiBudgetMs = isAgentCmd ? hardLimitMs - 30_000 : Math.max(15_000, hardLimitMs - 20_000);
+    try { await withTimeBudget(aiBudgetMs, () => onCommand(i)); } finally { clearTimeout(watchdog); clearTimeout(hardTimer); }
     if (i.deferred && !i.replied) {
       console.error(`[cmd-route] /${i.commandName}${sub ? " " + sub : ""} ออกจาก onCommand โดยไม่มีการตอบกลับ`);
       await i.editReply({ content: "ระบบรับคำสั่งแล้ว แต่ยังไม่มีผลลัพธ์จากตัวจัดการ (CMD_NO_FINAL_REPLY) กรุณาแจ้งผู้ดูแลระบบ", allowedMentions: { parse: [] } }).catch(() => {});
@@ -2044,9 +2129,14 @@ bot.on(Events.InteractionCreate, async i => {
   } catch (e) {
     console.error("interaction:", e?.stack || e?.message || e);
     if (i.isChatInputCommand?.() && i.deferred) {
-      await i.editReply({ content: "ระบบใช้เวลาประมวลผลเกินกำหนดหรือบริการฐานข้อมูลขัดข้อง กรุณาลองอีกครั้งในภายหลัง", allowedMentions: { parse: [] } }).catch(() => {});
-    } else if (i.isButton?.() || i.isStringSelectMenu?.()) {
-      i.followUp({ content: "ระบบไม่สามารถดำเนินการได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง หรือแจ้งผู้ดูแลระบบ", ...eph }).catch(() => {});
+      // งบเวลา AI หมด = บอกสาเหตุตรง ๆ แทนข้อความกว้าง ๆ
+      await i.editReply({ content: e?.budget ? e.message : "ระบบใช้เวลาประมวลผลเกินกำหนดหรือบริการฐานข้อมูลขัดข้อง กรุณาลองอีกครั้งในภายหลัง", allowedMentions: { parse: [] } }).catch(() => {});
+    } else if (i.isButton?.() || i.isStringSelectMenu?.() || i.isModalSubmit?.()) {
+      const failed = { content: "ระบบไม่สามารถดำเนินการได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง หรือแจ้งผู้ดูแลระบบ", ...eph };
+      // ยังไม่ได้ตอบ = reply · แบบฟอร์มที่ defer ไว้ = editReply (ไม่ให้ค้าง "กำลังคิด") · อื่น ๆ = followUp
+      const send = !i.deferred && !i.replied ? i.reply(failed)
+        : i.isModalSubmit?.() && i.deferred && !i.replied ? i.editReply({ content: failed.content }) : i.followUp(failed);
+      send.catch(() => {});
     }
   }
 });
@@ -2055,6 +2145,7 @@ cron.schedule("0 * * * *", G(ensureDaily), { timezone: TZN });           // ว�
 setInterval(G(events.tick), 10 * 60e3);                                   // สุ่มเหตุการณ์ตามแผน (รัฐ/หลายประเทศ/ทุกประเทศ) ตรวจทุก 10 นาที
 setInterval(G(phases.tick), 60e3);
 setInterval(G(union.tickTreasury), 60e3);                           // เรียกเก็บค่าธรรมเนียมสหภาพตามรอบปีอนิจิน (ต้องได้รับความยินยอมก่อน)
+setInterval(G(agent.tickReminders), 60e3);                               // เตือนความจำของผู้ช่วยส่วนตัว (/agent)
 setInterval(G(unionCooperation.tick), 10 * 60e3);                     // หมดอายุและปิดแผ่นสัญญาร่วมของสหภาพ
 setInterval(G(treasury.sweepPending), 60e3);
 setTimeout(G(() => cleanupInboxes()), 20e3);                                // ลบช่องส่วนตัวที่บอทเคยสร้างเกินจำเป็น (ครั้งแรกหลังอัปเดต)

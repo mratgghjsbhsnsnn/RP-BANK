@@ -99,27 +99,14 @@ await assert.rejects(createAIFallback({
   fetchImpl: async () => new Response('{"error":{"message":"down"}}', { status: 503 }),
 })("task", { race: true, task: "race-fail" }), /AI ทุกระบบไม่สามารถประมวลผลงานrace-failได้/);
 
-// ---- source-level guarantees for the /analyze rewrite ----
-assert.match(index, /if \(!urgent && recent && recent\.key !== key\)/, "urgent must bypass the 2-hour cooldown");
-assert.match(index, /and key not like 'urgent:%'/, "urgent rounds must not delay the next scheduled slot");
-assert.match(index, /if \(!urgent \|\| recovered\.failed\) return \{ \.\.\.recovered, recoveredOnly: true/, "urgent recovers a stuck round and then continues");
-assert.match(index, /priority: isUrgentKey\(key\)/);
-assert.match(index, /const key = urgentKey\(\)/);
-assert.match(index, /const existingUrgent = /);
-assert.match(index, /i\.channel\.send/, "result must survive an expired interaction token");
-assert.match(index, /setInterval\(async \(\) => \{[\s\S]{0,400}\}, 15_000\)/, "status refreshes every 15 s");
-assert.doesNotMatch(index, /await sleep\(2500\)/, "fixed 2.5 s pause between batches is gone");
-assert.match(index, /const pump = \(\) => \{/, "batches are requested concurrently");
-assert.match(index, /if \(missing\.has\(c\.code\)\) continue;/, "partially answered batches keep their valid currencies");
-assert.match(index, /acquireSystemLockWithWait\("analysis", token, ANALYSIS_LEASE_MINUTES, urgent \? 10 \* 60_000 : 30 \* 60_000, urgent\)/);
-assert.match(lib, /recent_rounds_pct/);
-assert.match(lib, /requestAI\(prompt, \{ json, validate, task, \.\.\.aiPacing\.opts, \.\.\.opts \}\)/);
-assert.match(lib, /export const AI_OPTS_URGENT = Object\.freeze\(\{ repair: true, race: true/);
-assert.match(index, /setAIMode\(urgent\)/);
-assert.match(index, /setAIMode\(false\);/);
-const union = await readFile(new URL("./union.js", import.meta.url), "utf8");
-const chat = await readFile(new URL("./chatfilter.js", import.meta.url), "utf8");
-const remedy = await readFile(new URL("./remedy.js", import.meta.url), "utf8");
-assert.doesNotMatch(union + chat + remedy, /sleep\(7000\)/, "fixed 7 s pauses are gone");
-assert.match(union, /pauseMs: urgent \? 0 : 2500/);
-console.log("PASS urgent analysis: priority queue, cooldown bypass, hedged AI race, repair round, parallel batches, partial-credit batches, channel fallback");
+// ---- /analyze ปัจจุบัน: เรียกทันทีโดยผู้ดูแล ไม่รอคิว ไม่ชนกับรอบที่กำลังทำงาน ----
+assert.match(index, /if \(Date\.now\(\) - lastRun < 60000\) return say\("กรุณารอไม่น้อยกว่า 1 นาที/, "กันกดวิเคราะห์ซ้ำถี่เกินไป");
+assert.match(index, /runAnalysis\("m:" \+ Date\.now\(\), "manual"\)/, "แต่ละคำสั่งใช้รหัสรอบของตัวเอง ไม่ชนกับรอบรายชั่วโมงที่เสร็จแล้ว");
+{
+  const run = index.slice(index.indexOf("async function runAnalysis(key, kind)"), index.indexOf("// หลักฐานการลงมือทำจริง"));
+  assert.match(run, /if \(running\) throw new Error/, "ห้ามมีสองรอบวิเคราะห์พร้อมกัน");
+  assert.ok(run.indexOf("const open =") >= 0 && run.indexOf("const open =") < run.indexOf("let run ="), "รอบที่ค้างต้องถูกกู้คืนก่อนเริ่มรอบใหม่");
+  assert.match(run, /finally \{ running = false;/, "ปลดสถานะกำลังวิเคราะห์เสมอแม้เกิดข้อผิดพลาด");
+}
+assert.match(index, /minerals\.tick\(\)\.catch/, "ตลาดแร่ขยับตามรอบวิเคราะห์ทั้งแบบอัตโนมัติและแบบสั่งเอง");
+console.log("PASS analysis: priority queue, hedged AI race, manual /analyze guard, stuck-round recovery");

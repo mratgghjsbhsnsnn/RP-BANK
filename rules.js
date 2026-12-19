@@ -5,6 +5,11 @@ export const RULES = Object.freeze({
   phaseMinutes: 5,                   // ระยะห่างระหว่างเฟสการปรับค่าเงิน
   driftMinutes: 20,                  // รอบความผันผวนระหว่างรอบวิเคราะห์
   regionChangeDays: 14,              // เจ้าของเปลี่ยนภูมิภาคเองได้ทุกกี่วัน
+  rest: Object.freeze({
+    quotaDays: 14,                   // โควต้าวันพักโรลต่อเดือน (ผู้ดูแลปรับได้ด้วย /rest settings)
+    maxStintDays: 14,                // พักได้ครั้งละไม่เกินกี่วัน
+    maxStintsPerMonth: 4,            // เริ่มพักได้กี่ครั้งต่อเดือน
+  }),
   war: Object.freeze({
     stakes: [1, 2, 3, 5],            // เดิมพันเป็นร้อยละของมูลค่าค่าเงินตนเอง
     rounds: 3,

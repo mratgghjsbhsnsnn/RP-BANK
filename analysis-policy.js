@@ -1,9 +1,9 @@
-export const ANALYSIS_INTERVAL_HOURS = 2;
+export const ANALYSIS_INTERVAL_HOURS = 1;   // รอบวิเคราะห์จริงคือทุกต้นชั่วโมง (cron "0 * * * *" ใน index.js)
 export const ANALYSIS_BATCH_SIZE = 12;
 export const MAX_ACCEPTED_EVENTS_PER_CURRENCY = 12;
 // At most 48 distinct accepted event incidents per round; offers sharing a global_event_id count as one incident.
 export const MAX_ACCEPTED_EVENTS_PER_RUN = 48;
-// A single world incident is offered to at most six eligible countries per two-hour event tick.
+// A single world incident is offered to at most six eligible countries per event tick.
 export const MAX_GLOBAL_EVENT_OFFERS_PER_TICK = 6;
 // v3.1: the old 12 / 120 caps left most of a busy two-hour window waiting in D1 for later rounds.
 // Issue extraction is now chunked, so a larger window no longer overloads a single AI request.
@@ -12,7 +12,7 @@ export const MAX_MESSAGES_PER_RUN = 400;
 export const MAX_MESSAGE_CHARS = 4000;      // was 1000: long roleplay posts lost most of their content
 export const ISSUE_CHUNK_CHARS = 14_000;    // story text per issue-extraction request
 
-/** Stable two-hour slot key in the configured local timezone. */
+/** Stable analysis slot key in the configured local timezone (one slot per ANALYSIS_INTERVAL_HOURS). */
 export function analysisSlotKey(now = new Date(), timeZone = "Asia/Bangkok") {
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
     timeZone, year: "numeric", month: "2-digit", day: "2-digit",
@@ -63,5 +63,5 @@ export const ANALYSIS_AI_CONCURRENCY = envInt("AI_CONCURRENCY", 2, 6);
 export const URGENT_AI_CONCURRENCY = envInt("AI_URGENT_CONCURRENCY", 4, 8);
 export const URGENT_KEY_PREFIX = "urgent:";
 export const isUrgentKey = key => String(key ?? "").startsWith(URGENT_KEY_PREFIX);
-/** Unique key per urgent request: it can never collide with a finished two-hour slot. */
+/** Unique key per urgent request: it can never collide with a finished slot. */
 export const urgentKey = (now = Date.now()) => `${URGENT_KEY_PREFIX}${now}`;

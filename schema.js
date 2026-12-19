@@ -449,6 +449,35 @@ export const SCHEMA = [
   `create table if not exists shared_role_grants (
      user_id text primary key, granted_at text default (datetime('now'))
    );`,
+  // ผู้ช่วยส่วนตัว (/agent): บันทึกถาวร · เตือนความจำ · โหมดสั่งงาน
+  `create table if not exists agent_notes (
+     id integer primary key autoincrement,
+     guild_id text not null, user_id text not null, text text not null,
+     created_at text default (datetime('now'))
+   );`,
+  "create index if not exists ix_agent_notes_user on agent_notes(guild_id,user_id,id)",
+  `create table if not exists agent_reminders (
+     id integer primary key autoincrement,
+     guild_id text not null, user_id text not null, channel_id text, text text not null,
+     due_at text not null, status text not null default 'pending',
+     created_at text default (datetime('now'))
+   );`,
+  "create index if not exists ix_agent_reminders_due on agent_reminders(status,due_at)",
+  `create table if not exists agent_prefs (
+     guild_id text not null, user_id text not null, autonomy text not null default 'ask',
+     updated_at text default (datetime('now')),
+     primary key (guild_id,user_id)
+   );`,
+  // พักโรลชั่วคราว: หนึ่งแถวต่อหนึ่งช่วงพัก (ended_at = กลับมาก่อนกำหนด วันที่เหลือคืนโควต้า)
+  `create table if not exists rest_stints (
+     id integer primary key autoincrement,
+     user_id text not null,
+     started_at text not null,
+     ends_at text not null,
+     ended_at text,
+     created_at text default (datetime('now'))
+   );`,
+  "create index if not exists ix_rest_user on rest_stints(user_id,id)",
   // ห้อง Ticket จากปุ่มแผง: ใช้ตารางของตัวเอง เพราะฐานข้อมูลเดิมมี support_tickets โครงสร้างเก่า (subject NOT NULL)
   `create table if not exists ticket_rooms (
      id text primary key,
@@ -469,6 +498,12 @@ export const SCHEMA = [
      description text, creator_id text, analysis text, analyzed_at text,
      created_at text default (datetime('now'))
    );`,
+  `create table if not exists mineral_history (
+     id integer primary key autoincrement,
+     key text not null, price real not null, source text,
+     at text default (datetime('now'))
+   );`,
+  "create index if not exists ix_mineral_history_key on mineral_history(key,id)",
   // Ticket สำหรับสอบถาม/แจ้งปัญหา และข้อเสนอแนะ
   `create table if not exists support_tickets (
      id text primary key,

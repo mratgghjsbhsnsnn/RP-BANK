@@ -10,6 +10,7 @@
 import { q, sq, E, clamp, getMeta, setMeta, today, sgn, liteMode, REGION } from "./lib.js";
 import * as feed from "./feed.js";
 import { inactivityStepPct, decayTarget } from "./inactivity-decay.js";
+import { stintMap, idleDaysAdjusted } from "./rest.js";
 import { taperStepPct } from "./fx-taper.js";
 export { inactivityStepPct, decayTarget } from "./inactivity-decay.js";
 
@@ -114,6 +115,7 @@ export async function tick() {
         actMap.set(r.code, { ...r, msg_at: msg });
       }
     }
+    const rests = await stintMap().catch(() => new Map());           // ช่วงพักโรล: ตัดออกจากวันที่เงียบ
     let offs; try { offs = JSON.parse((await getMeta("drift_off")) || "{}"); } catch { offs = {}; }
     const st = []; const taperLog = []; let n = 0, top = null, sumAbs = 0;
     for (const c of cs) {
@@ -121,7 +123,7 @@ export async function tick() {
       const ac = actMap.get(c.code) || {};
       const act = Math.max(...[c.last_active, ac.msg_at, ac.ev_at, ac.coop_at, ac.an_at, c.created_at].filter(Boolean).map(ms));
       const lastActive = new Date(act).toISOString().replace("T", " ").slice(0, 19);
-      const idle = (Date.now() - act) / 86400000;
+      const idle = idleDaysAdjusted(act, Date.now(), rests.get(c.owner_id));
       // 1) ความผันผวนตามตลาดโลก = ตลาดโลกร่วม × beta + แรงสุ่มเฉพาะสกุลเงิน + ข่าวลือกระโดด
       const off0 = Number.isFinite(offs[c.code]) ? offs[c.code] : Number(c.off) || 0, beta = betaOf(c.code);
       let off1 = off0 * (1 - REVERT) + gauss() * SIGMA * gstep.vol, jump = 0;

@@ -618,6 +618,7 @@ export async function onModal(i) {
   if (Object.values(response).some(value => value.length < 80)) {
     return i.reply({ content: "คำตอบบางช่องยังสั้นเกินไป กรุณาเขียนเหตุผลและรายละเอียดให้ครบตามภารกิจ ไม่ใช่ตอบเพียงประโยคสั้น ๆ", flags: MessageFlags.Ephemeral }).catch(() => {});
   }
+  await i.deferReply({ flags: MessageFlags.Ephemeral }); // ตอบรับก่อนบันทึก กันเกิน 3 วินาที
   const data = sessionData(session);
   if (stage === 1) data.stage1 = response;
   else data.stage2 = response;
@@ -626,7 +627,6 @@ export async function onModal(i) {
   session.sim_stage = stage === 1 ? 0 : 1;
   session.feedback_text = null;
   await saveSession(session);
-  await i.deferReply({ flags: MessageFlags.Ephemeral });
   try {
     await processPendingReview(session);
     const panel = await getPanel(i.guild, session);

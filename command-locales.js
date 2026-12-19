@@ -361,6 +361,18 @@ export const THAI_COMMAND_NAMES = Object.freeze({
  * เช่น rate ใน /economy คือดอกเบี้ย แต่ /rate คือการดูค่าเงิน
  */
 export const THAI_CONTEXTUAL_NAMES = Object.freeze({
+  "rest": "พักโรล",
+  "rest/start": "เริ่มพัก",
+  "agent/mode": "โหมด",
+  "agent/notes": "บันทึก",
+  "agent/mode/level": "ระดับ",
+  "agent/notes/clear": "ล้าง",
+  "rest/end": "กลับมาโรล",
+  "rest/list": "ผู้ที่พักอยู่",
+  "rest/status": "สถานะพัก",
+  "rest/revoke": "ยุติการพัก",
+  "rest/settings/quota_days": "โควต้าวัน",
+  "rest/settings/enabled": "เปิดใช้งาน",
   "rate": "ดูค่าเงิน",
   "analyze": "วิเคราะห์ทันที",
   "audit/code": "ประวัติค่าเงิน",
@@ -474,6 +486,10 @@ export const ENGLISH_COMMAND_NAMES = Object.freeze({
   "เปิด": "enabled",
 });
 const ENGLISH_CONTEXTUAL_NAMES = Object.freeze({
+  "rest": "rest",
+  "rest/start": "start",
+  "rest/end": "return",
+  "rest/revoke": "revoke",
   "บัญชี": "account-admin",
   "บัญชี/ตรวจสอบ": "inspect",
   "บัญชี/ตรวจสอบ/ผู้ใช้": "user",
@@ -531,6 +547,13 @@ const THAI_DESCRIPTIONS = Object.freeze({
 });
 
 const THAI_CHOICE_NAMES = Object.freeze({
+  "economy/admin/field/unemp": "อัตราว่างงาน",
+  "economy/admin/field/stab": "เสถียรภาพ",
+  "economy/admin/field/cash": "เงินสดในคลัง",
+  "economy/admin/field/tax": "อัตราภาษี",
+  "economy/admin/field/spend": "รายจ่ายภาครัฐ",
+  "economy/admin/field/policy_rate": "ดอกเบี้ยนโยบาย",
+  "economy/admin/field/shock": "แรงกระแทกเศรษฐกิจ",
   // Preserve official provider brand names in the Thai setup menu.
   "agent/setup/provider/openrouter": "OpenRouter",
   "agent/setup/provider/google": "Google AI Studio",
@@ -662,6 +685,13 @@ const THAI_CHOICE_NAMES = Object.freeze({
   "rep/add/role/rep": "ผู้แทน น้ำหนักหนึ่ง",
 });
 const ENGLISH_CHOICE_NAMES = Object.freeze({
+  "mineral/price/category/โลหะมีค่า": "Precious metals",
+  "mineral/price/category/โลหะอุตสาหกรรม": "Industrial metals",
+  "mineral/price/category/แร่แบตเตอรี่และเทคโนโลยี": "Battery and tech minerals",
+  "mineral/price/category/พลังงาน": "Energy",
+  "mineral/price/category/อโลหะและอัญมณี": "Nonmetals and gems",
+  "mineral/price/category/แร่ที่สร้างเอง": "Custom minerals",
+  "mineral/price/category/เพิ่มโดย AI": "Added by AI",
   "agent/setup/provider/openrouter": "OpenRouter",
   "agent/setup/provider/google": "Google AI Studio",
   "agent/setup/provider/groq": "Groq",

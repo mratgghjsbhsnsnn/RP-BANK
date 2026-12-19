@@ -4,6 +4,7 @@
 // currency, and applies it (phased, per Fix 2). Idempotent via a meta marker.
 // Shared by the /reanalyze slash command (admin.js, uses the bot's q) and the
 // standalone script scripts/reanalyze-history.js (uses its own D1 fetch q).
+import { chunkD1Rows } from "./d1-batching.js";
 import { isPolicyRollIssue, POLICY_IMPACT_FLOOR } from "./economic-scoring.js";
 import { planPhase } from "./phasing.js";
 
@@ -81,12 +82,13 @@ export async function reanalyzeHistory(q, opts = {}) {
   const issuesByRun = new Map(runs.map(r => [Number(r.id),
     new Map((parseJSON(r.issues, []) || []).map(x => [Number(x.id), x]))]));
 
-  const placeholders = runIds.map(() => "?").join(",");
-  const logs = currency
-    ? await q(`select run_id,code,old_rate,change_pct,new_rate,factors from analysis_log
-        where run_id in (${placeholders}) and code=? order by run_id,code`, [...runIds, currency])
-    : await q(`select run_id,code,old_rate,change_pct,new_rate,factors from analysis_log
-        where run_id in (${placeholders}) order by run_id,code`, runIds);
+  // แบ่งชุดตามลิมิตตัวแปรของ D1 (รอบรายชั่วโมงสะสมเกิน 100 ได้ภายในไม่กี่วัน) runIds เรียงอยู่แล้ว ลำดับผลจึงเท่าเดิม
+  const logs = [];
+  for (const part of chunkD1Rows(runIds, 1)) {
+    const marks = part.map(() => "?").join(",");
+    logs.push(...await q(`select run_id,code,old_rate,change_pct,new_rate,factors from analysis_log
+        where run_id in (${marks})${currency ? " and code=?" : ""} order by run_id,code`, currency ? [...part, currency] : part));
+  }
 
   // Cumulative multiplicative correction per currency: product(new)/product(old) - 1
   const factorByCode = new Map();

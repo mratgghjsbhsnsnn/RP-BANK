@@ -11,6 +11,7 @@ import { SIGNED_SQL } from "./contract.js";
 import { regionOf, labelOf, regionNames } from "./region.js";
 import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
+import { restingNow } from "./rest.js";
 import * as feed from "./feed.js";
 import * as phases from "./phases.js";
 import { multiOpt, resolveTargets, problems } from "./targets.js";
@@ -258,7 +259,8 @@ async function eligible({ minAgeDays = NEW_CURRENCY_DAYS, cooldownDays = 0 } = {
   const off = new Set((await q(`select k from meta where v='0' and k like 'dm:%'`)).map(x => x.k));
   await economy.loadProfiled();
   const needEco = await economy.economyOn();
-  return rs.filter(c => !off.has("dm:" + c.owner_id) && (!REGION.on || regionOf(c.code) != null) && (!needEco || economy.hasProfile(c.code)));
+  const resting = await restingNow();                        // กำลังพักโรล: ไม่ถูกจัดเข้าเหตุการณ์สุ่ม
+  return rs.filter(c => !off.has("dm:" + c.owner_id) && !resting.has(c.owner_id) && (!REGION.on || regionOf(c.code) != null) && (!needEco || economy.hasProfile(c.code)));
 }
 
 // ================= เหตุการณ์ระดับรัฐ =================

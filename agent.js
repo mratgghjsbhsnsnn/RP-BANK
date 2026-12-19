@@ -3,18 +3,19 @@ import {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle,
   MessageFlags, SlashCommandBuilder,
 } from "discord.js";
-import { q, E } from "./lib.js";
+import { q, E, TZN, dm } from "./lib.js";
 import {
   AGENT_PROVIDERS, decryptAgentSecret, describeAgentError, encryptAgentSecret, redactAgentInput, runAgent,
   splitAgentText, testAgentConnection, validateAgentModel, validateAgentProvider,
 } from "./agent-core.js";
 import * as agentActions from "./agent-actions.js";
+import { EXTRA_TOOL_DEFINITIONS, createAgentExtras } from "./agent-tools.js";
 
 const eph = { flags: MessageFlags.Ephemeral };
 const KEY_MASTER = () => String(E.AGENT_ENCRYPTION_KEY || "").trim();
 const sessions = new Map();
 const SESSION_TTL_MS = 30 * 60_000;
-const MAX_HISTORY = 8;
+const MAX_HISTORY = 12;
 
 const command = new SlashCommandBuilder()
   .setName("agent")
@@ -31,11 +32,38 @@ const command = new SlashCommandBuilder()
     .addStringOption(o => o.setName("model").setDescription("รหัสโมเดลตามเอกสารของผู้ให้บริการ").setRequired(true).setMaxLength(120)))
   .addSubcommand(s => s.setName("chat").setDescription("สั่งงานอานี Agent")
     .addStringOption(o => o.setName("prompt").setDescription("งานที่ต้องการให้อานีดำเนินการ").setRequired(true).setMaxLength(4000)))
+  .addSubcommand(s => s.setName("mode").setDescription("เลือกโหมดสั่งงาน: ask = ถามก่อนทุกครั้ง · auto = คำสั่งส่วนตัวผลกระทบต่ำทำทันที")
+    .addStringOption(o => o.setName("level").setDescription("โหมดสั่งงาน").setRequired(true)
+      .addChoices({ name: "ask · ถามก่อนทุกคำสั่งที่เปลี่ยนข้อมูล", value: "ask" }, { name: "auto · ทำเองเฉพาะเรื่องส่วนตัว (เงินและสัญญายังถามเสมอ)", value: "auto" })))
+  .addSubcommand(s => s.setName("notes").setDescription("ดูหรือลบบันทึกส่วนตัวที่ Agent จดไว้")
+    .addBooleanOption(o => o.setName("clear").setDescription("ลบบันทึกทั้งหมดของท่าน")))
   .addSubcommand(s => s.setName("status").setDescription("ตรวจสอบการตั้งค่า Agent ของตนเอง"))
   .addSubcommand(s => s.setName("test").setDescription("ทดสอบการเชื่อมต่อ API จริงด้วยคีย์และโมเดลที่ตั้งไว้"))
   .addSubcommand(s => s.setName("remove").setDescription("ลบการตั้งค่าและ API Key ของตนเอง"));
 
 export const commands = [command];
+
+async function getAutonomy(guildId, userId) {
+  const [row] = await q("select autonomy from agent_prefs where guild_id=? and user_id=? limit 1", [String(guildId), String(userId)]).catch(() => []);
+  return row?.autonomy === "auto" ? "auto" : "ask";
+}
+
+const TOOL_LABEL = { list_commands: "ค้นคำสั่ง", describe_command: "ดูตัวเลือกคำสั่ง", fetch_url: "อ่านหน้าเว็บ", remember: "จดบันทึก", recall: "เปิดบันทึก", forget: "ลบบันทึก",
+  set_reminder: "ตั้งเตือน", list_reminders: "ดูรายการเตือน", cancel_reminder: "ยกเลิกเตือน", get_time: "ดูเวลา", calculate: "คำนวณ",
+  search_currencies: "ค้นสกุลเงิน", get_currency_economic_report: "อ่านรายงานเศรษฐกิจ", get_my_country_finances: "อ่านการเงินประเทศ", search_trade_listings: "ค้นตลาดการค้า", get_market_overview: "ดูภาพรวมตลาด" };
+const stepLabel = (name, args) => name === "run_command" ? `สั่ง /${String(args?.command || "").replace(/^\/+/, "").slice(0, 60)}` : TOOL_LABEL[name] || (name.startsWith("request_") ? "เตรียมคำขออนุมัติ" : name);
+
+/** ส่งเตือนความจำที่ถึงเวลา (เรียกทุกนาทีจาก index.js) */
+export async function tickReminders() {
+  const due = await q("select id,user_id,text from agent_reminders where status='pending' and due_at<=datetime('now') order by due_at limit 20");
+  for (const r of due) {
+    const claimed = await q("update agent_reminders set status='sending' where id=? and status='pending' returning id", [r.id]);
+    if (!claimed.length) continue;
+    const sent = await dm(r.user_id, { content: `⏰ **เตือนความจำจากอานี Agent**\n${String(r.text).slice(0, 1500)}`, allowedMentions: { parse: [] } }).catch(() => false);
+    await q("update agent_reminders set status=? where id=?", [sent ? "sent" : "failed", r.id]);
+  }
+  return due.length;
+}
 
 const providerLabel = id => AGENT_PROVIDERS[id]?.label || id;
 const aad = (guildId, userId) => `rp-bank-agent:v1:${guildId}:${userId}`;
@@ -135,16 +163,38 @@ async function chat(i, say) {
   const history = stored && Date.now() - stored.at < SESSION_TTL_MS ? stored.messages : [];
   try {
     const safePrompt = redactAgentInput(prompt);
+    const requestAction = async (name, args) => {
+      const request = await agentActions.requestAgentAction({ name, args, guildId: i.guildId, channelId: i.channelId, userId: i.user.id });
+      if (request?.ok && request.approval_id) requestedApprovals.push(Number(request.approval_id));
+      return request;
+    };
+    const runner = agentActions.getCommandRunner();
+    const autonomy = await getAutonomy(i.guildId, i.user.id);
+    const extras = createAgentExtras({
+      q, userId: i.user.id, guildId: i.guildId, channelId: i.channelId, autonomy, tz: TZN,
+      catalog: runner ? runner.catalog() : new Map(),
+      runNow: prepared => runner ? runner.run(i, prepared) : { ok: false, text: "ระบบรันคำสั่งยังไม่พร้อมใช้งาน" },
+      requestApproval: prepared => requestAction("request_run_command", {
+        command: [prepared.call.command, prepared.call.group, prepared.call.subcommand].filter(Boolean).join(" "),
+        options: prepared.call.options.map(o => ({ name: o.name, value: String(o.value) })), display: prepared.display, level: prepared.level,
+      }),
+    });
+    // รายงานความคืบหน้าแบบสด: แก้ข้อความ "กำลังคิด" เป็นรายการขั้นตอน (ไม่เกิน 1 ครั้งต่อ 2.5 วินาที)
+    const steps = []; let lastEdit = 0;
+    const onProgress = async (name, args) => {
+      steps.push(stepLabel(name, args));
+      if (Date.now() - lastEdit < 2500) return;
+      lastEdit = Date.now();
+      await i.editReply({ content: `⏳ **กำลังทำงาน** (${steps.length} ขั้นตอน)\n${steps.slice(-6).map(x => `• ${x}`).join("\n")}`, allowedMentions: { parse: [] } }).catch(() => {});
+    };
     const result = await runAgent({ provider: row.provider, model: row.model, apiKey, prompt: safePrompt, history,
-      userId: i.user.id, guildId: i.guildId, query: q,
-      requestAction: async (name, args) => {
-        const request = await agentActions.requestAgentAction({ name, args, guildId: i.guildId, channelId: i.channelId, userId: i.user.id });
-        if (request?.ok && request.approval_id) requestedApprovals.push(Number(request.approval_id));
-        return request;
-      },
+      userId: i.user.id, guildId: i.guildId, query: q, requestAction,
+      extraTools: EXTRA_TOOL_DEFINITIONS, extraHandlers: extras.handlers, systemExtra: await extras.loadContext(i.user.tag), onProgress,
     });
     let answer = String(result.answer || "").trim() || "ยังไม่ได้รับคำตอบจากโมเดล ลองเรียกอีกครั้งนะ";
     if (result.toolsUnavailable) answer = `_หมายเหตุ: โมเดล \`${row.model}\` ไม่รองรับการเรียกเครื่องมือ จึงตอบโดยไม่ได้อ่านข้อมูลจากฐานข้อมูลและสร้างคำขออนุมัติไม่ได้ ใช้โมเดลที่รองรับ function calling หากต้องการให้ Agent จัดการงานให้_\n\n${answer}`;
+    if (result.limited) answer += "\n\n_งานนี้ใช้เครื่องมือถึงขีดจำกัดต่อหนึ่งคำสั่งแล้ว สั่งต่อได้เลย อานีจำบริบทเดิมไว้ 30 นาที_";
+    if (steps.length) answer += `\n\n-# 🔧 ${steps.slice(0, 14).join(" → ").slice(0, 600)}${steps.length > 14 ? ` … (รวม ${steps.length} ขั้นตอน)` : ""}`;
     const nextHistory = [...history, { role: "user", content: safePrompt }, { role: "assistant", content: answer }].slice(-MAX_HISTORY);
     sessions.set(key, { at: Date.now(), messages: nextHistory });
     for (const [id, value] of sessions) if (Date.now() - value.at > SESSION_TTL_MS) sessions.delete(id);
@@ -181,14 +231,31 @@ export async function handle(i, say) {
   if (sub === "setup") return configure(i, say);
   if (sub === "chat") return chat(i, say);
   if (sub === "status") return status(i, say);
+  if (sub === "mode") {
+    const level = i.options.getString("level", true) === "auto" ? "auto" : "ask";
+    await q(`insert into agent_prefs (guild_id,user_id,autonomy,updated_at) values (?,?,?,datetime('now'))
+      on conflict(guild_id,user_id) do update set autonomy=excluded.autonomy, updated_at=datetime('now')`, [String(i.guildId), String(i.user.id), level]);
+    return say(level === "auto"
+      ? "**โหมด auto**: คำสั่งส่วนตัวผลกระทบต่ำ (ติดตามราคา แจ้งเตือน พักโรล เลือกภูมิภาค ฯลฯ) Agent ทำให้ทันที ส่วนเรื่อง **เงิน สัญญา ประกาศ ความเป็นเจ้าของ** ยังต้องกดอนุมัติทุกครั้ง และคำสั่งแอดมินใช้ผ่าน Agent ไม่ได้"
+      : "**โหมด ask**: ทุกคำสั่งที่เปลี่ยนข้อมูลจะรอให้ท่านกดอนุมัติก่อน (คำสั่งอ่านข้อมูลทำทันที)");
+  }
+  if (sub === "notes") {
+    if (i.options.getBoolean("clear")) {
+      await q("delete from agent_notes where guild_id=? and user_id=?", [String(i.guildId), String(i.user.id)]);
+      return say("ลบบันทึกส่วนตัวทั้งหมดของท่านแล้ว");
+    }
+    const notes = await q("select id,text from agent_notes where guild_id=? and user_id=? order by id desc limit 30", [String(i.guildId), String(i.user.id)]);
+    return say(notes.length ? `**บันทึกส่วนตัวที่อานีจำไว้ (${notes.length})**\n${notes.map(n => `#${n.id} ${n.text}`).join("\n")}`.slice(0, 1900) : "ยังไม่มีบันทึก บอกอานีว่า \"จำไว้ว่า…\" ได้เลย");
+  }
   if (sub === "test") return testConnection(i, say);
   if (sub === "remove") {
     await q("delete from agent_credentials where guild_id=? and user_id=?", [String(i.guildId), String(i.user.id)]);
+    await q("update agent_reminders set status='cancelled' where guild_id=? and user_id=? and status='pending'", [String(i.guildId), String(i.user.id)]);
     await q("update agent_action_approvals set status='rejected',result_text='Agent configuration removed' where guild_id=? and requester_id=? and status='pending'", [String(i.guildId), String(i.user.id)]);
     sessions.delete(sessionKey(i.guildId, i.user.id));
     return say("ลบการตั้งค่าและ API Key ที่เข้ารหัสของท่านออกจากฐานข้อมูลแล้ว");
   }
-  return say("ใช้ `/agent setup`, `/agent chat`, `/agent test`, `/agent status` หรือ `/agent remove`");
+  return say("ใช้ `/agent setup`, `/agent chat`, `/agent mode`, `/agent notes`, `/agent test`, `/agent status` หรือ `/agent remove`");
 }
 
 export async function onButton(i) {

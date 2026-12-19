@@ -7,6 +7,12 @@ import { q, ctx, COL } from "./lib.js";
 import { TYPE_KEYS, normalizeTerms, describeTerms, TYPES, DURATION_TH } from "./treaty-terms.js";
 import * as coop from "./coop.js";
 import * as commerce from "./commerce.js";
+import { prepareCall } from "./agent-policy.js";
+
+// ตัวรันคำสั่งของบอทแทนผู้ใช้ (ตั้งค่าจาก index.js) · catalog ใช้ตรวจซ้ำตอนอนุมัติ
+let commandRunner = null;
+export const setCommandRunner = runner => { commandRunner = runner; };
+export const getCommandRunner = () => commandRunner;
 
 const TTL_MINUTES = 15;
 const MAX_PENDING_PER_USER = 6;
@@ -41,6 +47,7 @@ const ACTION_LABELS = Object.freeze({
   accept_cooperation: "ยอมรับข้อเสนอความร่วมมือ",
   sign_trade: "ลงนามสัญญาการค้า",
   execute_trade: "ส่งมอบสินค้าและชำระเงิน",
+  run_command: "สั่งคำสั่งของบอทแทนท่าน",
 });
 
 function createActionPreview(type, p) {
@@ -69,6 +76,8 @@ function createActionPreview(type, p) {
     case "execute_trade":
       return { title: `ส่งมอบดีลการค้า #${p.deal_id}`,
         description: `${p.buyer_code} ← ${p.seller_code}\nสินค้า: ${p.listing_title}\nจำนวนส่งมอบ: ${p.quantity} ${p.unit}\nราคาต่อหน่วย: ${money(p.unit_price)}\nยอดชำระ: **${money(p.total_usd)}**\nเงื่อนไข: ${p.terms || "ไม่มีเงื่อนไขเพิ่มเติม"}\n\n⚠️ เมื่ออนุมัติ ระบบจะบันทึกการค้าทางเศรษฐกิจ ตัดสต็อกผู้ขาย และลงบัญชีการชำระเงินจริงในระบบจำลอง` };
+    case "run_command":
+      return { title: "คำสั่งที่จะรันแทนท่าน", description: `\`${p.display}\`\n\nระบบจะรันคำสั่งนี้จริงด้วยสิทธิ์ของท่านเอง เหมือนท่านพิมพ์คำสั่งนี้ด้วยตัวเอง\nระดับ: ${p.level === "safe" ? "ปรับค่าส่วนตัว" : "เกี่ยวกับเงิน/สัญญา/ประกาศ/ความเป็นเจ้าของ"}` };
     default: return { title: "การกระทำของ Agent", description: "รายละเอียดไม่พร้อมใช้งาน" };
   }
 }
@@ -200,6 +209,14 @@ export async function requestAgentAction({ name, args = {}, guildId, channelId, 
         quantity: Number(deal.qty), unit: clean(deal.unit || "หน่วย", 30), unit_price: Number(deal.unit_price), total_usd: Number(deal.total_usd), terms: clean(deal.terms || "", 500) };
       break;
     }
+    case "request_run_command": {
+      // เรียกจากโค้ดของเราเท่านั้น (ไม่ใช่ชื่อเครื่องมือที่โมเดลเรียกได้): args มาจาก prepareCall ที่ตรวจแล้ว และตรวจซ้ำอีกครั้งตอนอนุมัติ
+      const command = clean(args.command, 160), display = clean(args.display, 300);
+      const options = (Array.isArray(args.options) ? args.options : []).slice(0, 25).map(o => ({ name: clean(o?.name, 40), value: String(o?.value ?? "").slice(0, 1500) }));
+      if (!command || !display) return { ok: false, error: "คำสั่งไม่ถูกต้อง" };
+      actionType = "run_command"; payload = { command, options, display, level: args.level === "safe" ? "safe" : "danger" };
+      break;
+    }
     default: return { ok: false, error: "เครื่องมือ action นี้ไม่ได้รับอนุญาต" };
   }
   return createRequest({ guildId, userId, actionType, payload });
@@ -214,7 +231,7 @@ export async function getApprovalCard(id, guildId, userId) {
   const embed = new EmbedBuilder().setColor(COL.gold).setTitle(`รออนุมัติ · ${ACTION_LABELS[row.action_type] || row.action_type}`)
     .setDescription(`${preview.title}\n\n${preview.description}`.slice(0, 3900))
     .addFields({ name: "คำขอ", value: `#${row.id} · มีอายุ ${TTL_MINUTES} นาที`, inline: true },
-      { name: "ผลเมื่ออนุมัติ", value: row.action_type === "execute_trade" ? "บันทึกการส่งมอบและการชำระเงิน" : row.action_type === "sign_trade" ? "บันทึกลายเซ็นของผู้ใช้" : row.action_type === "accept_cooperation" ? "ยอมรับข้อตกลงและดำเนินเงื่อนไขที่ระบุ" : "ดำเนินการตามรายละเอียดด้านบน", inline: true })
+      { name: "ผลเมื่ออนุมัติ", value: row.action_type === "run_command" ? "รันคำสั่งนี้จริงด้วยสิทธิ์ของท่าน" : row.action_type === "execute_trade" ? "บันทึกการส่งมอบและการชำระเงิน" : row.action_type === "sign_trade" ? "บันทึกลายเซ็นของผู้ใช้" : row.action_type === "accept_cooperation" ? "ยอมรับข้อตกลงและดำเนินเงื่อนไขที่ระบุ" : "ดำเนินการตามรายละเอียดด้านบน", inline: true })
     .setFooter({ text: "ตรวจสอบคู่สัญญา ข้อความ และจำนวนเงินให้ครบก่อนอนุมัติ · มีเพียงผู้สั่งงานเท่านั้นที่กดได้" });
   const components = [new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId(`agent:approve:${row.id}`).setLabel("อนุมัติและดำเนินการ").setStyle(ButtonStyle.Success),
@@ -223,9 +240,17 @@ export async function getApprovalCard(id, guildId, userId) {
   return { embeds: [embed], components };
 }
 
-async function executeApproved(row, payload) {
+async function executeApproved(row, payload, interaction = null) {
   const uid = String(row.requester_id);
   switch (row.action_type) {
+    case "run_command": {
+      if (!commandRunner || !interaction) return { ok: false, message: "ระบบรันคำสั่งยังไม่พร้อมใช้งาน" };
+      // ตรวจซ้ำกับแค็ตตาล็อกปัจจุบัน: คำสั่งอาจถูกปิดหรือเปลี่ยนตัวเลือกไปแล้วตั้งแต่ตอนขออนุมัติ
+      const prepared = prepareCall(commandRunner.catalog(), { command: payload.command, options: payload.options });
+      if (!prepared.ok) return { ok: false, message: `คำสั่งนี้รันไม่ได้แล้ว: ${prepared.error}` };
+      const result = await commandRunner.run(interaction, prepared);
+      return { ok: !!result.ok, message: clean(result.text, 1800) };
+    }
     case "send_dm": {
       if (!snowflake(payload.target_user_id) || !payload.message) return { ok: false, message: "ข้อมูลผู้รับหรือข้อความไม่ถูกต้อง" };
       const targetMember = await fetchGuildMember(row.guild_id, payload.target_user_id);
@@ -294,15 +319,15 @@ export async function onButton(i, action, id) {
   await i.deferUpdate();
   let outcome;
   try {
-    outcome = await executeApproved(row, safeParse(row.payload_json));
+    outcome = await executeApproved(row, safeParse(row.payload_json), i);
   } catch (error) {
     // Keep logs free of provider prompts, credentials, and raw action payloads.
     console.error(`[agent-action] failed id=${requestId} type=${row.action_type} code=${String(error?.code || error?.name || "ERROR").slice(0, 60)}`);
     outcome = { ok: false, message: "ดำเนินการไม่สำเร็จ ระบบไม่ยืนยันผล กรุณาตรวจสอบสถานะก่อนสั่งใหม่" };
   }
   const status = outcome?.ok ? "executed" : "failed";
-  const resultText = clean(outcome?.message || (outcome?.ok ? "สำเร็จ" : "ไม่สำเร็จ"), 500);
-  await q("update agent_action_approvals set status=?,result_text=?,executed_at=datetime('now') where id=? and status='executing'", [status, resultText, requestId]);
+  const resultText = clean(outcome?.message || (outcome?.ok ? "สำเร็จ" : "ไม่สำเร็จ"), 1800);
+  await q("update agent_action_approvals set status=?,result_text=?,executed_at=datetime('now') where id=? and status='executing'", [status, resultText.slice(0, 500), requestId]);
   const color = outcome?.ok ? COL.up : COL.down;
   const embed = new EmbedBuilder().setColor(color).setTitle(`${outcome?.ok ? "ดำเนินการสำเร็จ" : "ดำเนินการไม่สำเร็จ"} · ${ACTION_LABELS[row.action_type] || row.action_type}`)
     .setDescription(`คำขอ #${requestId}\n${resultText}`.slice(0, 3900)).setFooter({ text: "สถานะนี้บันทึกในทะเบียนคำขอ Agent แล้ว" });

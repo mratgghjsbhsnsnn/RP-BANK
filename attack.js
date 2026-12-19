@@ -2,6 +2,7 @@
 // ผลทุกอย่างเป็นการเปลี่ยนอัตราแลกเปลี่ยนในโลก RP (ทยอยปรับเป็นเฟส) ไม่เชื่อมโยงตลาดหรือธุรกรรมจริง
 //   1) สำรวจเป้าหมาย (สอดแนมลึกเสียมูลค่าเล็กน้อย)  2) เลือกกลยุทธ์  3) เลือกเดิมพัน  4) เลือกแนวทาง  5) ตรวจโอกาสและยืนยัน
 //   6) ศึก 3 ยก: แต่ละยกสุ่มแพ้ชนะ ชนะกี่ยกกำหนดผลต่อทั้งสองฝ่าย (ดู rules.js)
+import { idleDaysFor as restIdleDays, restingNow } from "./rest.js";
 import { randomInt, randomBytes } from "node:crypto";
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
 import { q, getMeta, setMeta, dm, COL, foot, sgn, unix, clamp, ADMIN, askGemini, regionFactor, sleep, hasAdmin } from "./lib.js";
@@ -62,7 +63,7 @@ async function stakeUsed(code) {
 
 async function profile(target) {
   const [drift] = await q("select last_active from drift_state where code=?", [target.code]);
-  const idleDays = daysSince(drift?.last_active || target.created_at);
+  const idleDays = await restIdleDays(target.owner_id, drift?.last_active || target.created_at);
   const [pressure] = await q("select coalesce(sum(units),0) as units from pressures where code=? and status='active'", [target.code]).catch(() => [{ units: 0 }]);
   const [week] = await q("select rate from rate_history where code=? and created_at<=datetime('now','-7 days') order by id desc limit 1", [target.code]);
   const trend7 = week?.rate > 0 ? (target.rate / week.rate - 1) * 100 : 0;
@@ -149,11 +150,14 @@ async function evaluate(userId, targetCode, strategy, stake, doctrine = "balance
   const attacker = await ownCurrency(userId);
   if (!attacker) return { error: "คำสั่งนี้ต้องใช้บัญชีเจ้าของสกุลเงินโลกโรลเพลย์ของท่าน" };
   if (attacker.locked || !(attacker.rate > 0) || daysSince(attacker.created_at) < W.minAgeDays) return { error: `สกุลเงินของท่านยังไม่พร้อมดำเนินปฏิบัติการ (ต้องเปิดใช้งานและมีอายุอย่างน้อย ${W.minAgeDays} วัน)` };
+  const resting = await restingNow();
+  if (resting.has(userId)) return { error: "ท่านอยู่ในช่วงพักโรล จึงเปิดสงครามค่าเงินไม่ได้ ใช้ /rest end เมื่อพร้อมกลับมา" };
   const target = await targetCurrency(targetCode);
   if (!target) return { error: `ไม่พบสกุลเงิน "${String(targetCode || "").slice(0, 20)}" ในระบบ ตรวจรหัสด้วย /rate หรือเลือกจากรายการที่ระบบแนะนำขณะพิมพ์` };
   if (String(target.kind).toLowerCase() !== "rp") return { error: `${target.code} เป็นสกุลเงินชนิด "${target.kind}" ไม่ใช่สกุลเงินประเทศ RP จึงเป็นเป้าหมายสงครามค่าเงินไม่ได้` };
   if (target.code === attacker.code) return { error: "ไม่สามารถเลือกสกุลเงินของตนเองเป็นเป้าหมายได้" };
   if (!target.owner_id || target.locked || !(target.rate > 0) || daysSince(target.created_at) < W.minAgeDays) return { error: `เป้าหมายต้องเป็นสกุลเงิน RP ที่มีเจ้าของ เปิดใช้งาน และมีอายุอย่างน้อย ${W.minAgeDays} วัน` };
+  if (resting.has(target.owner_id)) return { error: `${target.code} อยู่ในช่วงพักโรลชั่วคราว จึงเป็นเป้าหมายไม่ได้ในตอนนี้` };
   const pb = await pairBlock(attacker.code, target.code); if (pb) return { error: pb };
   const relation = await relationshipBlock(attacker.code, target.code);
   if (relation) return { error: relation };

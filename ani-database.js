@@ -288,6 +288,7 @@ export async function resolveUserCurrencies(userId, roleIds = []) {
   const grants = await safeQuery("select c.code,c.name,c.country,coalesce(c.kind,'rp') as kind,g.kind as grant_kind from role_grants g join currencies c on c.code=g.code where g.user_id=? limit 20", [String(userId)]);
   grants.forEach(r => add(r, r.grant_kind === "member" ? "member" : "role"));
   if (ids.length) {
+    ids.splice(90); // ลิมิตตัวแปรของ D1
     const marks = ids.map(() => "?").join(",");
     const byRole = await safeQuery(`select c.code,c.name,c.country,coalesce(c.kind,'rp') as kind,cr.kind as role_kind from currency_roles cr join currencies c on c.code=cr.code where cr.role_id in (${marks}) limit 20`, ids);
     byRole.forEach(r => add(r, r.role_kind === "member" ? "member" : "role"));

@@ -11,6 +11,7 @@
 //   5) การทบทวนแรงกดดันวิกฤตสะสม: เมื่อแรงกดดันถึงเพดานและไม่มีการแก้ไขหลายรอบ ระบบเรียกคณะวิเคราะห์เพื่อประเมินการปรับฐาน
 //      กลไกนี้แยกจาก Currency Bubble Burst ที่ตรวจการแข็งค่าต่อเนื่อง และผลต่อรอบต้องอยู่ในเพดานมาตรฐาน
 //   6) ข่าวดีของประเทศที่ยังมีแรงกดดันสูงถูกลดน้ำหนัก (ตลาดไม่เชื่อมั่นเต็มที่ระหว่างวิกฤตยังไม่คลี่คลาย)
+import { idleDaysFor as restIdleDays, restingNow } from "./rest.js";
 import * as crisis from "./bubble-crisis.js";
 import { CRISIS_TAIL } from "./bubble-crisis.js";
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } from "discord.js";
@@ -176,11 +177,12 @@ export async function reviewBubbles(run) {
       if (e.U < PCFG.BUBBLE_UNITS) continue;
       const [st] = await q("select * from pressure_state where code=?", [code]);
       if (!st || st.idle_rounds < PCFG.BUBBLE_IDLE || run.id < (st.next_review_run || 0)) continue;
-      const [c] = await q("select code,name,country,rate from currencies where code=? and locked=0 and rate>0", [code]); if (!c) continue;
+      const [c] = await q("select code,name,country,rate,owner_id from currencies where code=? and locked=0 and rate>0", [code]); if (!c) continue;
+      if ((await restingNow()).has(c.owner_id)) continue;                // กำลังพักโรล: ไม่ทบทวนฟองสบู่ (แรงกดดันที่สะสมยังอยู่)
       if (await crisis.isActive(code)) continue;                       // กำลังอยู่ในวิกฤตฟองสบู่ ไม่ทบทวนซ้ำ
       const [old] = await q("select rate from rate_history where code=? and created_at<=datetime('now','-30 day') order by id desc limit 1", [code]);
       const [la] = await q("select last_active from drift_state where code=?", [code]);
-      const idleDays = la?.last_active ? Math.floor((Date.now() - new Date(la.last_active.replace(" ", "T") + "Z").getTime()) / 86400000) : 0;
+      const idleDays = la?.last_active ? Math.floor(await restIdleDays(c.owner_id, la.last_active)) : 0;
       await sleep(7000);
       let o; try { o = await askGemini(promptBubble(c, e.rows, { U: e.U, idle: st.idle_rounds, vs30: old?.rate > 0 ? (c.rate / old.rate - 1) * 100 : null, idleDays }), true, { deep: true }); } catch (err) { console.error("bubble review:", err.message); continue; }
       const conf = Number(o.confidence) || 0, sev = clamp(Number(o.severity_pct) || 0, -6, -3);

@@ -57,7 +57,9 @@ export async function filterInput(raw) {
   // keepAlways มีผลเฉพาะการคงข้อความไว้หลังตรวจ ไม่ใช่การข้ามขั้น AI
   const toCheck = raw.items;
   const classified = toCheck.length ? await classifyChat(toCheck) : { keep: new Set(), reviewed: new Set() };
-  const kept = raw.items.filter(it => it.keepAlways || classified.keep.has(it.n));
+  // โพสต์ต่อเนื่องของคนเดิมและคำตอบตรงต่อข้อความ IC เป็นส่วนต่อของเนื้อหาเดียวกัน ไม่ควรถูกตัดเป็นคุยเล่น
+  const withContext = expandNeighbors(raw.items, new Set(raw.items.filter(it => it.keepAlways || classified.keep.has(it.n)).map(it => it.n)));
+  const kept = raw.items.filter(it => withContext.has(it.n));
   const reviewedCount = classified.reviewed.size;
   return { ...rebuild({ kept, rlItems: raw.rlItems }, new Set()), kept, rlItems: raw.rlItems,
     messageRefs: raw.messageRefs || [],
@@ -70,7 +72,91 @@ export function rebuild(inp, used) {
   const kept = inp.kept.filter(i => !used.has(i.n)), valid = new Set(kept.map(i => i.n));
   return {
     story: kept.map(i => i.text).join("\n").slice(-40000),
-    react: inp.rlItems.filter(r => valid.has(r.n)).slice(0, 40).map(r => r.text).join("\n"),
+    react: inp.rlItems.filter(r => r.contextOnly || valid.has(r.n)).slice(0, 40).map(r => r.text).join("\n"),
     valid,
   };
+}
+
+// ---------- ตัวช่วยเก็บบริบทและสกัดประเด็นเป็นชุด (v5.0.61) ----------
+
+/** ข้อความมีสาระพอจะเป็นบริบท: มีตัวอักษรอย่างน้อย 6 ตัว ไม่ใช่เลขล้วน/อีโมจิ/หัวเราะ */
+export function substantive(text) {
+  const letters = String(text ?? "").replace(/https?:\/\/\S+|<[^>]+>/g, "").match(/[\p{L}\p{M}]/gu) || [];
+  return letters.length >= 6 && new Set(letters).size >= 3;
+}
+
+/**
+ * เติมข้อความที่เป็นส่วนต่อของข้อความที่คงไว้แล้ว: โพสต์ต่อเนื่องของผู้เขียนคนเดิมในห้องเดิม (ไม่เกิน 3 โพสต์)
+ * และข้อความที่ตอบตรง ๆ ต่อข้อความนั้น คืน Set ของหมายเลขข้อความ (ไม่รวมคุยเล่นที่ไม่เกี่ยว)
+ */
+export function expandNeighbors(items, keep, maxFollow = 3) {
+  const out = new Set(keep);
+  const byMsg = new Map(items.filter(i => i.msg_id).map(i => [i.msg_id, i]));
+  const follow = (idx) => {
+    const a = items[idx];
+    if (!a.author_id) return;
+    for (let k = idx + 1, taken = 0; k < items.length && taken < maxFollow; k++, taken++) {
+      const b = items[k];
+      if (b.author_id !== a.author_id || (b.channel ?? null) !== (a.channel ?? null) || !substantive(b.content)) break;
+      out.add(b.n);
+    }
+  };
+  items.forEach((it, idx) => {
+    if (keep.has(it.n)) follow(idx);
+    const parent = it.ref_id ? byMsg.get(it.ref_id) : null;
+    if (parent && keep.has(parent.n) && substantive(it.content)) { out.add(it.n); follow(idx); }
+  });
+  return out;
+}
+
+/**
+ * แบ่งข้อความที่ผ่านคัดกรองเป็นชุดไม่เกิน maxChars ต่อชุด ไม่ทิ้งข้อความใด (ยกเว้นที่ถูกใช้ไปแล้วใน used)
+ * ปฏิกิริยาตามไปกับข้อความของมัน ส่วนปฏิกิริยาที่เป็นบริบทล้วน (contextOnly) ไปอยู่ชุดสุดท้าย
+ */
+export function chunkInput(inp, used = new Set(), maxChars = 14_000) {
+  const kept = (inp.kept || []).filter(i => !used.has(i.n));
+  const chunks = [];
+  let cur = { lines: [], valid: new Set(), size: 0 };
+  const close = () => { if (cur.lines.length) chunks.push(cur); cur = { lines: [], valid: new Set(), size: 0 }; };
+  for (const it of kept) {
+    const text = String(it.text).slice(0, maxChars);
+    if (cur.lines.length && cur.size + text.length + 1 > maxChars) close();
+    cur.lines.push(text); cur.valid.add(it.n); cur.size += text.length + 1;
+  }
+  close();
+  const rl = inp.rlItems || [];
+  return chunks.map((c, k) => {
+    const last = k === chunks.length - 1;
+    const react = rl.filter(r => (r.contextOnly ? last : c.valid.has(r.n))).slice(0, 40).map(r => r.text).join("\n");
+    return { story: c.lines.join("\n"), react, valid: c.valid };
+  });
+}
+
+const POLICY_RANK = { proposed: 1, announced: 1, enacted: 2, approved: 2, in_force: 3 };
+const normHeadline = s => String(s ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+const union = (a, b) => [...new Set([...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])])];
+
+/** ผสานประเด็นซ้ำจากหลายชุด: หัวข้อเดียวกัน หรือชนิดเดียวกัน ประเทศที่ได้รับผลทับกัน และอ้างข้อความเดียวกัน */
+export function mergeIssues(list) {
+  const out = [];
+  for (const raw of list || []) {
+    if (!raw || typeof raw !== "object") continue;
+    const msgs = union(raw.msgs, []).map(Number).filter(Number.isFinite);
+    const hit = out.find(o => normHeadline(o.headline) === normHeadline(raw.headline)
+      || (o.kind && o.kind === raw.kind && o.msgs.some(m => msgs.includes(m)) && (o.affected || []).some(a => (raw.affected || []).includes(a))));
+    if (!hit) { out.push({ ...raw, headline: String(raw.headline ?? "").trim(), msgs: msgs.sort((a, b) => a - b) }); continue; }
+    hit.msgs = union(hit.msgs, msgs).sort((a, b) => a - b);
+    for (const k of ["credibility", "relevance"]) if (raw[k] !== undefined) hit[k] = Math.max(Number(hit[k]) || 0, Number(raw[k]) || 0);
+    if (String(raw.detail ?? "").length > String(hit.detail ?? "").length) hit.detail = raw.detail;
+    for (const k of ["affected", "related", "parties", "accepted_by"]) if (raw[k] || hit[k]) hit[k] = union(hit[k], raw[k]);
+    if ((POLICY_RANK[raw.policy_status] || 0) > (POLICY_RANK[hit.policy_status] || 0)) hit.policy_status = raw.policy_status;
+  }
+  return out;
+}
+
+/** ประเด็นที่ใช้ได้: มีหัวข้อ อ้างข้อความ และคะแนนความน่าเชื่อถือ/ความเกี่ยวข้องอยู่ในช่วง 0-1 */
+export function cleanIssue(x) {
+  const inRange = v => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
+  return !!x && typeof x === "object" && String(x.headline ?? "").trim().length > 0
+    && Array.isArray(x.msgs) && x.msgs.length > 0 && inRange(x.credibility) && inRange(x.relevance);
 }

@@ -26,15 +26,9 @@ const merged = mergeIssues([
 assert.equal(merged.length, 1);
 assert.equal(merged[0].policy_status, "in_force");
 
-const [index, lib, community, schema] = await Promise.all(["index.js", "lib.js", "community.js", "schema.js"].map(f => readFile(new URL(`./${f}`, import.meta.url), "utf8")));
-assert.match(index, /async function recordPolicies\(run, issues, validCodes\)/);
-assert.match(index, /on conflict\(code,policy_type,headline\) do update/);
-assert.match(index, /await recordPolicies\(run, issues,/);
-assert.match(index, /standing_policies: standingPolicies\.get\(c\.code\)/);
-assert.match(lib, /"policy_type":"monetary\|fiscal\|trade/);
-assert.match(lib, /standing_policies \(ถ้ามี\)/);
-assert.match(lib, /trade_policy\|capital_controls\|fiscal_policy/);
-assert.match(community, /request_type === "policy"/);
-assert.match(community, /นโยบายที่ธนาคารอนุมัติ/);
-assert.match(schema, /create table if not exists country_policies/);
-console.log("PASS policy: in-force policies weighted, promotion still discounted, negation safe, policy ledger, approved policy requests analysed");
+const index = await readFile(new URL("./index.js", import.meta.url), "utf8");
+// ประเด็นนโยบายจากหลายชุดถูกผสานก่อนประเมินค่าเงิน และสถานะที่เข้มกว่าชนะ (ดูเทสต์นโยบายต่อ: test-policy-impact.js)
+assert.match(index, /import \{[^}]*\bmergeIssues\b[^}]*\} from "\.\/chatfilter\.js"/);
+assert.match(index, /issues = mergeIssues\(answers\.flatMap/);
+assert.match(index, /cleanIssue\(x\)/, "ประเด็นผิดรูปแบบถูกข้ามเป็นรายข้อ");
+console.log("PASS policy: in-force policies weighted, promotion still discounted, negation safe, merged issues keep the stricter status");

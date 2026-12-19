@@ -5,6 +5,7 @@
 //  - ผลต่อค่าเงินเป็นแบบ "อาจจะ": มีโอกาสที่นักลงทุนตอบรับเต็มที่ (+1.5% ถึง +7% ตามคะแนน) มิฉะนั้นตอบรับน้อย (+0.3% ถึง +0.8%)
 //  - ส่งเป็นข้อเสนอให้เจ้าของสกุลเงินกดยอมรับเอง (หลักการเดียวกับเหตุการณ์ทั้งหมด) แล้วค่าเงินทยอยปรับเป็นเฟส
 //  - ทุก 6-8 วัน ครั้งละ 1-2 ประเทศ · ผู้ดูแลสั่งทบทวนทันทีได้ด้วย /worldbank review
+import { idleDaysFor as restIdleDays } from "./rest.js";
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } from "discord.js";
 import { q, getMeta, setMeta, COL, foot, fmt, sgn, clamp, ADMIN, hasAdmin } from "./lib.js";
 import * as events from "./events.js";
@@ -21,7 +22,7 @@ const days = s => (Date.now() - new Date(String(s).replace(" ", "T") + "Z").getT
 // ---------- คะแนนพื้นฐาน ----------
 export async function fundamentals(c) {
   const [ds] = await q("select last_active from drift_state where code=?", [c.code]);
-  const idle = ds?.last_active ? days(ds.last_active) : days(c.created_at);
+  const idle = await restIdleDays(c.owner_id, ds?.last_active || c.created_at);
   const [pr] = await q("select coalesce(sum(units),0) as u from pressures where code=? and status='active'", [c.code]).catch(() => [{ u: 0 }]);
   const [pos] = await q(`select coalesce(sum(l.change_pct),0) as s from analysis_log l join analysis_runs r on r.id=l.run_id where l.code=? and l.change_pct>0 and l.factors like '%"direct":true%' and r.started_at>=datetime('now','-14 day')`, [c.code]);
   const [ev] = await q("select count(*) as n from awb_events where code=? and status='accepted' and impact>0 and decided_at>=datetime('now','-14 day')", [c.code]);

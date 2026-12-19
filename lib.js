@@ -1,4 +1,5 @@
 // ตัวช่วยที่ใช้ร่วมกันระหว่าง index.js และโมดูลอื่น (ฐานข้อมูล D1 กราฟ AI และการคำนวณอัตรา)
+import { AsyncLocalStorage } from "node:async_hooks";
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, PermissionFlagsBits, ChannelType } from "discord.js";
 import { RULES } from "./rules.js";
 import { adjustPositiveAppreciation } from "./fx-adjustment.js";
@@ -482,6 +483,12 @@ function providers() {
   return list;
 }
 
+// เพดานเวลารวมของคำสั่งที่กำลังทำงาน: การเรียก AI ทุกครั้งในคำสั่งนั้นใช้เวลาร่วมกันไม่เกินงบนี้ (งานเบื้องหลังไม่มีงบ จึงไม่ถูกจำกัด)
+// เดิมแต่ละผู้ให้บริการรอได้ถึง 60 วินาที และลองต่อกันหลายตัว ทำให้เกินเพดาน 120 วินาทีของคำสั่งได้
+const timeBudget = new AsyncLocalStorage();
+const withTimeBudget = (ms, fn) => timeBudget.run({ deadline: Date.now() + Math.max(1000, ms) }, fn);
+const budgetError = () => Object.assign(new Error("AI ตอบช้าเกินเวลาที่คำสั่งนี้กำหนด (ผู้ให้บริการ AI อาจกำลังติดขัด) กรุณาลองใหม่อีกครั้งในอีกสักครู่"), { timedOut: true, budget: true });
+
 async function askGemini(prompt, json = true, opts = {}) {          // ชื่อเดิมคงไว้เพื่อไม่ให้ไฟล์อื่นต้องแก้ ตอนนี้ทำงานเป็นระบบหลายผู้ให้บริการ
   const errs = [];
   const all = providers();
@@ -492,7 +499,8 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
   // งานอื่นที่ไม่ได้บังคับสำรองยังใช้ Provider เดียวได้ตามระบบเดิม
   const selected = opts.backupOnly && all.length > 1 ? all.slice(1) : all;
   const now = () => Date.now();
-  const waitUntil = now() + (opts.waitMs ?? aiMode.waitMs ?? 0);
+  const deadline = timeBudget.getStore()?.deadline ?? Infinity;
+  const waitUntil = Math.min(now() + (opts.waitMs ?? aiMode.waitMs ?? 0), deadline);
   let order;
   const plen = String(typeof prompt === "string" ? prompt : JSON.stringify(prompt)).length;
   for (;;) {
@@ -513,8 +521,13 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
         // เก็บชื่อโมเดลที่กำลังตอบอยู่ เพื่อให้รายงานสถานะบอกได้ว่าขณะนี้งานอยู่กับใคร
         const invoke = async jsonMode => {
           aiState.active = p.name; aiState.activeSince = now();
-          try { return await p.call(prompt, jsonMode, !!opts.deep); }
-          finally { if (aiState.active === p.name) { aiState.active = null; aiState.activeSince = 0; } }
+          const left = deadline - now();
+          if (left <= 0) throw budgetError();
+          let timer;
+          try {
+            return await Promise.race([p.call(prompt, jsonMode, !!opts.deep), new Promise((_, reject) => { timer = setTimeout(() => reject(budgetError()), left); })]);
+          } finally {
+            clearTimeout(timer); if (aiState.active === p.name) { aiState.active = null; aiState.activeSince = 0; } }
         };
         let raw;
         try {
@@ -540,6 +553,7 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
         aiState.last = p.name; aiState.lastAt = now(); aiState.failures = []; aiUse.set(p.name, (aiUse.get(p.name) || 0) + 1); aiLastAt.set(p.name, now());
         return out;
       } catch (e) {
+        if (e.budget) throw e;   // หมดงบเวลาของคำสั่ง: หยุดทันที ไม่ลองตัวถัดไป และไม่นับว่าผู้ให้บริการเสีย
         errs.push(`${p.name}: ${String(e.message).slice(0, 180)}`);
         if (e.status === 413) { sizeCap.set(p.name, { chars: Math.max(2000, Math.floor(plen * 0.8)), until: now() + 30 * 60000 }); console.warn(`AI: ${p.name} รับคำสั่งขนาด ${plen} ตัวอักษรไม่ได้ (413) จะส่งงานใหญ่ไปตัวอื่น`); break; }
         if (e.status === 429) {
@@ -557,7 +571,7 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
         if (e.timedOut) { cooldown.set(p.name, now() + 30000); break; }   // ผู้ให้บริการค้าง: ไปตัวถัดไปทันที ไม่รอซ้ำ
         if (e.status === 401 || e.status === 403) { cooldown.set(p.name, now() + 60 * 60000); break; }
         if (e.status === 400 && /json|validat|failed_generation/i.test(e.message)) { cooldown.set(p.name, now() + 30000); break; }
-        if (t === 0) await sleep(2500);
+        if (t === 0 && now() + 2500 < deadline) await sleep(2500);
       }
     }
   }
@@ -1162,4 +1176,4 @@ async function announce(payload) {
   } catch (e) { console.error("announce:", e.message); return false; }
 }
 
-export { cleanupInboxes, sendPrivate, inboxChannel, hasAdmin, adminWhy, addBotOwners, isBotOwner, permConfig, applyUnverifiedBudget, unverifiedUsage, d1, d1Report, liteMode, dropMeta, REGION, regionFactor, REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce };
+export { cleanupInboxes, sendPrivate, inboxChannel, hasAdmin, adminWhy, addBotOwners, isBotOwner, permConfig, applyUnverifiedBudget, unverifiedUsage, d1, d1Report, liteMode, dropMeta, REGION, regionFactor, REAL_MULT, REAL_TH, stricterReal, calibrate, promptPanel, explainFields, PHASE_MIN, planPhases, phaseSQL, fallbackFromIssues, MINMAG, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, withTimeBudget, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce };
