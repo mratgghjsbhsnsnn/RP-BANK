@@ -475,9 +475,26 @@ export const SCHEMA = [
      started_at text not null,
      ends_at text not null,
      ended_at text,
+     currency_code text,
+     frozen_rate real,
      created_at text default (datetime('now'))
    );`,
   "create index if not exists ix_rest_user on rest_stints(user_id,id)",
+  `create table if not exists rest_upgrade_offers (
+     id integer primary key autoincrement,
+     user_id text not null,
+     stint_id integer not null unique,
+     status text not null default 'pending',
+     sent_at text default (datetime('now')),
+     responded_at text
+   );`,
+  `create table if not exists rest_resumptions (
+     stint_id integer primary key,
+     user_id text not null,
+     started_at text not null,
+     resumed_at text not null,
+     processed_at text
+   );`,
   // ห้อง Ticket จากปุ่มแผง: ใช้ตารางของตัวเอง เพราะฐานข้อมูลเดิมมี support_tickets โครงสร้างเก่า (subject NOT NULL)
   `create table if not exists ticket_rooms (
      id text primary key,
@@ -1088,6 +1105,8 @@ const ALTERS = [
   "alter table strategic_plans add column stake real",
   "alter table strategic_plans add column scouted integer default 0",
   "alter table contracts add column created_at text",          // เวลาที่ออกสัญญา (v4.0.0: contract.tick และ /audit อ้างคอลัมน์นี้)
+  "alter table rest_stints add column currency_code text",
+  "alter table rest_stints add column frozen_rate real",
   // v5.0 เศรษฐกิจขยาย: คลังสุทธิ ภาษี/ศุลกากร/ส่งออก/นำเข้า สะสมปีงบประมาณ (4 ไตรมาส)
   "alter table economies add column treasury real default 0",
   "alter table economies add column tax_year real default 0",
@@ -1493,6 +1512,16 @@ export async function ensureSchema() {
   ]);
 
   await ensureAlterColumns();
+  // ช่วงพักที่สร้างจากรุ่นก่อนยังไม่มีรหัสสกุลเงิน/อัตราที่ตรึงไว้:
+  // backfill เฉพาะช่วงที่ยัง active ด้วยอัตราปัจจุบัน ณ เวลาติดตั้งรุ่นใหม่นี้ แล้วใช้ต่อทันที
+  await q(`update rest_stints set
+      currency_code=(select c.code from currencies c where c.owner_id=rest_stints.user_id and coalesce(c.kind,'rp')='rp' limit 1),
+      frozen_rate=(select c.rate from currencies c where c.owner_id=rest_stints.user_id and coalesce(c.kind,'rp')='rp' limit 1)
+    where currency_code is null and started_at<=datetime('now') and ends_at>datetime('now')
+      and (ended_at is null or ended_at>datetime('now'))
+      and exists (select 1 from currencies c where c.owner_id=rest_stints.user_id and coalesce(c.kind,'rp')='rp')`);
+  // บันทึกเวลาตัดรุ่นหนึ่งครั้ง เพื่อส่ง DM เฉพาะคนที่กำลังพักอยู่ก่อนอัปเกรด ไม่ส่งซ้ำให้ช่วงพักใหม่
+  await q("insert or ignore into meta (k,v) values ('rest_upgrade_cutoff',datetime('now'))");
   // สร้างดัชนีนี้หลัง migration เพราะฐานข้อมูลเก่าอาจยังไม่มี investment_registered
   await q("create index if not exists ix_urpi_investment on union_rp_impacts(investment_registered,id)");
   // ดีลที่เป็น signed/executed อยู่ก่อนแยกคอลัมน์ถือว่าคู่สัญญาเซ็นครบแล้วตามสถานะเดิม
@@ -1507,6 +1536,122 @@ export async function ensureSchema() {
   ) where initial_rate is null or initial_rate <= 0`);
   await q("update contracts set created_at = coalesce(signed_at, datetime('now')) where created_at is null");
   await ensureCurrencyCodeGuards();
+  // แช่แข็งระดับฐานข้อมูล: ป้องกันทุกเส้นทางที่พยายามเปลี่ยนอัตรา/สร้างประวัติ/บันทึกผลวิเคราะห์
+  // ช่วงพักจาก rest_stints รุ่นเก่ายังคงมีผลทันที ไม่ต้อง migrate หรือตั้งเวลาพักใหม่
+  await qBatch([
+    `create trigger if not exists trg_rest_freeze_currency_row
+      before update on currencies
+      when coalesce(old.kind,'rp')='rp' and old.code!='USD'
+        and exists (select 1 from rest_stints r where
+          (r.currency_code=old.code or (r.currency_code is null and r.user_id=old.owner_id))
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_currency_delete
+      before delete on currencies
+      when coalesce(old.kind,'rp')='rp' and old.code!='USD'
+        and exists (select 1 from rest_stints r where
+          (r.currency_code=old.code or (r.currency_code is null and r.user_id=old.owner_id))
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_rate_history
+      before insert on rate_history
+      when exists (select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+        where coalesce(r.currency_code,c.code)=new.code
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_analysis_log
+      before insert on analysis_log
+      when exists (select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+        where coalesce(r.currency_code,c.code)=new.code
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_rate_history_delete
+      before delete on rate_history
+      when exists (select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+        where coalesce(r.currency_code,c.code)=old.code
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_analysis_log_update
+      before update on analysis_log
+      when exists (select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+        where coalesce(r.currency_code,c.code)=old.code
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_analysis_log_delete
+      before delete on analysis_log
+      when exists (select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+        where coalesce(r.currency_code,c.code)=old.code
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_phase_insert
+      before insert on rate_phases
+      when exists (select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+        where coalesce(r.currency_code,c.code)=new.code
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_phase_claim
+      before update of status on rate_phases
+      when new.status!='pending' and new.status!=old.status and exists (select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+        where coalesce(r.currency_code,c.code)=new.code
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_awb_expiry
+      before update of status on awb_events
+      when new.status!='pending' and new.status!=old.status and exists (select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+        where coalesce(r.currency_code,c.code)=old.code
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_contract_expiry
+      before update of status on contracts
+      when new.status!='pending' and new.status!=old.status and exists (select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+        where coalesce(r.currency_code,c.code)=old.code
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_coop_expiry
+      before update of status on coop_proposals
+      when new.status!='pending' and new.status!=old.status and exists (select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+        where (coalesce(r.currency_code,c.code)=old.proposer_code or coalesce(r.currency_code,c.code)=old.target_code)
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_freeze_plan_delete
+      before delete on strategic_plans
+      when exists (select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+        where (coalesce(r.currency_code,c.code)=old.attacker_code or coalesce(r.currency_code,c.code)=old.target_code)
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))
+      begin select raise(ignore); end`,
+    `create trigger if not exists trg_rest_requeue_applying_phases
+      after update of ended_at on rest_stints
+      when new.ended_at is not null
+      begin
+        update rate_phases set status='pending'
+          where status='applying'
+            and code=coalesce(new.currency_code,(select c.code from currencies c where c.owner_id=new.user_id and coalesce(c.kind,'rp')='rp' limit 1))
+            and not exists (select 1 from rest_stints r where (r.currency_code=rate_phases.code or (r.currency_code is null and r.user_id=new.user_id))
+              and r.started_at<=datetime('now') and r.ends_at>datetime('now') and (r.ended_at is null or r.ended_at>datetime('now')));
+      end`,
+    `create trigger if not exists trg_rest_requeue_deleted_stint_phases
+      after delete on rest_stints
+      begin
+        update rate_phases set status='pending'
+          where status='applying'
+            and code=coalesce(old.currency_code,(select c.code from currencies c where c.owner_id=old.user_id and coalesce(c.kind,'rp')='rp' limit 1))
+            and not exists (select 1 from rest_stints r where (r.currency_code=rate_phases.code or (r.currency_code is null and r.user_id=old.user_id))
+              and r.started_at<=datetime('now') and r.ends_at>datetime('now') and (r.ended_at is null or r.ended_at>datetime('now')));
+      end`,
+  ]);
   await q("delete from currency_action_locks where locked_at <= datetime('now','-5 minutes')");
   // บันทึกข้อความ Discord แบบ idempotent: ถ้า request timeout หลัง D1 commit แล้ว
   // การส่ง batch เดิมซ้ำต้องไม่สร้าง event ซ้ำจาก msg_id เดิม

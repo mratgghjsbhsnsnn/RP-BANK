@@ -395,7 +395,9 @@ async function markReviewedMessages(refs = []) {
 async function processRun(run) {
   console.log(`[analysis] เริ่มรอบที่ ${run.id} (${run.key || ""})`);
   if (run.replay) await replayProgress(run, "กำลังเตรียมรอบวิเคราะห์", `เตรียมข้อมูล ${run.mem?.events?.length || 0} ข้อความ และรายการสกุลเงินที่เกี่ยวข้อง`);
+  const frozenAtStart = await rest.frozenCodesNow().catch(e => { console.error("[rest] อ่านสกุลเงินที่แช่แข็งไม่สำเร็จ:", e.message); return new Set(); });
   const all = (await q("select code,name,country,rate,coalesce(initial_rate,rate) as initial_rate,locked,coalesce(kind,'rp') as kind,created_at from currencies order by code"))
+    .filter(c => !frozenAtStart.has(String(c.code).toUpperCase()))
     .filter(c => !run.replay || !c.created_at || Date.parse(String(c.created_at).replace(" ", "T") + "Z") <= run.replay.atMs);
   const reviewedMessageRefs = run.replay ? [] : await q("select distinct channel_id,msg_id from events where analyzed=0 and id>? and id<=? and channel_id is not null and msg_id is not null", [await evFloor(run.to_id), run.to_id]);   // ย้อนหลัง: เฉพาะสกุลเงินที่มีอยู่แล้ว ณ เวลานั้น
   const done = new Set((await q("select code from analysis_log where run_id=?", [run.id])).map(r => r.code));
@@ -486,7 +488,10 @@ async function processRun(run) {
   let aiFallbackBatches = 0;
   if (run.replay) await replayProgress(run, "กำลังประเมินผลต่อค่าเงิน", `เตรียมประเมิน ${todo.length} สกุลเงินที่เข้าเกณฑ์ โดยใช้ผลวิเคราะห์ข่าวชุดเดียวกัน`);
   for (let k = 0; k < todo.length; k += 8) {
-    const slice = todo.slice(k, k + 8), codes = new Set(slice.map(c => c.code));
+    const frozenNow = await rest.frozenCodesNow().catch(() => new Set());
+    const slice = todo.slice(k, k + 8).filter(c => !frozenNow.has(String(c.code).toUpperCase()));
+    if (!slice.length) continue;
+    const codes = new Set(slice.map(c => c.code));
     if (run.replay) await replayProgress(run, "กำลังคำนวณผลกระทบต่อค่าเงิน", `ประเมินสกุลเงินลำดับ ${k + 1}–${Math.min(k + slice.length, todo.length)} จาก ${todo.length} สกุลเงิน`);
     const rel = issues.filter(s => !(s.affected || []).length || [...(s.affected || []), ...(s.related || [])].some(a => codes.has(String(a).toUpperCase())));
     const relP = rel.map(s => ({ ...s, panel: s.panel ? { direct: s.panel.direct, spillover: s.panel.spill, horizon: s.panel.hz, red_team: s.panel.rt } : undefined }));
@@ -650,7 +655,9 @@ async function processRun(run) {
       .setDescription(`เหตุการณ์ **${r.title}**\nคะแนนการแก้ไข **${Math.round(r.score * 100)}/100** · ค่าเงินฟื้นกลับ ${sgn(r.ch)} (แก้ไขสะสม ${Math.round(r.recovered * 100)}%)\n${r.reason}${r.gaps ? `\nสิ่งที่ยังไม่ได้แก้: ${r.gaps}` : ""}`).setFooter(foot())] }).catch(() => {});
     if ((counts.remedies || []).length) { counts.remedyNotified = true; await q("update analysis_runs set sources=? where id=?", [JSON.stringify(counts), run.id]); }
   }
-  const changes = await q("select code,old_rate as o,new_rate as n,severity,confidence,reason,factors from analysis_log where run_id=?", [run.id]);
+  const frozenBeforeReport = await rest.frozenCodesNow().catch(() => new Set());
+  const changes = (await q("select code,old_rate as o,new_rate as n,severity,confidence,reason,factors from analysis_log where run_id=?", [run.id]))
+    .filter(x => !frozenBeforeReport.has(String(x.code).toUpperCase()));
   const evts = await q("select code,title,impact from awb_events where status='accepted' and decided_at >= datetime('now','-1 day') order by id desc limit 10");
   await q("update analysis_runs set status=?, finished_at=datetime('now'), n=?, failed=? where id=?", [failed ? "partial" : "done", changes.length, failed, run.id]);
   if (!run.replay) {
@@ -852,12 +859,14 @@ async function onContractUnlocked(i, act, id) {
   if (!ct) return i.followUp({ content: "ไม่พบสัญญาที่ระบุ", ...eph });
   if (i.user.id !== ct.user_id) return i.followUp({ content: "สัญญานี้ไม่ใช่ของท่าน", ...eph });
   if (ct.status !== "pending") return i.followUp({ content: "สัญญานี้ไม่อยู่ในสถานะรอการยอมรับแล้ว", ...eph });
+  const code = normalizeCurrencyCode(ct.code);
+  if (await rest.isCurrencyFrozen(code))
+    return i.followUp({ content: `สกุลเงิน ${code} ถูกแช่แข็งอยู่ สัญญาที่ผูกกับสกุลเงินนี้จะหยุดดำเนินการจนกว่าจะสิ้นสุดการพัก`, ...eph });
   if (act === "n") {
     await q("update contracts set status='declined' where id=? and status='pending'", [id]);
     return i.editReply({ content: "ท่านได้ปฏิเสธสัญญา ระบบจึงไม่เปิดใช้งานสกุลเงินดังกล่าว", embeds: [], components: [] });
   }
 
-  const code = normalizeCurrencyCode(ct.code);
   const retryButtons = [row(
     btn(`ct:y:${id}`, "ยอมรับอีกครั้ง", ButtonStyle.Success),
     btn(`ct:n:${id}`, "ปฏิเสธ", ButtonStyle.Secondary),
@@ -1104,6 +1113,7 @@ let lastRun = 0;
 
 async function sendContract(uid, code, payload) {
   code = normalizeCurrencyCode(code);
+  if (await rest.isCurrencyFrozen(code)) return { id: null, sent: false, msg: { content: `สกุลเงิน ${code} ถูกแช่แข็งอยู่ จึงสร้างหรือแก้ไขสัญญาระหว่างพักไม่ได้` } };
   let ct;
   const payloadText = payload ? JSON.stringify(payload) : null;
   const kind = payload?.kind === "union" ? "union" : "rp";
@@ -1222,6 +1232,13 @@ async function sendContract(uid, code, payload) {
 async function onCommand(i) {
   const n = ["agent", "ผู้ช่วย"].includes(i.commandName) ? "agent" : i.commandName;
   const sub = i.options.getSubcommand(false);
+  if (n === "trade" && ["buy", "sell"].includes(sub)) {
+    const code = i.options.getString("code")?.trim().toUpperCase();
+    if (code && await rest.isCurrencyFrozen(code)) {
+      const payload = { content: `สกุลเงิน ${code} ถูกแช่แข็งอยู่ จึงซื้อขายไม่ได้จนกว่าจะสิ้นสุดการพัก`, ephemeral: true };
+      return i.deferred || i.replied ? i.editReply(payload) : i.reply(payload);
+    }
+  }
   if ((ADMIN_CMDS.has(n) || (n === "audit" && !["code", "why"].includes(sub))) && !hasAdmin(i)) return i.editReply({ content: "คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ" });
   // InteractionCreate จะ defer ก่อนตรวจนโยบาย/เรียก D1 เพื่อให้ Discord รับคำสั่งภายใน deadline
   if (!i.deferred && !i.replied) await i.deferReply(EPH.has(n) || (n === "union-agreement" && ["list", "cancel", "cancel-offer"].includes(sub)) || (n === "union" && union.isEph(i)) ? eph : {});
@@ -1866,6 +1883,7 @@ async function finishStartup() {
   setTimeout(G(events.tick), 90000);
   setTimeout(G(contractMod.autoRollout), 150000);                 // ส่งสัญญาฉบับใหม่ให้ทุกคนย้อนหลังครั้งเดียวหลังอัปเกรด
   setTimeout(G(phases.tick), 20000);
+  setTimeout(G(rest.sendUpgradeOffers), 12000);                 // แจ้งผู้ที่กำลังพักจากระบบเดิมให้เลือกขยายถึง 3 เดือน
 }
 bot.on(Events.GuildCreate, g => {
   if (guildRegistryReady) handleGuildJoin(g);
@@ -2078,6 +2096,7 @@ bot.on(Events.InteractionCreate, async i => {
       if (kind === "coop") return await coop.onButton(i, act, arg);
       if (kind === "tk") return await tickets.onButton(i, act, arg);
       if (kind === "atk") return await attack.onButton(i);
+      if (kind === "rest") return await rest.onButton(i, act, arg);
       if (kind === "ec") return await economy.onButton(i, act, ...i.customId.split(":").slice(2));
       if (kind === "tr") return await treasury.onButton(i, act, arg);
       if (kind === "ct" && (i.guildId === E.GUILD_ID || !i.guildId)) return await onContract(i, act, arg);

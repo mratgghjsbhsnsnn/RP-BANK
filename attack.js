@@ -2,7 +2,7 @@
 // ผลทุกอย่างเป็นการเปลี่ยนอัตราแลกเปลี่ยนในโลก RP (ทยอยปรับเป็นเฟส) ไม่เชื่อมโยงตลาดหรือธุรกรรมจริง
 //   1) สำรวจเป้าหมาย (สอดแนมลึกเสียมูลค่าเล็กน้อย)  2) เลือกกลยุทธ์  3) เลือกเดิมพัน  4) เลือกแนวทาง  5) ตรวจโอกาสและยืนยัน
 //   6) ศึก 3 ยก: แต่ละยกสุ่มแพ้ชนะ ชนะกี่ยกกำหนดผลต่อทั้งสองฝ่าย (ดู rules.js)
-import { idleDaysFor as restIdleDays, restingNow } from "./rest.js";
+import { idleDaysFor as restIdleDays, restingNow, isCurrencyFrozen } from "./rest.js";
 import { randomInt, randomBytes } from "node:crypto";
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
 import { q, getMeta, setMeta, dm, COL, foot, sgn, unix, clamp, ADMIN, askGemini, regionFactor, sleep, hasAdmin } from "./lib.js";
@@ -151,13 +151,13 @@ async function evaluate(userId, targetCode, strategy, stake, doctrine = "balance
   if (!attacker) return { error: "คำสั่งนี้ต้องใช้บัญชีเจ้าของสกุลเงินโลกโรลเพลย์ของท่าน" };
   if (attacker.locked || !(attacker.rate > 0) || daysSince(attacker.created_at) < W.minAgeDays) return { error: `สกุลเงินของท่านยังไม่พร้อมดำเนินปฏิบัติการ (ต้องเปิดใช้งานและมีอายุอย่างน้อย ${W.minAgeDays} วัน)` };
   const resting = await restingNow();
-  if (resting.has(userId)) return { error: "ท่านอยู่ในช่วงพักโรล จึงเปิดสงครามค่าเงินไม่ได้ ใช้ /rest end เมื่อพร้อมกลับมา" };
+  if (resting.has(userId) || await isCurrencyFrozen(attacker.code)) return { error: "สกุลเงินของท่านถูกแช่แข็งอยู่ จึงเปิดสงครามค่าเงินไม่ได้จนกว่าจะสิ้นสุดการพัก" };
   const target = await targetCurrency(targetCode);
   if (!target) return { error: `ไม่พบสกุลเงิน "${String(targetCode || "").slice(0, 20)}" ในระบบ ตรวจรหัสด้วย /rate หรือเลือกจากรายการที่ระบบแนะนำขณะพิมพ์` };
   if (String(target.kind).toLowerCase() !== "rp") return { error: `${target.code} เป็นสกุลเงินชนิด "${target.kind}" ไม่ใช่สกุลเงินประเทศ RP จึงเป็นเป้าหมายสงครามค่าเงินไม่ได้` };
   if (target.code === attacker.code) return { error: "ไม่สามารถเลือกสกุลเงินของตนเองเป็นเป้าหมายได้" };
   if (!target.owner_id || target.locked || !(target.rate > 0) || daysSince(target.created_at) < W.minAgeDays) return { error: `เป้าหมายต้องเป็นสกุลเงิน RP ที่มีเจ้าของ เปิดใช้งาน และมีอายุอย่างน้อย ${W.minAgeDays} วัน` };
-  if (resting.has(target.owner_id)) return { error: `${target.code} อยู่ในช่วงพักโรลชั่วคราว จึงเป็นเป้าหมายไม่ได้ในตอนนี้` };
+  if (resting.has(target.owner_id) || await isCurrencyFrozen(target.code)) return { error: `${target.code} ถูกแช่แข็งอยู่ จึงเป็นเป้าหมายไม่ได้ในตอนนี้` };
   const pb = await pairBlock(attacker.code, target.code); if (pb) return { error: pb };
   const relation = await relationshipBlock(attacker.code, target.code);
   if (relation) return { error: relation };
@@ -346,6 +346,8 @@ function resultEmbed(r, params) {
 }
 
 async function runWar(i, plan) {
+  if (await isCurrencyFrozen(plan.attacker_code) || await isCurrencyFrozen(plan.target_code))
+    return { result: { content: "สกุลเงินฝ่ายใดฝ่ายหนึ่งถูกแช่แข็งอยู่ จึงไม่สามารถดำเนินสงครามค่าเงินได้", embeds: [], components: [] }, ok: false };
   const params = { target: plan.target_code, strategy: plan.strategy, stake: Number(plan.stake), doctrine: plan.doctrine || "balanced" };
   const r = await executeWar(i.user.id, params);
   if (r.fail) return { result: { content: r.fail, embeds: [], components: [] }, ok: false };
@@ -373,6 +375,7 @@ async function defend(i, say) {
   const miss = await missingRegion(i.user.id); if (miss) return say(blockText(miss));
   const own = await ownCurrency(i.user.id);
   if (!own) return say("คำสั่งนี้ต้องใช้บัญชีเจ้าของสกุลเงินโลกโรลเพลย์ของท่าน");
+  if (await isCurrencyFrozen(own.code)) return say("สกุลเงินของท่านถูกแช่แข็งอยู่ จึงเปิดหรือปรับเกราะป้องกันไม่ได้ระหว่างพัก");
   if (own.locked || !(own.rate > 0) || daysSince(own.created_at) < W.minAgeDays) return say("สกุลเงินของท่านยังไม่พร้อมเปิดระบบป้องกัน");
   const [active] = await q("select expires_at from strategic_shields where code=? and expires_at>datetime('now')", [own.code]);
   if (active) return say(`เกราะป้องกันของท่านยังทำงานอยู่จนถึง ${active.expires_at} UTC`);
@@ -445,6 +448,8 @@ async function onPlanButton(i) {
   const [plan] = await q("select * from strategic_plans where plan_id=?", [planId]);
   if (!plan) return i.followUp({ content: "ไม่พบแผนนี้ หรือแผนอาจหมดอายุแล้ว", flags: 64 });
   if (plan.owner_id !== i.user.id) return i.followUp({ content: "แผนนี้เป็นของผู้เล่นคนอื่น", flags: 64 });
+  if (action !== "cancel" && (await isCurrencyFrozen(plan.attacker_code) || await isCurrencyFrozen(plan.target_code)))
+    return i.followUp({ content: "สกุลเงินฝ่ายใดฝ่ายหนึ่งถูกแช่แข็งอยู่ แผนนี้จึงหยุดดำเนินการจนกว่าจะสิ้นสุดการพัก", flags: 64 });
   if (msOf(plan.expires_at) <= Date.now()) {
     await q("update strategic_plans set stage='expired',updated_at=datetime('now') where plan_id=?", [planId]);
     return i.editReply({ content: "แผนหมดอายุแล้ว กรุณาเริ่มใหม่ด้วย /attack plan", embeds: [], components: [] });

@@ -11,7 +11,7 @@ import { SIGNED_SQL } from "./contract.js";
 import { regionOf, labelOf, regionNames } from "./region.js";
 import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
-import { restingNow } from "./rest.js";
+import { restingNow, frozenCodesNow, isCurrencyFrozen, sweepExpiredStints } from "./rest.js";
 import * as feed from "./feed.js";
 import * as phases from "./phases.js";
 import { multiOpt, resolveTargets, problems } from "./targets.js";
@@ -259,8 +259,10 @@ async function eligible({ minAgeDays = NEW_CURRENCY_DAYS, cooldownDays = 0 } = {
   const off = new Set((await q(`select k from meta where v='0' and k like 'dm:%'`)).map(x => x.k));
   await economy.loadProfiled();
   const needEco = await economy.economyOn();
-  const resting = await restingNow();                        // กำลังพักโรล: ไม่ถูกจัดเข้าเหตุการณ์สุ่ม
-  return rs.filter(c => !off.has("dm:" + c.owner_id) && !resting.has(c.owner_id) && (!REGION.on || regionOf(c.code) != null) && (!needEco || economy.hasProfile(c.code)));
+  const resting = await restingNow();
+  const frozen = await frozenCodesNow();
+  return rs.filter(c => !off.has("dm:" + c.owner_id) && !resting.has(c.owner_id) && !frozen.has(String(c.code).toUpperCase())
+    && (!REGION.on || regionOf(c.code) != null) && (!needEco || economy.hasProfile(c.code)));
 }
 
 // ================= เหตุการณ์ระดับรัฐ =================
@@ -528,10 +530,21 @@ async function closeWorld() {
 // ================= ตัวตั้งเวลา: ทำงานทุก 10 นาที =================
 export async function tick() {
   try {
-    await q("update contracts set status='expired' where status='pending' and expires_at is not null and expires_at < datetime('now')");
+    await sweepExpiredStints().catch(e => console.error("events.rest-resume:", e.message));
+    await q(`update contracts set status='expired' where status='pending' and expires_at is not null and expires_at < datetime('now')
+      and not exists (select 1 from rest_stints r where (r.currency_code=contracts.code or (r.currency_code is null and r.user_id=contracts.user_id))
+        and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+        and (r.ended_at is null or r.ended_at>datetime('now')))`);
     if ((await getMeta("events_on")) === "0") return;
-    await q("update awb_events set status='expired', decided_at=datetime('now') where status='pending' and expires_at < datetime('now')");
-    for (const ev of await q("select * from awb_events where status='pending' and reminded=0 and expires_at < datetime('now','+8 hour')")) {
+    await q(`update awb_events set status='expired', decided_at=datetime('now')
+      where status='pending' and expires_at < datetime('now')
+        and not exists (select 1 from rest_stints r where (r.currency_code=awb_events.code or (r.currency_code is null and r.user_id=awb_events.owner_id))
+          and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+          and (r.ended_at is null or r.ended_at>datetime('now')))`);
+    for (const ev of await q(`select * from awb_events where status='pending' and reminded=0 and expires_at < datetime('now','+8 hour')
+      and not exists (select 1 from rest_stints r where (r.currency_code=awb_events.code or (r.currency_code is null and r.user_id=awb_events.owner_id))
+        and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+        and (r.ended_at is null or r.ended_at>datetime('now')))`)) {
       await q("update awb_events set reminded=1 where id=?", [ev.id]);
       await dm(ev.owner_id, { content: `ขอเรียนแจ้งว่าข้อเสนอเหตุการณ์ "${ev.title}" ของสกุลเงิน **${ev.code}** จะสิ้นสุดระยะเวลาตอบรับภายใน 8 ชั่วโมง หากไม่ตอบรับ เหตุการณ์จะไม่มีผลใดๆ` });
     }
@@ -557,6 +570,8 @@ export async function onButton(i, act, id) {
   await i.deferUpdate();
   const [ev] = await q("select *, (expires_at < datetime('now')) as late from awb_events where id=?", [id]);
   if (!ev) return i.followUp({ content: "ไม่พบเหตุการณ์ที่ระบุ", ...eph() });
+  if (await isCurrencyFrozen(ev.code))
+    return i.followUp({ content: `สกุลเงิน ${ev.code} ถูกแช่แข็งอยู่ คำขอเหตุการณ์จะยังไม่ถูกดำเนินการระหว่างพัก`, ...eph() });
   if (i.user.id !== ev.owner_id) return i.followUp({ content: "เหตุการณ์นี้ไม่ใช่ของท่าน", ...eph() });
   if (ev.status !== "pending") return i.followUp({ content: `เหตุการณ์นี้${STATUS[ev.status] || "ได้รับการดำเนินการแล้ว"}`, ...eph() });
   const old = i.message.embeds.map(e => EmbedBuilder.from(e));

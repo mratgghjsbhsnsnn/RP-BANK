@@ -5,7 +5,7 @@
 //  - ผลต่อค่าเงินเป็นแบบ "อาจจะ": มีโอกาสที่นักลงทุนตอบรับเต็มที่ (+1.5% ถึง +7% ตามคะแนน) มิฉะนั้นตอบรับน้อย (+0.3% ถึง +0.8%)
 //  - ส่งเป็นข้อเสนอให้เจ้าของสกุลเงินกดยอมรับเอง (หลักการเดียวกับเหตุการณ์ทั้งหมด) แล้วค่าเงินทยอยปรับเป็นเฟส
 //  - ทุก 6-8 วัน ครั้งละ 1-2 ประเทศ · ผู้ดูแลสั่งทบทวนทันทีได้ด้วย /worldbank review
-import { idleDaysFor as restIdleDays } from "./rest.js";
+import { idleDaysFor as restIdleDays, restingNow, frozenCodesNow } from "./rest.js";
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } from "discord.js";
 import { q, getMeta, setMeta, COL, foot, fmt, sgn, clamp, ADMIN, hasAdmin } from "./lib.js";
 import * as events from "./events.js";
@@ -40,8 +40,9 @@ export async function fundamentals(c) {
 
 async function eligible() {
   const cs = await q(`select code,name,country,rate,owner_id,created_at from currencies where coalesce(kind,'rp')='rp' and owner_id is not null and locked=0 and rate>0 and created_at<=datetime('now','-7 day')`);
-  const out = [];
+  const out = [], resting = await restingNow(), frozen = await frozenCodesNow();
   for (const c of cs) {
+    if (resting.has(c.owner_id) || frozen.has(String(c.code).toUpperCase())) continue;
     const [rec] = await q(`select 1 as x from wb_log where code=? and created_at>=datetime('now','-${COOLDOWN_DAYS} day') limit 1`, [c.code]);
     const [pd] = await q("select 1 as x from awb_events where code=? and status='pending' limit 1", [c.code]);
     if (rec || pd) continue;

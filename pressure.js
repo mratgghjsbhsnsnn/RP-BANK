@@ -11,7 +11,7 @@
 //   5) การทบทวนแรงกดดันวิกฤตสะสม: เมื่อแรงกดดันถึงเพดานและไม่มีการแก้ไขหลายรอบ ระบบเรียกคณะวิเคราะห์เพื่อประเมินการปรับฐาน
 //      กลไกนี้แยกจาก Currency Bubble Burst ที่ตรวจการแข็งค่าต่อเนื่อง และผลต่อรอบต้องอยู่ในเพดานมาตรฐาน
 //   6) ข่าวดีของประเทศที่ยังมีแรงกดดันสูงถูกลดน้ำหนัก (ตลาดไม่เชื่อมั่นเต็มที่ระหว่างวิกฤตยังไม่คลี่คลาย)
-import { idleDaysFor as restIdleDays, restingNow } from "./rest.js";
+import { idleDaysFor as restIdleDays, restingNow, frozenCodesNow, isCurrencyFrozen } from "./rest.js";
 import * as crisis from "./bubble-crisis.js";
 import { CRISIS_TAIL } from "./bubble-crisis.js";
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } from "discord.js";
@@ -83,17 +83,24 @@ export async function assess(run, issues, activeCodes) {
   const out = { created: 0, relieved: 0, units: 0 };
   try {
     const map = await activeMap();
-    const involved = new Set([...activeCodes, ...issues.flatMap(s => (s.affected || []).map(U))]);
-    const existing = [...map].filter(([c]) => involved.has(c)).flatMap(([, e]) => e.rows.map(p => ({ pressure_id: p.id, code: p.code, cause: p.headline, units: r2(p.units), units0: r2(p.units0), drag_pct: p.drag_pct })));
-    const cands = issues.filter(s => ["done", "in_progress"].includes(s.realization) && s.direction !== "positive").length;
-    const wantRelief = existing.some(p => activeCodes.has(p.code));
+    const frozen = await frozenCodesNow();
+    const activeLive = new Set([...activeCodes].map(U).filter(code => !frozen.has(code)));
+    const liveIssues = issues.map(s => ({ ...s,
+      affected: (s.affected || []).filter(code => !frozen.has(U(code))),
+      related: (s.related || []).filter(code => !frozen.has(U(code))),
+    }));
+    const involved = new Set([...activeLive, ...liveIssues.flatMap(s => [...(s.affected || []), ...(s.related || [])].map(U))]);
+    const existing = [...map].filter(([c]) => involved.has(c) && !frozen.has(c)).flatMap(([, e]) => e.rows.map(p => ({ pressure_id: p.id, code: p.code, cause: p.headline, units: r2(p.units), units0: r2(p.units0), drag_pct: p.drag_pct })));
+    const cands = liveIssues.filter(s => ["done", "in_progress"].includes(s.realization) && s.direction !== "positive").length;
+    const wantRelief = existing.some(p => activeLive.has(p.code));
     if (!cands && !wantRelief) return out;                                                // ไม่มีอะไรให้ประเมิน ไม่เรียก AI
-    const slim = issues.map(({ src_msgs, panel, ...r }) => ({ i: r.i, headline: r.headline, kind: r.kind, direction: r.direction, realization: r.realization, evidence: r.evidence, affected: r.affected, src: r.src, by: r.by, detail: String(r.detail || "").slice(0, 200) }));
-    const o = await askGemini(promptPressure(slim, existing, [...activeCodes]), true, { deep: true });
-    const byI = new Map(issues.map(s => [Number(s.i), s]));
+    const slim = liveIssues.map(({ src_msgs, panel, ...r }) => ({ i: r.i, headline: r.headline, kind: r.kind, direction: r.direction, realization: r.realization, evidence: r.evidence, affected: r.affected, src: r.src, by: r.by, detail: String(r.detail || "").slice(0, 200) }));
+    const o = await askGemini(promptPressure(slim, existing, [...activeLive]), true, { deep: true });
+    const byI = new Map(liveIssues.map(s => [Number(s.i), s]));
     // สร้างใหม่
     for (const n of Array.isArray(o.new) ? o.new : []) {
       const s = byI.get(Number(n.issue)), code = U(n.code);
+      if (frozen.has(code)) continue;
       if (!s || !["done", "in_progress"].includes(s.realization) || !LINGER_KINDS.has(s.kind) || s.direction === "positive") continue;
       if (!(s.affected || []).map(U).includes(code)) continue;                           // ต้องเป็นผลโดยตรงต่อประเทศนั้น
       const [c] = await q("select code,owner_id from currencies where code=? and coalesce(kind,'rp')='rp' and owner_id is not null and locked=0 and rate>0", [code]); if (!c) continue;
@@ -112,7 +119,7 @@ export async function assess(run, issues, activeCodes) {
     const reliefBy = new Map();
     for (const r of Array.isArray(o.relief) ? o.relief : []) {
       const [p] = await q("select * from pressures where id=? and status='active'", [Number(r.pressure_id)]); if (!p) continue;
-      if (!activeCodes.has(p.code)) continue;                                            // ไม่ได้สวมบทบาท ไม่ลด
+      if (frozen.has(p.code) || !activeLive.has(p.code)) continue;                                            // ไม่ได้สวมบทบาท ไม่ลด
       const s = byI.get(Number(r.issue)); if (!s) continue;
       const rz = s.realization in REAL_MULT ? s.realization : "announced";
       if (!(s.affected || []).map(U).includes(p.code) && !(s.related || []).map(U).includes(p.code)) continue;
@@ -134,7 +141,9 @@ export async function assess(run, issues, activeCodes) {
 export async function endRound(run, reliefCodes = new Set()) {
   try {
     const map = await activeMap();
+    const frozen = await frozenCodesNow();
     for (const code of map.keys()) {
+      if (frozen.has(code)) continue;
       if (reliefCodes.has(code)) await q("insert into pressure_state (code,idle_rounds) values (?,0) on conflict(code) do update set idle_rounds=0", [code]);
       else await q("insert into pressure_state (code,idle_rounds) values (?,1) on conflict(code) do update set idle_rounds=idle_rounds+1", [code]);
     }
@@ -178,13 +187,14 @@ export async function reviewBubbles(run) {
       const [st] = await q("select * from pressure_state where code=?", [code]);
       if (!st || st.idle_rounds < PCFG.BUBBLE_IDLE || run.id < (st.next_review_run || 0)) continue;
       const [c] = await q("select code,name,country,rate,owner_id from currencies where code=? and locked=0 and rate>0", [code]); if (!c) continue;
-      if ((await restingNow()).has(c.owner_id)) continue;                // กำลังพักโรล: ไม่ทบทวนฟองสบู่ (แรงกดดันที่สะสมยังอยู่)
+      if ((await restingNow()).has(c.owner_id) || await isCurrencyFrozen(code)) continue; // แช่แข็งทั้งแรงกดดันและการทบทวนฟองสบู่
       if (await crisis.isActive(code)) continue;                       // กำลังอยู่ในวิกฤตฟองสบู่ ไม่ทบทวนซ้ำ
       const [old] = await q("select rate from rate_history where code=? and created_at<=datetime('now','-30 day') order by id desc limit 1", [code]);
       const [la] = await q("select last_active from drift_state where code=?", [code]);
       const idleDays = la?.last_active ? Math.floor(await restIdleDays(c.owner_id, la.last_active)) : 0;
       await sleep(7000);
       let o; try { o = await askGemini(promptBubble(c, e.rows, { U: e.U, idle: st.idle_rounds, vs30: old?.rate > 0 ? (c.rate / old.rate - 1) * 100 : null, idleDays }), true, { deep: true }); } catch (err) { console.error("bubble review:", err.message); continue; }
+      if (await isCurrencyFrozen(code)) continue;
       const conf = Number(o.confidence) || 0, sev = clamp(Number(o.severity_pct) || 0, -6, -3);
       if (o.burst === true && conf >= 0.7 && String(o.reason || "").length >= 120) {
         res.set(code, { code, change_pct: sev, severity: "major", confidence: 1, _bypass: true,

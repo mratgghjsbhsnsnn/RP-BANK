@@ -10,7 +10,7 @@
 import { q, sq, E, clamp, getMeta, setMeta, today, sgn, liteMode, REGION } from "./lib.js";
 import * as feed from "./feed.js";
 import { inactivityStepPct, decayTarget } from "./inactivity-decay.js";
-import { stintMap, idleDaysAdjusted } from "./rest.js";
+import { stintMap, idleDaysAdjusted, restingNow, frozenCodesNow } from "./rest.js";
 import { taperStepPct } from "./fx-taper.js";
 export { inactivityStepPct, decayTarget } from "./inactivity-decay.js";
 
@@ -89,9 +89,12 @@ export async function tick() {
     if (liteMode() && gs.ticks % 2 === 1 && gs.ticks % Math.max(1, Math.round(60 / DRIFT_MIN)) !== 0) { await setMeta("mkt_state", JSON.stringify(gs)); return 0; }   // โควตา D1 ใกล้หมด: ข้ามความผันผวนรอบคี่ (ยังเดินสถานะตลาดโลกต่อ)
     const hourly = gs.ticks % Math.max(1, Math.round(60 / DRIFT_MIN)) === 0;
     // รอบปกติอ่านเฉพาะตารางสกุลเงินกับ drift_state (เบามาก) · การค้นหาความเคลื่อนไหวล่าสุด (สแกนข้อความ/ผลวิเคราะห์) ทำเพียงชั่วโมงละครั้งเพื่อประหยัดโควตาอ่านของ D1
-    const cs = await q(`select c.code,c.owner_id,c.rate,c.created_at, d.offset as off, d.decay as dec, d.last_active as last_active
+    const restingOwners = await restingNow();
+    const frozenCodes = await frozenCodesNow();
+    const cs = (await q(`select c.code,c.owner_id,c.rate,c.created_at, d.offset as off, d.decay as dec, d.last_active as last_active
       from currencies c left join drift_state d on d.code=c.code
-      where coalesce(c.kind,'rp')='rp' and c.locked=0 and c.rate>0 and c.code!='USD'`);
+      where coalesce(c.kind,'rp')='rp' and c.locked=0 and c.rate>0 and c.code!='USD'`))
+      .filter(c => !restingOwners.has(c.owner_id) && !frozenCodes.has(String(c.code).toUpperCase()));
     const actMap = new Map();
     if (hourly || cs.some(c => !c.last_active)) {
       // อ่านเฉพาะสิ่งที่เกิดหลังเวลาเคลื่อนไหวล่าสุดที่บันทึกไว้ (last_active เก็บถาวรอยู่แล้ว) และข้อความใหม่เฉพาะช่วงตั้งแต่รอบที่แล้ว
@@ -108,7 +111,10 @@ export async function tick() {
         (select max(p.decided_at) from coop_proposals p where p.status='accepted' and (p.proposer_code=c.code or p.target_code=c.code) and p.decided_at > coalesce(d.last_active,'2000-01-01')) as coop_at,
         (select max(r.started_at) from analysis_log l join analysis_runs r on r.id=l.run_id where l.code=c.code and l.run_id>coalesce((select max(id) from analysis_runs where started_at <= coalesce(d.last_active,'2000-01-01')),0) and l.change_pct!=0 and l.factors like '%"direct":true%') as an_at
         from currencies c left join drift_state d on d.code=c.code
-        where coalesce(c.kind,'rp')='rp' and c.locked=0 and c.rate>0 and c.code!='USD'`)) {
+        where coalesce(c.kind,'rp')='rp' and c.locked=0 and c.rate>0 and c.code!='USD'
+          and not exists (select 1 from rest_stints x where (x.currency_code=c.code or (x.currency_code is null and x.user_id=c.owner_id))
+            and x.started_at<=datetime('now') and x.ends_at>datetime('now')
+            and (x.ended_at is null or x.ended_at>datetime('now')))`)) {
         const own = cs.find(c => c.code === r.code)?.owner_id;
         const ids = [own, ...(reps.get(r.code) || [])].filter(Boolean);
         const msg = ids.map(id => lastMsg.get(id)).filter(Boolean).sort().pop() || null;

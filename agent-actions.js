@@ -8,6 +8,7 @@ import { TYPE_KEYS, normalizeTerms, describeTerms, TYPES, DURATION_TH } from "./
 import * as coop from "./coop.js";
 import * as commerce from "./commerce.js";
 import { prepareCall } from "./agent-policy.js";
+import { isCurrencyFrozen } from "./rest.js";
 
 // ตัวรันคำสั่งของบอทแทนผู้ใช้ (ตั้งค่าจาก index.js) · catalog ใช้ตรวจซ้ำตอนอนุมัติ
 let commandRunner = null;
@@ -23,6 +24,24 @@ const clean = (value, max = 1800) => String(value ?? "")
 const json = value => JSON.stringify(value);
 const safeParse = value => { try { return JSON.parse(value || "{}"); } catch { return {}; } };
 const money = value => `$${Number(value || 0).toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+
+function relatedCurrencyCodes(actionType, payload) {
+  switch (actionType) {
+    case "cooperation_offer":
+    case "accept_cooperation": return [payload?.proposer_code, payload?.target_code];
+    case "trade_offer":
+    case "sign_trade":
+    case "execute_trade": return [payload?.buyer_code, payload?.seller_code];
+    default: return [];
+  }
+}
+
+async function frozenActionCurrency(actionType, payload) {
+  for (const code of [...new Set(relatedCurrencyCodes(actionType, payload).filter(Boolean).map(x => String(x).toUpperCase()))]) {
+    if (await isCurrencyFrozen(code)) return code;
+  }
+  return null;
+}
 
 async function fetchGuildMember(guildId, userId) {
   const guild = await ctx.bot.guilds.fetch(String(guildId)).catch(() => null);
@@ -219,6 +238,8 @@ export async function requestAgentAction({ name, args = {}, guildId, channelId, 
     }
     default: return { ok: false, error: "เครื่องมือ action นี้ไม่ได้รับอนุญาต" };
   }
+  const frozenCode = await frozenActionCurrency(actionType, payload);
+  if (frozenCode) return { ok: false, error: `สกุลเงิน ${frozenCode} ถูกแช่แข็งอยู่ จึงสร้างหรือดำเนินการข้อเสนอที่เกี่ยวข้องไม่ได้จนกว่าจะสิ้นสุดการพัก` };
   return createRequest({ guildId, userId, actionType, payload });
 }
 
@@ -242,6 +263,8 @@ export async function getApprovalCard(id, guildId, userId) {
 
 async function executeApproved(row, payload, interaction = null) {
   const uid = String(row.requester_id);
+  const frozenCode = await frozenActionCurrency(row.action_type, payload);
+  if (frozenCode) return { ok: false, message: `สกุลเงิน ${frozenCode} ถูกแช่แข็งอยู่ คำขอที่ค้างไว้จึงดำเนินการไม่ได้จนกว่าจะสิ้นสุดการพัก` };
   switch (row.action_type) {
     case "run_command": {
       if (!commandRunner || !interaction) return { ok: false, message: "ระบบรันคำสั่งยังไม่พร้อมใช้งาน" };

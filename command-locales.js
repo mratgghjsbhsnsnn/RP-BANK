@@ -363,6 +363,7 @@ export const THAI_COMMAND_NAMES = Object.freeze({
 export const THAI_CONTEXTUAL_NAMES = Object.freeze({
   "rest": "พักโรล",
   "rest/start": "เริ่มพัก",
+  "rest/start/months": "เดือน",
   "agent/mode": "โหมด",
   "agent/notes": "บันทึก",
   "agent/mode/level": "ระดับ",
@@ -371,7 +372,6 @@ export const THAI_CONTEXTUAL_NAMES = Object.freeze({
   "rest/list": "ผู้ที่พักอยู่",
   "rest/status": "สถานะพัก",
   "rest/revoke": "ยุติการพัก",
-  "rest/settings/quota_days": "โควต้าวัน",
   "rest/settings/enabled": "เปิดใช้งาน",
   "rate": "ดูค่าเงิน",
   "analyze": "วิเคราะห์ทันที",
@@ -488,6 +488,7 @@ export const ENGLISH_COMMAND_NAMES = Object.freeze({
 const ENGLISH_CONTEXTUAL_NAMES = Object.freeze({
   "rest": "rest",
   "rest/start": "start",
+  "rest/start/months": "months",
   "rest/end": "return",
   "rest/revoke": "revoke",
   "บัญชี": "account-admin",

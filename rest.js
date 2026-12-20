@@ -1,18 +1,11 @@
-// ระบบพักโรลชั่วคราว: สำหรับเจ้าของสกุลเงินที่ไม่มีเวลาหรืออยากพัก มีโควต้าวันพักต่อเดือน
-// ระหว่างพัก:
-//   - นาฬิกา "วันที่เงียบ" หยุดเดิน ค่าเงินจึงไม่อ่อนตัวจากการไม่โรลเพิ่ม (drift.js)
-//   - ไม่ถูกเปิดสงครามค่าเงินใส่ และไม่เปิดสงครามเองได้ (attack.js)
-//   - ไม่ถูกจัดเข้าเหตุการณ์สุ่ม/ฟองสบู่ และไม่ถูกทบทวนฟองสบู่ (events.js, pressure.js)
-//   - คะแนนความคืบหน้าของธนาคารโลกไม่ถูกหักเพราะเงียบ (worldbank.js)
-// ตลาดโลกยังทำให้ค่าเงินผันผวนตามปกติ การพักไม่ได้ทำให้ค่าเงินคงที่
-import { SlashCommandBuilder, EmbedBuilder } from "discord.js";
-import { q, getMeta, setMeta, hasAdmin, sqlTime, TZN, COL, foot } from "./lib.js";
+// ระบบพักสกุลเงินแบบแช่แข็งจริง: พักเฉพาะสกุลเงิน RP ของเจ้าของ
+// ข้อมูลช่วงพักเดิมใน rest_stints ใช้ต่อได้โดยตรง ไม่ต้องเริ่มพักใหม่หลังอัปเดต
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, EmbedBuilder } from "discord.js";
+import { q, qBatch, getMeta, setMeta, hasAdmin, sqlTime, TZN, COL, foot, dm, sq } from "./lib.js";
 import { RULES } from "./rules.js";
 
 export const DAY = 86400e3;
 const CFG = RULES.rest;
-
-// ---------- ตัวช่วยล้วน (ทดสอบได้) ----------
 const parseSql = s => Date.parse(String(s).replace(" ", "T") + "Z");
 
 /** ส่วนต่างของเวลาท้องถิ่นกับ UTC ณ เวลานั้น (มิลลิวินาที) */
@@ -24,61 +17,85 @@ export function tzOffsetMs(ms, tz = "Asia/Bangkok") {
   return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(ms / 1000) * 1000;
 }
 
-/** ช่วงเวลา [start, end) ของเดือนที่ ms อยู่ ตามเขตเวลา */
-export function monthBounds(ms, tz = "Asia/Bangkok") {
-  const off = tzOffsetMs(ms, tz), d = new Date(ms + off);
-  const y = d.getUTCFullYear(), m = d.getUTCMonth();
+/** ช่วงเวลา [start, end) ของปีปฏิทินตามเขตเวลา */
+export function yearBounds(ms, tz = "Asia/Bangkok") {
+  const off = tzOffsetMs(ms, tz), d = new Date(ms + off), y = d.getUTCFullYear();
   const at = local => local - tzOffsetMs(local - off, tz);
-  return { start: at(Date.UTC(y, m, 1)), end: at(Date.UTC(y, m + 1, 1)) };
+  return { start: at(Date.UTC(y, 0, 1)), end: at(Date.UTC(y + 1, 0, 1)), year: y };
+}
+
+/** เพิ่มเดือนปฏิทินโดยรักษาเวลาในเขตเวลา และปรับวันปลายเดือนไม่ให้ล้น */
+export function addCalendarMonths(ms, count, tz = "Asia/Bangkok") {
+  if (!Number.isFinite(ms) || !Number.isInteger(count)) throw new TypeError("เวลาหรือจำนวนเดือนไม่ถูกต้อง");
+  const off = tzOffsetMs(ms, tz), d = new Date(ms + off);
+  const monthIndex = d.getUTCFullYear() * 12 + d.getUTCMonth() + count;
+  const year = Math.floor(monthIndex / 12), month = ((monthIndex % 12) + 12) % 12;
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  const day = Math.min(d.getUTCDate(), lastDay);
+  const local = Date.UTC(year, month, day, d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds());
+  return local - tzOffsetMs(local - off, tz);
 }
 
 export const overlapMs = (a0, a1, b0, b1) => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
 
-/** แถวฐานข้อมูล -> ช่วงพัก {from,to}: ถ้าจบก่อนกำหนดใช้เวลาที่จบจริง (วันที่ไม่ได้ใช้คืนโควต้า) */
+/** แถวฐานข้อมูล -> ช่วงพัก {from,to}; ถ้ากลับก่อนกำหนดให้นับถึงเวลาที่กลับจริง */
 export function toStint(row) {
   const from = parseSql(row.started_at);
-  const to = row.ended_at ? Math.min(parseSql(row.ended_at), parseSql(row.ends_at)) : parseSql(row.ends_at);
+  const scheduledTo = parseSql(row.ends_at);
+  const ended = row.ended_at ? parseSql(row.ended_at) : scheduledTo;
+  const to = Math.min(ended, scheduledTo);
   return { from, to: Math.max(from, to) };
 }
 
 export const restedMs = (stints, from, to) => (stints || []).reduce((sum, s) => sum + overlapMs(s.from, s.to, from, to), 0);
-
-/** วันที่เงียบจริง: ตัดช่วงที่พักอยู่ออก */
 export const idleDaysAdjusted = (lastActiveMs, nowMs, stints) =>
   Math.max(0, (nowMs - lastActiveMs - restedMs(stints, lastActiveMs, nowMs)) / DAY);
-
 export const isRestingAt = (stints, nowMs) => (stints || []).some(s => s.from <= nowMs && nowMs < s.to);
 
-/** โควต้าที่ใช้ไปและคงเหลือของเดือนปัจจุบัน (นับช่วงที่จองไว้ทั้งก้อน) */
-export function quotaState(stints, nowMs, quotaDays = CFG.quotaDays, tz = TZN) {
-  const b = monthBounds(nowMs, tz), used = restedMs(stints, b.start, b.end);
-  return { ...b, usedMs: used, usedDays: used / DAY, remainingDays: Math.max(0, quotaDays - used / DAY), quotaDays,
-    stintsThisMonth: (stints || []).filter(s => s.from >= b.start && s.from < b.end).length };
+/** โควต้าสะสมในปีปฏิทิน: 7 เดือนต่อปี คิดสัดส่วนจากความยาวปีจริง */
+export function quotaState(stints, nowMs, quotaMonths = CFG.quotaMonths, tz = TZN) {
+  const b = yearBounds(nowMs, tz), monthMs = (b.end - b.start) / 12;
+  const quotaMs = monthMs * quotaMonths, usedMs = restedMs(stints, b.start, b.end);
+  const usedMonths = usedMs / monthMs, remainingMonths = Math.max(0, (quotaMs - usedMs) / monthMs);
+  return { ...b, monthMs, quotaMs, usedMs, usedMonths, remainingMonths, quotaMonths,
+    remainingMs: Math.max(0, quotaMs - usedMs) };
 }
 
-/** ตรวจว่าเริ่มพัก `days` วันตั้งแต่ตอนนี้ได้ไหม */
-export function planStint(stints, nowMs, days, { quotaDays = CFG.quotaDays, maxStintDays = CFG.maxStintDays, maxStintsPerMonth = CFG.maxStintsPerMonth } = {}, tz = TZN) {
-  if (!Number.isInteger(days) || days < 1) return { ok: false, why: "จำนวนวันต้องเป็นจำนวนเต็มตั้งแต่ 1 วันขึ้นไป" };
-  if (days > maxStintDays) return { ok: false, why: `พักได้ครั้งละไม่เกิน ${maxStintDays} วัน` };
-  if (isRestingAt(stints, nowMs)) return { ok: false, why: "ท่านอยู่ในช่วงพักอยู่แล้ว ใช้ /rest end ก่อนหากต้องการเริ่มใหม่" };
-  const now = quotaState(stints, nowMs, quotaDays, tz);
-  if (now.stintsThisMonth >= maxStintsPerMonth) return { ok: false, why: `เดือนนี้เริ่มพักไปแล้ว ${now.stintsThisMonth} ครั้ง (สูงสุด ${maxStintsPerMonth} ครั้งต่อเดือน)` };
-  const from = nowMs, to = nowMs + days * DAY;
-  for (let b = monthBounds(from, tz); b.start < to; b = monthBounds(b.end, tz)) {
-    const add = overlapMs(from, to, b.start, b.end), used = restedMs(stints, b.start, b.end);
-    if (used + add > quotaDays * DAY + 1) {
-      const left = Math.max(0, (quotaDays * DAY - used) / DAY);
-      return { ok: false, why: `โควต้าพักของเดือนนี้เหลือ ${left.toFixed(1)} วัน (โควต้า ${quotaDays} วันต่อเดือน) ลองลดจำนวนวัน หรือรอเดือนหน้า` };
+/** ตรวจเริ่มพัก N เดือนปฏิทิน โดยนับการใช้งานแยกตามปีที่ช่วงพักทับอยู่ */
+export function planStint(stints, nowMs, months, { quotaMonths = CFG.quotaMonths, maxStintMonths = CFG.maxStintMonths } = {}, tz = TZN) {
+  if (!Number.isInteger(months) || months < 1) return { ok: false, why: "ระยะเวลาพักต้องเป็นจำนวนเต็มตั้งแต่ 1 เดือนขึ้นไป" };
+  if (months > maxStintMonths) return { ok: false, why: `พักได้ครั้งละไม่เกิน ${maxStintMonths} เดือน` };
+  if (isRestingAt(stints, nowMs)) return { ok: false, why: "ท่านกำลังพักสกุลเงินนี้อยู่แล้ว" };
+  const from = nowMs, to = addCalendarMonths(from, months, tz);
+  for (let b = yearBounds(from, tz); b.start < to; b = yearBounds(b.end, tz)) {
+    const monthMs = (b.end - b.start) / 12, limit = monthMs * quotaMonths;
+    const used = restedMs(stints, b.start, b.end), add = overlapMs(from, to, b.start, b.end);
+    if (used + add > limit + 1) {
+      const left = Math.max(0, (limit - used) / monthMs);
+      return { ok: false, why: `โควต้าพักปี ${b.year} เหลือ ${left.toFixed(1)} เดือน (กำหนด ${quotaMonths} เดือนต่อปี) ลดระยะเวลาพักหรือใช้โควต้าปีถัดไปก่อน` };
     }
   }
   return { ok: true, from, to };
 }
 
+/** ตรวจโควต้าส่วนที่จะต่อเพิ่มจากวันสิ้นสุดเดิมไปถึงเพดาน 3 เดือน */
+export function planExtension(stints, oldEndMs, newEndMs, { quotaMonths = CFG.quotaMonths } = {}, tz = TZN) {
+  if (!(newEndMs > oldEndMs)) return { ok: false, why: "ช่วงพักนี้ครบกำหนดสูงสุด 3 เดือนแล้ว" };
+  for (let b = yearBounds(oldEndMs, tz); b.start < newEndMs; b = yearBounds(b.end, tz)) {
+    const monthMs = (b.end - b.start) / 12, limit = monthMs * quotaMonths;
+    const used = restedMs(stints, b.start, b.end), add = overlapMs(oldEndMs, newEndMs, b.start, b.end);
+    if (used + add > limit + 1) {
+      const left = Math.max(0, (limit - used) / monthMs);
+      return { ok: false, why: `โควต้าปี ${b.year} ไม่พอสำหรับการขยายให้ครบ 3 เดือน (เหลือ ${left.toFixed(1)} เดือน) วันสิ้นสุดเดิมจะไม่เปลี่ยน` };
+    }
+  }
+  return { ok: true };
+}
+
 // ---------- ฐานข้อมูล ----------
-const quotaDaysNow = async () => Math.max(1, Math.min(31, Number(await getMeta("rest_quota_days")) || CFG.quotaDays));
 const enabledNow = async () => (await getMeta("rest_on")) !== "0";
 
-/** ช่วงพักของทุกคน: Map(userId -> stints) ตารางเล็ก อ่านครั้งเดียวต่อรอบ */
+/** ช่วงพักของทุกคน: Map(userId -> stints) — รวมข้อมูลเก่าเพื่อคำนวณวันที่เงียบ */
 export async function stintMap() {
   const out = new Map();
   for (const r of await q("select user_id,started_at,ends_at,ended_at from rest_stints")) {
@@ -89,16 +106,36 @@ export async function stintMap() {
 }
 const stintsOf = async userId => (await q("select user_id,started_at,ends_at,ended_at from rest_stints where user_id=?", [userId])).map(toStint);
 
-/** เจ้าของที่กำลังพักอยู่ตอนนี้ */
+/** เจ้าของที่กำลังพักอยู่ตอนนี้ — ไม่ขึ้นกับ rest_on เพื่อให้ช่วงพักเก่าต่อเนื่อง */
 export async function restingNow(nowMs = Date.now()) {
   try {
     const now = sqlTime(nowMs);
     const rows = await q("select distinct user_id from rest_stints where started_at<=? and ends_at>? and (ended_at is null or ended_at>?)", [now, now, now]);
     return new Set(rows.map(r => r.user_id));
-  } catch { return new Set(); }
+  } catch (e) { console.error("rest.restingNow:", e.message); return new Set(); }
 }
 
-/** วันที่เงียบจริงของเจ้าของสกุลเงิน (หลังตัดช่วงพัก) lastActive เป็นเวลา SQL (UTC) */
+/** รหัสสกุลเงิน RP ที่ต้องแช่แข็ง ณ เวลานี้ */
+export async function frozenCodesNow(nowMs = Date.now()) {
+  const now = sqlTime(nowMs);
+  const rows = await q(`select distinct coalesce(r.currency_code,c.code) as code from rest_stints r
+    left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+    where coalesce(r.currency_code,c.code) is not null and coalesce(r.currency_code,c.code)!='USD'
+      and r.started_at<=? and r.ends_at>? and (r.ended_at is null or r.ended_at>?)`, [now, now, now]);
+  return new Set(rows.map(r => String(r.code).toUpperCase()));
+}
+
+export async function isCurrencyFrozen(code, nowMs = Date.now()) {
+  const now = sqlTime(nowMs), key = String(code || "").trim().toUpperCase();
+  if (!key) return false;
+  const [row] = await q(`select 1 as frozen from rest_stints r
+    left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+    where upper(coalesce(r.currency_code,c.code))=? and coalesce(r.currency_code,c.code)!='USD'
+      and r.started_at<=? and r.ends_at>? and (r.ended_at is null or r.ended_at>?) limit 1`, [key, now, now, now]);
+  return !!row;
+}
+
+/** วันที่เงียบจริง: ตัดช่วงพักเดิมและปัจจุบันออก */
 export async function idleDaysFor(ownerId, lastActive, nowMs = Date.now()) {
   const last = parseSql(lastActive);
   if (!Number.isFinite(last)) return 0;
@@ -106,31 +143,148 @@ export async function idleDaysFor(ownerId, lastActive, nowMs = Date.now()) {
   return idleDaysAdjusted(last, nowMs, stints);
 }
 
-// ---------- คำสั่ง ----------
-export const commands = [
-  new SlashCommandBuilder().setName("rest").setDescription("พักโรลชั่วคราว: หยุดนับวันที่เงียบและไม่ถูกโจมตี มีโควต้าต่อเดือน")
-    .addSubcommand(s => s.setName("start").setDescription("เริ่มพักโรล")
-      .addIntegerOption(o => o.setName("days").setDescription(`จำนวนวันที่พัก (1-${CFG.maxStintDays})`).setRequired(true).setMinValue(1).setMaxValue(CFG.maxStintDays)))
-    .addSubcommand(s => s.setName("end").setDescription("กลับมาโรลก่อนกำหนด (วันที่ไม่ได้ใช้คืนโควต้า)"))
-    .addSubcommand(s => s.setName("status").setDescription("ดูสถานะและโควต้าพักของท่านเดือนนี้"))
-    .addSubcommand(s => s.setName("list").setDescription("ผู้ดูแลระบบ: ดูผู้ที่กำลังพักอยู่"))
-    .addSubcommand(s => s.setName("revoke").setDescription("ผู้ดูแลระบบ: ยุติการพักของผู้ใช้")
-      .addUserOption(o => o.setName("user").setDescription("ผู้ใช้").setRequired(true)))
-    .addSubcommand(s => s.setName("settings").setDescription("ผู้ดูแลระบบ: ตั้งค่าระบบพักโรล")
-      .addIntegerOption(o => o.setName("quota_days").setDescription("โควต้าวันพักต่อเดือน (1-31)").setMinValue(1).setMaxValue(31))
-      .addBooleanOption(o => o.setName("enabled").setDescription("เปิดหรือปิดระบบพักโรล"))),
-];
+/** เลื่อนกำหนดตอบรับ/แผนที่ผูกกับสกุลเงินออกไปเท่ากับเวลาที่ถูกแช่แข็ง */
+async function processResumption(row) {
+  const seconds = Math.max(0, Math.floor((parseSql(row.resumed_at) - parseSql(row.started_at)) / 1000));
+  if (!seconds) {
+    await q("update rest_resumptions set processed_at=datetime('now') where stint_id=? and processed_at is null", [row.stint_id]);
+    return;
+  }
+  const codes = (await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp'", [row.user_id])).map(x => x.code);
+  const inCodes = codes.length ? codes.map(sq).join(",") : "''";
+  const exists = `exists (select 1 from rest_resumptions z where z.stint_id=${Number(row.stint_id)} and z.processed_at='processing')`;
+  const addTime = `datetime(expires_at,'+${seconds} seconds')`;
+  const batch = [
+    `update rest_resumptions set processed_at='processing' where stint_id=${Number(row.stint_id)} and processed_at is null;`,
+  ];
+  if (codes.length) {
+    batch.push(
+      `update awb_events set expires_at=${addTime} where code in (${inCodes}) and status='pending' and expires_at is not null and ${exists};`,
+      `update coop_proposals set expires_at=${addTime} where (proposer_code in (${inCodes}) or target_code in (${inCodes})) and status='pending' and expires_at is not null and ${exists};`,
+      `update contracts set expires_at=${addTime} where code in (${inCodes}) and user_id=${sq(row.user_id)} and status='pending' and expires_at is not null and ${exists};`,
+      `update strategic_plans set expires_at=${addTime},updated_at=datetime('now') where (attacker_code in (${inCodes}) or target_code in (${inCodes})) and stage not in ('completed','failed','expired','cancelled') and expires_at is not null and ${exists};`,
+      `update strategic_shields set expires_at=${addTime} where code in (${inCodes}) and expires_at is not null and ${exists};`,
+    );
+  }
+  batch.push(`update rest_resumptions set processed_at=datetime('now') where stint_id=${Number(row.stint_id)} and processed_at='processing';`);
+  await qBatch(batch);
+}
+
+/** เรียกเมื่อเจ้าของกลับมาเอง หรือช่วงพักครบกำหนดตามเวลา */
+async function recordResumption(stintId, userId, startedAt, resumedAt) {
+  await q("insert or ignore into rest_resumptions (stint_id,user_id,started_at,resumed_at) values (?,?,?,?)",
+    [stintId, userId, startedAt, sqlTime(resumedAt)]);
+  const [row] = await q("select * from rest_resumptions where stint_id=? and processed_at is null", [stintId]);
+  if (row) await processResumption(row);
+}
+
+/** เคลียร์ผลของเวลาที่หยุดไว้เมื่อช่วงพักหมดอายุโดยอัตโนมัติ */
+export async function sweepExpiredStints(nowMs = Date.now()) {
+  const now = sqlTime(nowMs);
+  const expired = await q(`select r.id,r.user_id,r.started_at,r.ends_at from rest_stints r
+    where r.ended_at is null and r.ends_at<=?
+      and not exists (select 1 from rest_resumptions x where x.stint_id=r.id)`, [now]);
+  for (const r of expired) await q("insert or ignore into rest_resumptions (stint_id,user_id,started_at,resumed_at) values (?,?,?,?)",
+    [r.id, r.user_id, r.started_at, r.ends_at]);
+  // ทำเครื่องหมายเวลาจบจริง เพื่อให้ trigger นำเฟสที่ค้างในสถานะ applying กลับเข้า queue หลังพ้นช่วงพัก
+  if (expired.length) await q("update rest_stints set ended_at=ends_at where ended_at is null and ends_at<=?", [now]);
+  const pending = await q("select * from rest_resumptions where processed_at is null order by stint_id limit 100");
+  for (const r of pending) await processResumption(r);
+  return { expired: expired.length, resumed: pending.length };
+}
 
 const ts = ms => `<t:${Math.floor(ms / 1000)}:f>`, rel = ms => `<t:${Math.floor(ms / 1000)}:R>`;
 const card = (color, title, text) => ({ embeds: [new EmbedBuilder().setColor(color).setTitle(title).setDescription(text.slice(0, 4000)).setFooter(foot())] });
 const d1 = n => (Math.round(n * 10) / 10).toLocaleString("en-US", { maximumFractionDigits: 1 });
+const frozenText = "ระหว่างพัก สกุลเงินจะถูกแช่แข็งที่อัตรา ณ ขณะเริ่มพัก ไม่รับความผันผวนจากตลาดโลก ไม่เข้ารอบวิเคราะห์ ไม่รับผลจากเหตุการณ์หรือสงครามค่าเงิน และไม่มีเฟสหรือประวัติอัตราใหม่ จนกว่าจะสิ้นสุดการพัก";
+
+// ---------- แจ้งผู้ที่กำลังพักจากรุ่นเก่า ----------
+export async function sendUpgradeOffers() {
+  const now = sqlTime(Date.now()), cutoff = await getMeta("rest_upgrade_cutoff");
+  if (!cutoff) return { found: 0, sent: 0, failed: 0 };
+  const rows = await q(`select r.id,r.user_id,r.started_at,r.ends_at,coalesce(r.currency_code,c.code) as code,coalesce(r.frozen_rate,c.rate) as rate
+    from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
+    where r.started_at<? and r.started_at<=? and r.ends_at>? and (r.ended_at is null or r.ended_at>?)
+      and not exists (select 1 from rest_upgrade_offers o where o.stint_id=r.id)
+    order by r.id`, [cutoff, now, now, now]);
+  let sent = 0, failed = 0;
+  for (const r of rows) {
+    const claim = await q("insert or ignore into rest_upgrade_offers (user_id,stint_id,status) values (?,?, 'pending') returning id", [r.user_id, r.id]);
+    if (!claim.length) continue;
+    const rowId = claim[0].id;
+    const buttons = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`rest:extend:${rowId}`).setLabel("ขยายเวลาพักให้ครบ 3 เดือน").setStyle(ButtonStyle.Primary),
+      new ButtonBuilder().setCustomId(`rest:keep:${rowId}`).setLabel("คงวันสิ้นสุดเดิม").setStyle(ButtonStyle.Secondary),
+    );
+    const ok = await dm(r.user_id, {
+      embeds: [new EmbedBuilder().setColor(COL.blue).setTitle("อัปเดตระบบพักสกุลเงิน")
+        .setDescription(`ขณะนี้ท่านกำลังพัก${r.code ? `สกุลเงิน **${r.code}**` : "สกุลเงิน"} อยู่\n\nระบบใหม่อนุญาตให้พักได้สูงสุด **3 เดือนต่อครั้ง** และมีโควต้ารวม **7 เดือนต่อปี**\n\nต้องการขยายช่วงพักปัจจุบันให้ครบ 3 เดือนนับจากวันเริ่มพักเดิมหรือไม่?\nวันสิ้นสุดปัจจุบัน: ${ts(parseSql(r.ends_at))}\n\nหากไม่ตอบหรือไม่กดปุ่ม ระบบจะคงวันสิ้นสุดเดิมไว้ ไม่มีการเปลี่ยนแปลงอัตโนมัติ${r.rate > 0 ? `\nอัตราที่ถูกตรึงอยู่: **${Number(r.rate).toLocaleString("en-US")} USD**` : ""}`)
+        .setFooter(foot())], components: [buttons],
+    }, true).catch(e => { console.error("rest.upgrade DM:", r.user_id, e.message); return false; });
+    if (ok) sent++; else { failed++; await q("delete from rest_upgrade_offers where id=? and status='pending'", [rowId]).catch(() => {}); }
+  }
+  if (rows.length) console.log(`[rest] ส่งข้อเสนออัปเกรดช่วงพัก ${sent} ราย · ส่งไม่สำเร็จ ${failed} ราย`);
+  return { found: rows.length, sent, failed };
+}
+
+/** ปุ่มจาก DM อัปเกรด: ไม่มีการตอบรับ = คงวันเดิมไว้ */
+export async function onButton(i, act, arg) {
+  await i.deferUpdate();
+  const id = Number(arg);
+  if (!Number.isSafeInteger(id) || id < 1) return i.followUp({ content: "ไม่พบรายการคำขอขยายเวลาพัก", flags: 64 });
+  const [offer] = await q("select * from rest_upgrade_offers where id=?", [id]);
+  if (!offer) return i.followUp({ content: "ไม่พบรายการคำขอ หรือคำขอนี้ถูกดำเนินการแล้ว", flags: 64 });
+  if (String(offer.user_id) !== String(i.user.id)) return i.followUp({ content: "ปุ่มนี้เป็นของผู้ใช้คนอื่น", flags: 64 });
+  if (offer.status !== "pending") return i.followUp({ content: "คำขอนี้ได้รับการดำเนินการแล้ว", flags: 64 });
+
+  if (act === "keep") {
+    await q("update rest_upgrade_offers set status='kept',responded_at=datetime('now') where id=? and status='pending'", [id]);
+    return i.followUp({ content: "คงวันสิ้นสุดการพักเดิมไว้เรียบร้อยแล้ว", flags: 64 });
+  }
+  if (act !== "extend") return i.followUp({ content: "ไม่รู้จักการดำเนินการนี้", flags: 64 });
+
+  const now = Date.now(), [stint] = await q("select * from rest_stints where id=? and user_id=?", [offer.stint_id, i.user.id]);
+  if (!stint || parseSql(stint.started_at) > now || parseSql(stint.ends_at) <= now || (stint.ended_at && parseSql(stint.ended_at) <= now)) {
+    await q("update rest_upgrade_offers set status='expired',responded_at=datetime('now') where id=?", [id]);
+    return i.followUp({ content: "ช่วงพักนี้สิ้นสุดไปแล้ว จึงไม่สามารถขยายเวลาได้", flags: 64 });
+  }
+  const proposedEnd = addCalendarMonths(parseSql(stint.started_at), CFG.maxStintMonths, TZN);
+  const oldEnd = parseSql(stint.ends_at);
+  if (proposedEnd <= oldEnd) {
+    await q("update rest_upgrade_offers set status='kept',responded_at=datetime('now') where id=?", [id]);
+    return i.followUp({ content: "ช่วงพักนี้ครบเพดาน 3 เดือนอยู่แล้ว วันสิ้นสุดเดิมจึงไม่เปลี่ยน", flags: 64 });
+  }
+  const quota = planExtension(await stintsOf(i.user.id), oldEnd, proposedEnd, {}, TZN);
+  if (!quota.ok) {
+    await q("update rest_upgrade_offers set status='insufficient_quota',responded_at=datetime('now') where id=?", [id]);
+    return i.followUp({ content: `${quota.why}\nคงวันสิ้นสุดเดิมไว้ตามเดิม`, flags: 64 });
+  }
+  const updated = await q("update rest_stints set ends_at=? where id=? and user_id=? and ends_at=? and ended_at is null returning id",
+    [sqlTime(proposedEnd), stint.id, i.user.id, stint.ends_at]);
+  if (!updated.length) return i.followUp({ content: "ช่วงพักเปลี่ยนแปลงไปแล้ว ระบบจึงไม่ได้ต่อเวลา กรุณาตรวจ /rest status", flags: 64 });
+  await q("update rest_upgrade_offers set status='extended',responded_at=datetime('now') where id=? and status='pending'", [id]);
+  return i.followUp({ content: `ขยายเวลาพักเรียบร้อยแล้ว ค่าเงินยังถูกแช่แข็งต่อเนื่องถึง ${ts(proposedEnd)} (ครบ 3 เดือนนับจากวันเริ่มพัก)`, flags: 64 });
+}
+
+// ---------- คำสั่ง ----------
+export const commands = [
+  new SlashCommandBuilder().setName("rest").setDescription("พักและแช่แข็งสกุลเงินชั่วคราว · โควต้า 7 เดือนต่อปี")
+    .addSubcommand(s => s.setName("start").setDescription("เริ่มแช่แข็งสกุลเงินของท่าน")
+      .addIntegerOption(o => o.setName("months").setDescription(`จำนวนเดือนที่พัก (1-${CFG.maxStintMonths})`).setRequired(true).setMinValue(1).setMaxValue(CFG.maxStintMonths)))
+    .addSubcommand(s => s.setName("end").setDescription("ยุติการพักและกลับมาใช้งานสกุลเงิน"))
+    .addSubcommand(s => s.setName("status").setDescription("ดูสถานะการแช่แข็งและโควต้าพักประจำปี"))
+    .addSubcommand(s => s.setName("list").setDescription("ผู้ดูแลระบบ: ดูผู้ที่กำลังพักอยู่"))
+    .addSubcommand(s => s.setName("revoke").setDescription("ผู้ดูแลระบบ: ยุติการพักของผู้ใช้")
+      .addUserOption(o => o.setName("user").setDescription("ผู้ใช้").setRequired(true)))
+    .addSubcommand(s => s.setName("settings").setDescription("ผู้ดูแลระบบ: เปิดหรือปิดระบบพัก")
+      .addBooleanOption(o => o.setName("enabled").setDescription("เปิดหรือปิดระบบพักโรล"))),
+];
 
 const BENEFITS = [
-  "นับวันที่เงียบหยุดเดิน ค่าเงินไม่อ่อนตัวเพราะไม่โรลเพิ่ม",
-  "ไม่ถูกเปิดสงครามค่าเงินใส่ และไม่ถูกจัดเข้าเหตุการณ์สุ่มหรือการทบทวนฟองสบู่",
-  "คะแนนความคืบหน้าของธนาคารโลกไม่ถูกหักเพราะเงียบ",
+  "อัตราแลกเปลี่ยนจะหยุดนิ่ง ณ เวลาที่เริ่มพัก",
+  "ไม่ถูกวิเคราะห์ ไม่รับผลจากตลาดโลก เหตุการณ์ หรือสงครามค่าเงิน",
+  "เฟสการปรับค่าเงินและประวัติอัตราใหม่จะหยุดทำงานกับสกุลเงินนี้",
 ].map(x => `• ${x}`).join("\n");
-const LIMITS = "ตลาดโลกยังทำให้ค่าเงินผันผวนตามปกติ · ระหว่างพักเปิดสงครามค่าเงินเองไม่ได้ · ข้อเสนอที่ค้างอยู่ยังหมดอายุตามเวลาเดิม";
 
 export async function handle(i, say) {
   if (i.commandName !== "rest") return false;
@@ -139,54 +293,69 @@ export async function handle(i, say) {
   if (["list", "revoke", "settings"].includes(sub)) {
     if (!hasAdmin(i)) return say("คำสั่งนี้สำหรับผู้ดูแลระบบ");
     if (sub === "settings") {
-      const quota = i.options.getInteger("quota_days"), on = i.options.getBoolean("enabled");
-      if (quota !== null) await setMeta("rest_quota_days", String(quota));
+      const on = i.options.getBoolean("enabled");
       if (on !== null) await setMeta("rest_on", on ? "1" : "0");
-      return say(`ระบบพักโรล: ${(await enabledNow()) ? "เปิด" : "ปิด"} · โควต้า ${await quotaDaysNow()} วันต่อเดือน · ครั้งละไม่เกิน ${CFG.maxStintDays} วัน · ไม่เกิน ${CFG.maxStintsPerMonth} ครั้งต่อเดือน`);
+      return say(`ระบบพักสกุลเงิน: ${(await enabledNow()) ? "เปิด" : "ปิด"} · โควต้าปีละ ${CFG.quotaMonths} เดือน · ครั้งละไม่เกิน ${CFG.maxStintMonths} เดือน · ไม่มีคูลดาวน์`);
     }
     if (sub === "revoke") {
       const target = i.options.getUser("user");
-      const ended = await q("update rest_stints set ended_at=? where user_id=? and ended_at is null and ends_at>? returning id", [sqlTime(now), target.id, sqlTime(now)]);
-      return say(ended.length ? `ยุติการพักของ <@${target.id}> แล้ว` : "ผู้ใช้นี้ไม่ได้อยู่ในช่วงพัก");
+      const ended = await q("update rest_stints set ended_at=? where user_id=? and ended_at is null and started_at<=? and ends_at>? returning id,started_at", [sqlTime(now), target.id, sqlTime(now), sqlTime(now)]);
+      for (const row of ended) await recordResumption(row.id, target.id, row.started_at, now);
+      return say(ended.length ? `ยุติการพักของ <@${target.id}> แล้ว ค่าเงินจะกลับเข้าสู่ระบบตามปกติ` : "ผู้ใช้นี้ไม่ได้อยู่ในช่วงพัก");
     }
     const rows = await q("select user_id,started_at,ends_at from rest_stints where ended_at is null and started_at<=? and ends_at>? order by ends_at", [sqlTime(now), sqlTime(now)]);
-    if (!rows.length) return say("ตอนนี้ไม่มีใครกำลังพักโรล");
+    if (!rows.length) return say("ตอนนี้ไม่มีใครกำลังพักสกุลเงิน");
     const lines = [];
     for (const r of rows.slice(0, 40)) {
       const codes = (await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp'", [r.user_id])).map(c => c.code).join(", ");
       lines.push(`<@${r.user_id}> ${codes ? `(${codes}) ` : ""}จนถึง ${ts(parseSql(r.ends_at))}`);
     }
-    return say(card(COL.blue, `กำลังพักโรล (${rows.length})`, lines.join("\n")));
+    return say(card(COL.blue, `กำลังแช่แข็งสกุลเงิน (${rows.length})`, lines.join("\n")));
   }
 
-  if (!(await enabledNow())) return say("ระบบพักโรลปิดใช้งานอยู่ในขณะนี้");
-  const [own] = await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", [uid]);
-  if (!own) return say("ระบบพักโรลใช้ได้เฉพาะเจ้าของสกุลเงินประเทศ RP");
-  const quotaDays = await quotaDaysNow(), stints = await stintsOf(uid);
-  const quota = quotaState(stints, now, quotaDays);
+  const [own] = await q("select code,name,rate from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", [uid]);
+  const stints = await stintsOf(uid), quota = quotaState(stints, now);
 
   if (sub === "status") {
     const active = stints.find(s => s.from <= now && now < s.to);
-    const head = active ? `**กำลังพักอยู่** จนถึง ${ts(active.to)} (${rel(active.to)})` : "ตอนนี้ **ไม่ได้พัก**";
-    return say(card(active ? COL.blue : COL.gray, "สถานะพักโรล",
-      `${head}\n\nโควต้าเดือนนี้: ใช้ไป **${d1(quota.usedDays)}** จาก **${quotaDays}** วัน · เหลือ **${d1(quota.remainingDays)}** วัน\nเริ่มพักไปแล้ว ${quota.stintsThisMonth}/${CFG.maxStintsPerMonth} ครั้ง · โควต้ารีเซ็ตต้นเดือน ${rel(quota.end)}\n\n**ระหว่างพัก**\n${BENEFITS}\n\n${LIMITS}`));
+    const head = active ? `**กำลังแช่แข็งอยู่** จนถึง ${ts(active.to)} (${rel(active.to)})` : "ตอนนี้ **ไม่ได้พัก**";
+    const frozen = own ? `\nอัตราปัจจุบัน: **${Number(own.rate).toLocaleString("en-US")} USD**` : "";
+    return say(card(active ? COL.blue : COL.gray, "สถานะพักสกุลเงิน",
+      `${head}${frozen}\n\nโควต้าปี ${quota.year}: ใช้ไป **${d1(quota.usedMonths)}** จาก **${CFG.quotaMonths} เดือน** · เหลือ **${d1(quota.remainingMonths)} เดือน**\nโควต้าจะรีเซ็ตต้นปี ${quota.year + 1}\n\n**ระหว่างพัก**\n${BENEFITS}\n\nพักต่อได้ไม่เกิน ${CFG.maxStintMonths} เดือนต่อครั้ง และไม่มีคูลดาวน์`));
   }
 
   if (sub === "end") {
     const [row] = await q("select id,started_at from rest_stints where user_id=? and ended_at is null and started_at<=? and ends_at>? order by id desc limit 1", [uid, sqlTime(now), sqlTime(now)]);
     if (!row) return say("ท่านไม่ได้อยู่ในช่วงพัก");
-    // กดพักผิด: ยกเลิกภายใน 10 นาทีไม่นับเป็นครั้งที่ใช้ของเดือนนี้
-    if (now - parseSql(row.started_at) < 10 * 60e3) await q("delete from rest_stints where id=?", [row.id]);
-    else await q("update rest_stints set ended_at=? where id=?", [sqlTime(now), row.id]);
-    const after = quotaState(await stintsOf(uid), now, quotaDays);
-    return say(card(COL.up, "กลับมาโรลแล้ว", `ยินดีต้อนรับกลับ วันพักที่ไม่ได้ใช้คืนเข้าโควต้าแล้ว\nโควต้าเดือนนี้เหลือ **${d1(after.remainingDays)}** วัน`));
+    // คำสั่งเริ่มผิดพลาดภายใน 10 นาทีให้ยกเลิกช่วงพักนั้นเหมือนรุ่นเก่า
+    if (now - parseSql(row.started_at) < 10 * 60e3) {
+      await q("delete from rest_stints where id=?", [row.id]);
+      await recordResumption(row.id, uid, row.started_at, now);
+    } else {
+      await q("update rest_stints set ended_at=? where id=?", [sqlTime(now), row.id]);
+      await recordResumption(row.id, uid, row.started_at, now);
+    }
+    const after = quotaState(await stintsOf(uid), now);
+    return say(card(COL.up, "ยุติการแช่แข็งแล้ว", `สกุลเงินกลับเข้าสู่ระบบตามปกติ อัตราแลกเปลี่ยนจะเริ่มเปลี่ยนแปลงได้อีกครั้ง\nโควต้าปีนี้เหลือ **${d1(after.remainingMonths)} เดือน**`));
   }
 
-  const days = i.options.getInteger("days");
-  const plan = planStint(stints, now, days, { quotaDays }, TZN);
+  if (sub !== "start") return say("ไม่รู้จักคำสั่งย่อยของ /rest");
+  if (!(await enabledNow())) return say("ระบบพักสกุลเงินปิดใช้งานอยู่ในขณะนี้");
+  if (!own) return say("ระบบพักใช้ได้เฉพาะเจ้าของสกุลเงินประเทศ RP");
+  const months = i.options.getInteger("months");
+  const plan = planStint(stints, now, months, {}, TZN);
   if (!plan.ok) return say(plan.why);
-  await q("insert into rest_stints (user_id,started_at,ends_at) values (?,?,?)", [uid, sqlTime(plan.from), sqlTime(plan.to)]);
-  const after = quotaState([...stints, { from: plan.from, to: plan.to }], now, quotaDays);
-  return say(card(COL.blue, `เริ่มพักโรล ${days} วัน`,
-    `พักถึง ${ts(plan.to)} (${rel(plan.to)})\nโควต้าเดือนนี้เหลือ **${d1(after.remainingDays)}** วัน (ถ้ากลับมาก่อน วันที่ไม่ได้ใช้จะคืนให้)\n\n**ระหว่างพัก**\n${BENEFITS}\n\n${LIMITS}\n\nกลับมาโรลได้ทุกเมื่อด้วย /rest end`));
+  const [snapshot] = await q(`insert into rest_stints (user_id,started_at,ends_at,currency_code,frozen_rate)
+    select ?,?,?,c.code,c.rate from currencies c
+    where c.owner_id=? and c.code=? and coalesce(c.kind,'rp')='rp'
+      and not exists (select 1 from rest_stints r where r.user_id=? and r.started_at<=datetime('now') and r.ends_at>datetime('now')
+        and (r.ended_at is null or r.ended_at>datetime('now')))
+    returning id,started_at,currency_code,frozen_rate`,
+    [uid, sqlTime(plan.from), sqlTime(plan.to), uid, own.code, uid]);
+  if (!snapshot) return say("ไม่สามารถเริ่มพักได้ เนื่องจากข้อมูลสกุลเงินเปลี่ยนแปลงหรือมีช่วงพักที่กำลังใช้งานอยู่ กรุณาตรวจ /rest status แล้วลองอีกครั้ง");
+  const frozenRate = Number(snapshot.frozen_rate);
+  const fromMs = parseSql(snapshot.started_at), toMs = parseSql(plan.to);
+  const after = quotaState([...stints, { from: fromMs, to: toMs }], now);
+  return say(card(COL.blue, `เริ่มแช่แข็ง ${snapshot.currency_code} แล้ว · ${months} เดือน`,
+    `อัตราแลกเปลี่ยนถูกตรึง ณ **${frozenRate.toLocaleString("en-US")} USD** ตั้งแต่นี้จนถึง ${ts(toMs)} (${rel(toMs)})\nโควต้าปี ${after.year} เหลือ **${d1(after.remainingMonths)} เดือน** จากทั้งหมด ${CFG.quotaMonths} เดือน\n\n**ระหว่างพัก**\n${BENEFITS}\n\nยุติการพักก่อนกำหนดได้ด้วย /rest end`));
 }
