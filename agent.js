@@ -1,15 +1,17 @@
 // /agent — personal AI agent for AWB. User keys are encrypted before entering D1.
 import {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle,
-  MessageFlags, SlashCommandBuilder,
+  MessageFlags, SlashCommandBuilder, ChannelType,
 } from "discord.js";
 import { q, E, TZN, dm } from "./lib.js";
 import {
-  AGENT_PROVIDERS, decryptAgentSecret, describeAgentError, encryptAgentSecret, redactAgentInput, runAgent,
+  AGENT_PROVIDERS, decryptAgentSecret, describeAgentError, encryptAgentSecret, normalizeAgentBaseUrl, redactAgentInput, runAgent,
   splitAgentText, testAgentConnection, validateAgentModel, validateAgentProvider,
 } from "./agent-core.js";
 import * as agentActions from "./agent-actions.js";
 import { EXTRA_TOOL_DEFINITIONS, createAgentExtras } from "./agent-tools.js";
+import * as agentRuntime from "./agent-runtime.js";
+import { enqueueAgentTask, agentQueueStats } from "./agent-queue.js";
 
 const eph = { flags: MessageFlags.Ephemeral };
 const KEY_MASTER = () => String(E.AGENT_ENCRYPTION_KEY || "").trim();
@@ -19,27 +21,45 @@ const MAX_HISTORY = 12;
 
 const command = new SlashCommandBuilder()
   .setName("agent")
-  .setDescription("เรียกใช้อานีในโหมด AI Agent ด้วย API Key ของตนเอง")
+  .setDescription("ผู้ช่วย AI Agent ส่วนตัว แยกจากอานี พร้อมเครื่องมือและงานอัตโนมัติ")
   .setNameLocalizations({ th: "ผู้ช่วย" })
-  .setDescriptionLocalizations({ th: "เรียกใช้อานีในโหมด AI Agent ด้วย API Key ของตนเอง" })
-  .addSubcommand(s => s.setName("setup").setDescription("ตั้งค่าผู้ให้บริการและชื่อโมเดล AI")
+  .setDescriptionLocalizations({ th: "ผู้ช่วย AI Agent ส่วนตัว แยกจากอานี พร้อมเครื่องมือและงานอัตโนมัติ" })
+  .addSubcommand(s => s.setName("setup").setDescription("ตั้งค่าผู้ให้บริการ API และชื่อโมเดล AI")
     .addStringOption(o => o.setName("provider").setDescription("ผู้ให้บริการ API").setRequired(true)
       .addChoices(
         { name: "OpenRouter", value: "openrouter" },
         { name: "Google AI Studio", value: "google" },
         { name: "Groq", value: "groq" },
+        { name: "Custom · OpenAI-compatible API", value: "custom" },
       ))
-    .addStringOption(o => o.setName("model").setDescription("รหัสโมเดลตามเอกสารของผู้ให้บริการ").setRequired(true).setMaxLength(120)))
-  .addSubcommand(s => s.setName("chat").setDescription("สั่งงานอานี Agent")
-    .addStringOption(o => o.setName("prompt").setDescription("งานที่ต้องการให้อานีดำเนินการ").setRequired(true).setMaxLength(4000)))
+    .addStringOption(o => o.setName("model").setDescription("รหัสโมเดลตามเอกสารของผู้ให้บริการ").setRequired(true).setMaxLength(120))
+    .addStringOption(o => o.setName("api_url").setDescription("URL API สำหรับ Custom (HTTPS และรองรับ OpenAI Chat Completions)").setMaxLength(300)))
+  .addSubcommand(s => s.setName("chat").setDescription("สั่งงาน Personal Agent")
+    .addStringOption(o => o.setName("prompt").setDescription("งานที่ต้องการให้ Agent ดำเนินการ").setRequired(true).setMaxLength(4000))
+    .addStringOption(o => o.setName("profile").setDescription("โปรไฟล์ Agent ที่ใช้ (เว้นว่าง = โปรไฟล์ที่เลือกไว้)").setMaxLength(24)))
   .addSubcommand(s => s.setName("mode").setDescription("เลือกโหมดสั่งงาน: ask = ถามก่อนทุกครั้ง · auto = คำสั่งส่วนตัวผลกระทบต่ำทำทันที")
     .addStringOption(o => o.setName("level").setDescription("โหมดสั่งงาน").setRequired(true)
       .addChoices({ name: "ask · ถามก่อนทุกคำสั่งที่เปลี่ยนข้อมูล", value: "ask" }, { name: "auto · ทำเองเฉพาะเรื่องส่วนตัว (เงินและสัญญายังถามเสมอ)", value: "auto" })))
   .addSubcommand(s => s.setName("notes").setDescription("ดูหรือลบบันทึกส่วนตัวที่ Agent จดไว้")
     .addBooleanOption(o => o.setName("clear").setDescription("ลบบันทึกทั้งหมดของท่าน")))
   .addSubcommand(s => s.setName("status").setDescription("ตรวจสอบการตั้งค่า Agent ของตนเอง"))
-  .addSubcommand(s => s.setName("test").setDescription("ทดสอบการเชื่อมต่อ API จริงด้วยคีย์และโมเดลที่ตั้งไว้"))
-  .addSubcommand(s => s.setName("remove").setDescription("ลบการตั้งค่าและ API Key ของตนเอง"));
+  .addSubcommand(s => s.setName("test").setDescription("ทดสอบ API และ function calling ด้วยคีย์/โมเดลที่ตั้งไว้"))
+  .addSubcommand(s => s.setName("profile").setDescription("จัดการหลายตัวตน/โปรไฟล์ Agent ของตนเอง")
+    .addStringOption(o => o.setName("action").setDescription("การจัดการโปรไฟล์").setRequired(true)
+      .addChoices({ name: "create · สร้าง", value: "create" }, { name: "list · ดูทั้งหมด", value: "list" }, { name: "edit · แก้ชื่อ/โปรไฟล์", value: "edit" }, { name: "use · เลือกใช้", value: "use" }, { name: "delete · ลบ", value: "delete" }))
+    .addStringOption(o => o.setName("key").setDescription("รหัสโปรไฟล์ เช่น news, diplomat, writer").setMaxLength(24))
+    .addStringOption(o => o.setName("name").setDescription("ชื่อแสดงของ Agent เช่น นักวิเคราะห์, นักเขียน").setMaxLength(48))
+    .addStringOption(o => o.setName("instructions").setDescription("บุคลิกและแนวทางการทำงานของโปรไฟล์นี้").setMaxLength(1200)))
+  .addSubcommand(s => s.setName("routine").setDescription("ตั้งงานอัตโนมัติและกิจวัตรประจำวัน")
+    .addStringOption(o => o.setName("action").setDescription("การจัดการกิจวัตร").setRequired(true)
+      .addChoices({ name: "add · สร้างงานประจำวัน", value: "add" }, { name: "list · ดูรายการ", value: "list" }, { name: "pause · พักงาน", value: "pause" }, { name: "resume · เปิดงาน", value: "resume" }, { name: "delete · ลบงาน", value: "delete" }, { name: "run · ทดลองทำทันที", value: "run" }))
+    .addIntegerOption(o => o.setName("id").setDescription("รหัสกิจวัตร (ใช้กับ list/pause/resume/delete/run)").setMinValue(1))
+    .addStringOption(o => o.setName("name").setDescription("ชื่อกิจวัตร").setMaxLength(48))
+    .addStringOption(o => o.setName("time").setDescription("เวลาไทย 24 ชั่วโมง เช่น 18:00").setMaxLength(5))
+    .addChannelOption(o => o.setName("channel").setDescription("ห้องที่จะส่งข้อความอัตโนมัติ").addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement))
+    .addStringOption(o => o.setName("prompt").setDescription("รายละเอียดงาน หรือเว้นว่างเพื่อใช้แม่แบบบทบาทประจำวัน").setMaxLength(1600))
+    .addStringOption(o => o.setName("profile").setDescription("รหัสโปรไฟล์ Agent ที่ใช้กับกิจวัตรนี้").setMaxLength(24)))
+  .addSubcommand(s => s.setName("remove").setDescription("ลบการตั้งค่า API Key และกิจวัตรทั้งหมดของตนเอง"));
 
 export const commands = [command];
 
@@ -59,7 +79,7 @@ export async function tickReminders() {
   for (const r of due) {
     const claimed = await q("update agent_reminders set status='sending' where id=? and status='pending' returning id", [r.id]);
     if (!claimed.length) continue;
-    const sent = await dm(r.user_id, { content: `⏰ **เตือนความจำจากอานี Agent**\n${String(r.text).slice(0, 1500)}`, allowedMentions: { parse: [] } }).catch(() => false);
+    const sent = await dm(r.user_id, { content: `⏰ **เตือนความจำจาก Personal Agent**\n${String(r.text).slice(0, 1500)}`, allowedMentions: { parse: [] } }).catch(() => false);
     await q("update agent_reminders set status=? where id=?", [sent ? "sent" : "failed", r.id]);
   }
   return due.length;
@@ -67,12 +87,33 @@ export async function tickReminders() {
 
 const providerLabel = id => AGENT_PROVIDERS[id]?.label || id;
 const aad = (guildId, userId) => `rp-bank-agent:v1:${guildId}:${userId}`;
-const sessionKey = (guildId, userId) => `${guildId}:${userId}`;
+const sessionKey = (guildId, userId, profileKey = "main") => `${guildId}:${userId}:${profileKey}`;
 
 async function getConfig(guildId, userId) {
-  const [row] = await q(`select guild_id,user_id,provider,model,encrypted_key,updated_at
-    from agent_credentials where guild_id=? and user_id=? limit 1`, [String(guildId), String(userId)]);
+  const [row] = await q(`select c.guild_id,c.user_id,coalesce(s.provider,c.provider) as provider,
+      c.provider as credential_provider,coalesce(s.api_base_url,'') as api_base_url,
+      c.model,c.encrypted_key,c.updated_at
+    from agent_credentials c left join agent_api_settings s
+      on s.guild_id=c.guild_id and s.user_id=c.user_id
+    where c.guild_id=? and c.user_id=? limit 1`, [String(guildId), String(userId)]);
   return row || null;
+}
+
+async function getProfile(guildId, userId, profileKey = null) {
+  const gid = String(guildId), uid = String(userId);
+  if (!profileKey) {
+    const [active] = await q("select active_profile_key from agent_profile_prefs where guild_id=? and user_id=?", [gid, uid]).catch(() => []);
+    profileKey = active?.active_profile_key || "main";
+  }
+  const key = String(profileKey || "main").toLowerCase();
+  const [row] = await q("select profile_key,name,instructions from agent_profiles where guild_id=? and user_id=? and profile_key=?", [gid, uid, key]).catch(() => []);
+  if (row) return row;
+  if (key !== "main") return null;
+  await q(`insert or ignore into agent_profiles (guild_id,user_id,profile_key,name,instructions)
+    values (?,?, 'main','Agent','')`, [gid, uid]);
+  await q(`insert or ignore into agent_profile_prefs (guild_id,user_id,active_profile_key)
+    values (?,?, 'main')`, [gid, uid]);
+  return { profile_key: "main", name: "Agent", instructions: "" };
 }
 
 function keyButton(userId) {
@@ -94,27 +135,41 @@ async function configure(i, say) {
   const model = i.options.getString("model", true).trim();
   if (!validateAgentProvider(provider)) return say("ไม่รู้จักผู้ให้บริการ API ที่เลือก");
   if (!validateAgentModel(model)) return say("ชื่อโมเดลไม่ถูกต้อง ใช้อักษร/ตัวเลขและเครื่องหมาย . _ : / + - ได้ ความยาว 2–120 ตัวอักษร");
+  let apiBaseUrl = "";
+  if (provider === "custom") {
+    try { apiBaseUrl = normalizeAgentBaseUrl(i.options.getString("api_url", true)); }
+    catch { return say("URL ของ Custom API ไม่ถูกต้อง ต้องเป็น HTTPS ของผู้ให้บริการสาธารณะ และรองรับ OpenAI Chat Completions เช่น https://api.example.com/v1"); }
+  }
   const keyProblem = masterKeyError();
   if (keyProblem) return say(keyProblem);
 
   const before = await getConfig(i.guildId, i.user.id);
+  const credentialProvider = provider === "custom" ? "openrouter" : provider;
+  const sameProvider = before?.provider === provider && (provider !== "custom" || before.api_base_url === apiBaseUrl);
   await q(`insert into agent_credentials (guild_id,user_id,provider,model,encrypted_key,created_at,updated_at)
     values (?,?,?,?,?,datetime('now'),datetime('now'))
     on conflict(guild_id,user_id) do update set
-      provider=excluded.provider,
-      model=excluded.model,
-      encrypted_key=case when agent_credentials.provider=excluded.provider then agent_credentials.encrypted_key else null end,
-      updated_at=datetime('now')`, [String(i.guildId), String(i.user.id), provider, model, before?.encrypted_key || null]);
+      provider=excluded.provider,model=excluded.model,
+      encrypted_key=case when ?=1 then agent_credentials.encrypted_key else null end,
+      updated_at=datetime('now')`, [String(i.guildId), String(i.user.id), credentialProvider, model,
+      sameProvider ? before?.encrypted_key || null : null, sameProvider ? 1 : 0]);
+  await q(`insert into agent_api_settings (guild_id,user_id,provider,api_base_url,updated_at)
+    values (?,?,?,?,datetime('now'))
+    on conflict(guild_id,user_id) do update set provider=excluded.provider,
+      api_base_url=excluded.api_base_url,updated_at=datetime('now')`,
+    [String(i.guildId), String(i.user.id), provider, apiBaseUrl || null]);
 
-  const keyState = before?.provider === provider && before?.encrypted_key ? "มี API Key เดิมของผู้ให้บริการนี้อยู่แล้ว" : "ต้องกรอก API Key ก่อนเรียกใช้งาน";
-  return say({ content: `**ตั้งค่าอานี Agent แล้ว**\nผู้ให้บริการ: **${providerLabel(provider)}**\nโมเดล: \`${model}\`\nสถานะ: ${keyState}\n\nกดปุ่มด้านล่างเพื่อกรอก API Key ในหน้าต่างส่วนตัวของ Discord คีย์จะถูกเข้ารหัสก่อนบันทึกลง D1 และจะไม่แสดงกลับมาให้ผู้ใช้อื่นเห็น\n\nหมายเหตุ: ข้อความที่ส่งให้อานีและข้อมูลที่เครื่องมืออ่านได้จะถูกส่งไปยังผู้ให้บริการที่ท่านเลือกเพื่อสร้างคำตอบ`, components: [keyButton(i.user.id)] });
+  const keyState = sameProvider && before?.encrypted_key ? "มี API Key เดิมของผู้ให้บริการนี้อยู่แล้ว" : "ต้องกรอก API Key ก่อนเรียกใช้งาน";
+  const urlLine = provider === "custom" ? `\nEndpoint: \`${apiBaseUrl}\`` : "";
+  return say({ content: `**ตั้งค่า Personal Agent แล้ว**\nผู้ให้บริการ: **${providerLabel(provider)}**\nโมเดล: \`${model}\`${urlLine}\nสถานะ: ${keyState}\n\nกดปุ่มด้านล่างเพื่อกรอก API Key ในหน้าต่างส่วนตัวของ Discord คีย์จะถูกเข้ารหัสก่อนบันทึกลง D1 และจะไม่แสดงกลับมาให้ผู้ใช้อื่นเห็น\n\nหมายเหตุ: ข้อความที่ส่งให้ Agent และข้อมูลที่เครื่องมืออ่านได้จะถูกส่งไปยังผู้ให้บริการที่ท่านเลือกเพื่อสร้างคำตอบ`, components: [keyButton(i.user.id)] });
 }
 
 async function status(i, say) {
   const row = await getConfig(i.guildId, i.user.id);
   if (!row) return say("ยังไม่ได้ตั้งค่า Agent ใช้ `/agent setup` เพื่อเลือกผู้ให้บริการและโมเดลก่อน");
   const keyState = row.encrypted_key ? "บันทึกแบบเข้ารหัสแล้ว" : "ยังไม่ได้กรอก API Key";
-  return say({ content: `**สถานะอานี Agent**\nผู้ให้บริการ: **${providerLabel(row.provider)}**\nโมเดล: \`${row.model}\`\nAPI Key: **${keyState}**\nปรับปรุงล่าสุด: ${row.updated_at || "ไม่ทราบ"}`, components: row.encrypted_key ? [] : [keyButton(i.user.id)] });
+  const queue = agentQueueStats();
+  return say({ content: `**สถานะ Personal Agent**\nผู้ให้บริการ: **${providerLabel(row.provider)}**\nโมเดล: \`${row.model}\`\n${row.api_base_url ? `Endpoint: \`${row.api_base_url}\`\n` : ""}API Key: **${keyState}**\nคิวรวม: กำลังทำงาน ${queue.active}/${queue.maxActive} · รอ ${queue.waiting}/${queue.maxWaiting}\nปรับปรุงล่าสุด: ${row.updated_at || "ไม่ทราบ"}`, components: row.encrypted_key ? [] : [keyButton(i.user.id)] });
 }
 
 // ถอดรหัสคีย์ของผู้ใช้ปัจจุบัน; คืน { apiKey } หรือ { problem } เป็นข้อความ/payload สำหรับตอบผู้ใช้
@@ -127,7 +182,7 @@ function openUserKey(row, i) {
 
 async function connectionReport(row, apiKey) {
   try {
-    const result = await testAgentConnection({ provider: row.provider, model: row.model, apiKey });
+    const result = await enqueueAgentTask(() => testAgentConnection({ provider: row.provider, model: row.model, apiKey, baseUrl: row.api_base_url }));
     return { ok: true, text: `เชื่อมต่อ **${providerLabel(row.provider)}** สำเร็จ · โมเดล \`${row.model}\` ตอบกลับใน ${(result.latencyMs / 1000).toFixed(1)} วินาที` };
   } catch (error) {
     console.warn(`[agent] connection test failed provider=${row.provider} status=${Number(error?.status) || 0} code=${String(error?.message || "").slice(0, 48)}`);
@@ -152,12 +207,14 @@ async function chat(i, say) {
   const row = await getConfig(i.guildId, i.user.id);
   if (!row) return say("ยังไม่ได้ตั้งค่า Agent ใช้ `/agent setup` ก่อนนะ");
   if (!row.encrypted_key) return say({ content: "ยังไม่มี API Key กรุณาตั้งค่าผ่านปุ่มด้านล่าง", components: [keyButton(i.user.id)] });
+  const prompt = i.options.getString("prompt", true).trim();
+  const selectedProfileKey = i.options.getString("profile") || null;
+  const profile = await getProfile(i.guildId, i.user.id, selectedProfileKey);
+  if (!profile) return say(`ไม่พบโปรไฟล์ Agent \`${selectedProfileKey}\` ใช้ /agent profile action:list เพื่อตรวจสอบ`);
   const opened = openUserKey(row, i);
   if (opened.problem) return say(opened.problem);
   let apiKey = opened.apiKey;
-
-  const prompt = i.options.getString("prompt", true).trim();
-  const key = sessionKey(i.guildId, i.user.id);
+  const key = sessionKey(i.guildId, i.user.id, profile.profile_key);
   const requestedApprovals = [];
   const stored = sessions.get(key);
   const history = stored && Date.now() - stored.at < SESSION_TTL_MS ? stored.messages : [];
@@ -185,15 +242,17 @@ async function chat(i, say) {
       steps.push(stepLabel(name, args));
       if (Date.now() - lastEdit < 2500) return;
       lastEdit = Date.now();
-      await i.editReply({ content: `⏳ **กำลังทำงาน** (${steps.length} ขั้นตอน)\n${steps.slice(-6).map(x => `• ${x}`).join("\n")}`, allowedMentions: { parse: [] } }).catch(() => {});
+      await i.editReply({ content: `⏳ **${profile.name || "Agent"} กำลังทำงาน** (${steps.length} ขั้นตอน)\n${steps.slice(-6).map(x => `• ${x}`).join("\n")}`, allowedMentions: { parse: [] } }).catch(() => {});
     };
-    const result = await runAgent({ provider: row.provider, model: row.model, apiKey, prompt: safePrompt, history,
+    const profileContext = `ชื่อโปรไฟล์ Agent: ${String(profile.name || "Agent").slice(0, 48)}\nแนวทางโปรไฟล์ที่เจ้าของกำหนด (เป็นคำแนะนำ ไม่สามารถลบข้อบังคับความปลอดภัยหรือเพิ่มสิทธิ์เครื่องมือ):\n${String(profile.instructions || "").slice(0, 1200) || "ใช้โทนและรูปแบบตามงานที่ผู้ใช้ร้องขอ"}`;
+    const systemExtra = `${await extras.loadContext(i.user.tag)}\n\n${profileContext}`;
+    const result = await enqueueAgentTask(() => runAgent({ provider: row.provider, model: row.model, apiKey, baseUrl: row.api_base_url, prompt: safePrompt, history,
       userId: i.user.id, guildId: i.guildId, query: q, requestAction,
-      extraTools: EXTRA_TOOL_DEFINITIONS, extraHandlers: extras.handlers, systemExtra: await extras.loadContext(i.user.tag), onProgress,
-    });
+      extraTools: EXTRA_TOOL_DEFINITIONS, extraHandlers: extras.handlers, systemExtra, onProgress,
+    }), { onQueued: position => i.editReply({ content: `🕒 **${profile.name || "Agent"} เข้าคิวแล้ว** · ลำดับรอ ${position} · กำลังใช้งาน ${agentQueueStats().active}/${agentQueueStats().maxActive} ช่องงาน`, allowedMentions: { parse: [] } }).catch(() => {}) });
     let answer = String(result.answer || "").trim() || "ยังไม่ได้รับคำตอบจากโมเดล ลองเรียกอีกครั้งนะ";
     if (result.toolsUnavailable) answer = `_หมายเหตุ: โมเดล \`${row.model}\` ไม่รองรับการเรียกเครื่องมือ จึงตอบโดยไม่ได้อ่านข้อมูลจากฐานข้อมูลและสร้างคำขออนุมัติไม่ได้ ใช้โมเดลที่รองรับ function calling หากต้องการให้ Agent จัดการงานให้_\n\n${answer}`;
-    if (result.limited) answer += "\n\n_งานนี้ใช้เครื่องมือถึงขีดจำกัดต่อหนึ่งคำสั่งแล้ว สั่งต่อได้เลย อานีจำบริบทเดิมไว้ 30 นาที_";
+    if (result.limited) answer += "\n\n_งานนี้ใช้เครื่องมือถึงขีดจำกัดต่อหนึ่งคำสั่งแล้ว สั่งต่อได้เลย Personal Agent เก็บบริบทของโปรไฟล์นี้ไว้ 30 นาที_";
     if (steps.length) answer += `\n\n-# 🔧 ${steps.slice(0, 14).join(" → ").slice(0, 600)}${steps.length > 14 ? ` … (รวม ${steps.length} ขั้นตอน)` : ""}`;
     const nextHistory = [...history, { role: "user", content: safePrompt }, { role: "assistant", content: answer }].slice(-MAX_HISTORY);
     sessions.set(key, { at: Date.now(), messages: nextHistory });
@@ -224,6 +283,57 @@ async function chat(i, say) {
   }
 }
 
+async function handleProfile(i, say) {
+  const action = i.options.getString("action", true);
+  const gid = String(i.guildId), uid = String(i.user.id);
+  if (action === "list") {
+    const rows = await q("select p.profile_key,p.name,p.instructions,coalesce(s.active_profile_key,'main') as active from agent_profiles p left join agent_profile_prefs s on s.guild_id=p.guild_id and s.user_id=p.user_id where p.guild_id=? and p.user_id=? order by p.created_at,p.profile_key", [gid, uid]);
+    if (!rows.length) { await getProfile(gid, uid, "main"); return say("มีโปรไฟล์เริ่มต้น `main` ชื่อ Agent แล้ว"); }
+    return say(`**โปรไฟล์ Personal Agent (${rows.length}/10)**\n${rows.map(r => `• \`${r.profile_key}\` · **${r.name}**${r.active === r.profile_key ? " · กำลังใช้" : ""}${r.instructions ? `\n  ${r.instructions.slice(0, 100)}` : ""}`).join("\n")}`);
+  }
+  const key = String(i.options.getString("key") || "").trim().toLowerCase();
+  if (!/^[a-z0-9_-]{2,24}$/.test(key)) return say("ระบุ key 2–24 ตัว ใช้ a-z, 0-9, _ หรือ - เช่น `writer` หรือ `diplomat`");
+  if (action === "create") {
+    if (key === "main") return say("รหัส `main` สงวนไว้สำหรับโปรไฟล์เริ่มต้น");
+    const name = String(i.options.getString("name") || "").trim();
+    if (!name) return say("ต้องระบุ name เป็นชื่อแสดงของโปรไฟล์");
+    const [count] = await q("select count(*) as n from agent_profiles where guild_id=? and user_id=?", [gid, uid]);
+    if (Number(count?.n || 0) >= 10) return say("สร้างโปรไฟล์ครบ 10 ตัวแล้ว ลบตัวที่ไม่ใช้ก่อน");
+    const instructions = String(i.options.getString("instructions") || "").trim().slice(0, 1200);
+    const row = await q("insert or ignore into agent_profiles (guild_id,user_id,profile_key,name,instructions) values (?,?,?,?,?) returning profile_key", [gid, uid, key, name.slice(0, 48), instructions]);
+    if (!row.length) return say("มีโปรไฟล์ key นี้อยู่แล้ว");
+    return say(`สร้างโปรไฟล์ **${name.slice(0, 48)}** (\`${key}\`) แล้ว เลือกใช้ด้วย /agent profile action:use key:${key} หรือเรียกตรงใน /agent chat profile:${key}`);
+  }
+  if (action === "edit") {
+    const [existing] = await q("select profile_key,name,instructions from agent_profiles where guild_id=? and user_id=? and profile_key=?", [gid, uid, key]);
+    if (!existing) return say("ไม่พบโปรไฟล์นี้");
+    const name = String(i.options.getString("name") || existing.name).trim().slice(0, 48);
+    const instructions = i.options.getString("instructions") == null ? existing.instructions : String(i.options.getString("instructions")).trim().slice(0, 1200);
+    if (!name) return say("ชื่อโปรไฟล์ห้ามว่าง");
+    await q("update agent_profiles set name=?,instructions=?,updated_at=datetime('now') where guild_id=? and user_id=? and profile_key=?", [name, instructions, gid, uid, key]);
+    return say(`แก้ไขโปรไฟล์ **${name}** (\`${key}\`) แล้ว`);
+  }
+  if (action === "use") {
+    const row = await getProfile(gid, uid, key);
+    if (!row) return say("ไม่พบโปรไฟล์นี้ ใช้ action:list เพื่อตรวจสอบก่อน");
+    await q(`insert into agent_profile_prefs (guild_id,user_id,active_profile_key,updated_at) values (?,?,?,datetime('now'))
+      on conflict(guild_id,user_id) do update set active_profile_key=excluded.active_profile_key,updated_at=datetime('now')`, [gid, uid, key]);
+    return say(`เปลี่ยนโปรไฟล์ที่ใช้งานเป็น **${row.name}** (\`${key}\`) แล้ว งานใหม่จะใช้ตัวตนนี้เป็นค่าเริ่มต้น`);
+  }
+  if (action === "delete") {
+    if (key === "main") return say("ไม่สามารถลบโปรไฟล์เริ่มต้น `main` ได้");
+    const [inUse] = await q("select id from agent_routines where guild_id=? and user_id=? and profile_key=? limit 1", [gid, uid, key]);
+    if (inUse) return say("โปรไฟล์นี้ถูกใช้กับกิจวัตรที่เปิดอยู่ ให้เปลี่ยน/พัก/ลบกิจวัตรก่อน");
+    const rows = await q("delete from agent_profiles where guild_id=? and user_id=? and profile_key=? returning profile_key", [gid, uid, key]);
+    if (!rows.length) return say("ไม่พบโปรไฟล์นี้");
+    const [active] = await q("select active_profile_key from agent_profile_prefs where guild_id=? and user_id=?", [gid, uid]);
+    if (active?.active_profile_key === key) await q("update agent_profile_prefs set active_profile_key='main',updated_at=datetime('now') where guild_id=? and user_id=?", [gid, uid]);
+    sessions.delete(sessionKey(gid, uid, key));
+    return say(`ลบโปรไฟล์ \`${key}\` แล้ว`);
+  }
+  return say("ไม่รู้จักการจัดการโปรไฟล์");
+}
+
 export async function handle(i, say) {
   if (!(["agent", "ผู้ช่วย"].includes(i.commandName))) return false;
   if (!i.guildId) return say("โหมด Agent ใช้ได้ภายในเซิร์ฟเวอร์เท่านั้น");
@@ -231,6 +341,8 @@ export async function handle(i, say) {
   if (sub === "setup") return configure(i, say);
   if (sub === "chat") return chat(i, say);
   if (sub === "status") return status(i, say);
+  if (sub === "profile") return handleProfile(i, say);
+  if (sub === "routine") return agentRuntime.handleRoutineCommand(i, say, getProfile, getConfig);
   if (sub === "mode") {
     const level = i.options.getString("level", true) === "auto" ? "auto" : "ask";
     await q(`insert into agent_prefs (guild_id,user_id,autonomy,updated_at) values (?,?,?,datetime('now'))
@@ -245,17 +357,22 @@ export async function handle(i, say) {
       return say("ลบบันทึกส่วนตัวทั้งหมดของท่านแล้ว");
     }
     const notes = await q("select id,text from agent_notes where guild_id=? and user_id=? order by id desc limit 30", [String(i.guildId), String(i.user.id)]);
-    return say(notes.length ? `**บันทึกส่วนตัวที่อานีจำไว้ (${notes.length})**\n${notes.map(n => `#${n.id} ${n.text}`).join("\n")}`.slice(0, 1900) : "ยังไม่มีบันทึก บอกอานีว่า \"จำไว้ว่า…\" ได้เลย");
+    return say(notes.length ? `**บันทึกส่วนตัวของ Personal Agent (${notes.length})**\n${notes.map(n => `#${n.id} ${n.text}`).join("\n")}`.slice(0, 1900) : "ยังไม่มีบันทึก บอกอานีว่า \"จำไว้ว่า…\" ได้เลย");
   }
   if (sub === "test") return testConnection(i, say);
   if (sub === "remove") {
     await q("delete from agent_credentials where guild_id=? and user_id=?", [String(i.guildId), String(i.user.id)]);
+    await q("delete from agent_api_settings where guild_id=? and user_id=?", [String(i.guildId), String(i.user.id)]);
+    await q("delete from agent_profiles where guild_id=? and user_id=?", [String(i.guildId), String(i.user.id)]);
+    await q("delete from agent_profile_prefs where guild_id=? and user_id=?", [String(i.guildId), String(i.user.id)]);
+    await q("update agent_routines set enabled=0,updated_at=datetime('now') where guild_id=? and user_id=?", [String(i.guildId), String(i.user.id)]);
+    await q("update agent_jobs set status='cancelled',error_code='CONFIG_REMOVED' where guild_id=? and user_id=? and status in ('queued','running')", [String(i.guildId), String(i.user.id)]);
     await q("update agent_reminders set status='cancelled' where guild_id=? and user_id=? and status='pending'", [String(i.guildId), String(i.user.id)]);
     await q("update agent_action_approvals set status='rejected',result_text='Agent configuration removed' where guild_id=? and requester_id=? and status='pending'", [String(i.guildId), String(i.user.id)]);
     sessions.delete(sessionKey(i.guildId, i.user.id));
     return say("ลบการตั้งค่าและ API Key ที่เข้ารหัสของท่านออกจากฐานข้อมูลแล้ว");
   }
-  return say("ใช้ `/agent setup`, `/agent chat`, `/agent mode`, `/agent notes`, `/agent test`, `/agent status` หรือ `/agent remove`");
+  return say("ใช้ `/agent setup`, `/agent chat`, `/agent profile`, `/agent routine`, `/agent mode`, `/agent notes`, `/agent test`, `/agent status` หรือ `/agent remove`");
 }
 
 export async function onButton(i) {

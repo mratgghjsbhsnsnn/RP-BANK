@@ -5,7 +5,9 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 export const AGENT_PROVIDERS = Object.freeze({
   openrouter: { label: "OpenRouter", endpoint: "https://openrouter.ai/api/v1/chat/completions", protocol: "openai" },
   groq: { label: "Groq", endpoint: "https://api.groq.com/openai/v1/chat/completions", protocol: "openai" },
-  google: { label: "Google AI Studio", endpoint: "https://generativelanguage.googleapis.com/v1beta/models", protocol: "gemini" },
+  // Gemini ใช้ OpenAI-compatible Chat Completions ซึ่ง Google ระบุว่ารองรับ tools/tool_choice โดยตรง
+  google: { label: "Google AI Studio", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", protocol: "openai" },
+  custom: { label: "OpenAI-compatible API", endpoint: "", protocol: "openai" },
 });
 
 const MAX_MODEL_LENGTH = 120;
@@ -34,6 +36,20 @@ export function validateAgentModel(model) {
 
 export function validateAgentProvider(provider) {
   return Object.hasOwn(AGENT_PROVIDERS, String(provider || "").toLowerCase());
+}
+
+/** รับ base URL สำหรับ API ที่รองรับ OpenAI Chat Completions เท่านั้น; ปฏิเสธ local/private targets */
+export function normalizeAgentBaseUrl(value) {
+  let u;
+  try { u = new URL(String(value || "").trim()); } catch { throw new Error("AGENT_BASE_URL_INVALID"); }
+  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (u.protocol !== "https:" || u.username || u.password || u.search || u.hash || (u.port && u.port !== "443")
+    || !host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")
+    || /^[0-9.]+$/.test(host) || host.includes(":")) throw new Error("AGENT_BASE_URL_UNSAFE");
+  let path = u.pathname.replace(/\/+$/, "");
+  if (!path) path = "/v1";
+  if (!/\/chat\/completions$/i.test(path)) path += /\/v1$/i.test(path) ? "/chat/completions" : "/v1/chat/completions";
+  return `${u.origin}${path}`;
 }
 
 export function encryptAgentSecret(secret, masterKey, aad = "") {
@@ -90,7 +106,7 @@ export function redactAgentInput(text) {
     .replace(/\bmfa\.[A-Za-z0-9_-]{50,}\b/g, "[REDACTED_TOKEN]");
 }
 
-const SYSTEM_PROMPT = `คุณคือ “อานี Agent” ผู้ช่วยปฏิบัติงานของ Anijin World Bank (AWB) ที่ต้องทำงานอย่างแม่นยำและปลอดภัย
+const SYSTEM_PROMPT = `คุณคือ Personal Agent ของผู้ใช้ใน Anijin World Bank (AWB) ที่ต้องทำงานอย่างแม่นยำและปลอดภัย โดยห้ามสวมบทเป็นอานีผู้ช่วยความรู้หลัก
 
 หน้าที่:
 - ช่วยเขียนบทบาทสมมติ ประกาศรัฐบาล แถลงการณ์ ธุรกรรมจำลอง บทสนทนาทางการทูต และเอกสารตามที่ผู้ใช้ร้องขอ โดยรักษาบริบทและรูปแบบที่ผู้ใช้กำหนด
@@ -433,11 +449,11 @@ export function isToolUnsupportedError(error) {
 
 function openAIHeaders(provider, apiKey) {
   const headers = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", Accept: "application/json" };
-  if (provider === "openrouter") { headers["X-Title"] = "RP-BANK Ani Agent"; headers["HTTP-Referer"] = "https://discord.com"; }
+  if (provider === "openrouter") { headers["X-Title"] = "RP-BANK Personal Agent"; headers["HTTP-Referer"] = "https://discord.com"; }
   return headers;
 }
 
-async function runOpenAIStyle({ provider, model, apiKey, prompt, history, executor, fetchImpl, timeoutMs, deadline, tools = TOOLS, system = SYSTEM_PROMPT, onProgress = null, maxRounds = MAX_TOOL_ROUNDS, maxCalls = MAX_TOOL_CALLS }) {
+async function runOpenAIStyle({ provider, model, apiKey, prompt, history, executor, fetchImpl, timeoutMs, deadline, endpoint = null, tools = TOOLS, system = SYSTEM_PROMPT, onProgress = null, maxRounds = MAX_TOOL_ROUNDS, maxCalls = MAX_TOOL_CALLS }) {
   const messages = [
     { role: "system", content: system },
     ...history.filter(item => ["user", "assistant"].includes(item?.role) && typeof item.content === "string")
@@ -452,9 +468,12 @@ async function runOpenAIStyle({ provider, model, apiKey, prompt, history, execut
     let payload;
     compactMessages(messages);
     try {
-      payload = await fetchJSON(fetchImpl, AGENT_PROVIDERS[provider].endpoint, {
-        method: "POST", headers: openAIHeaders(provider, apiKey),
-        body: JSON.stringify({ model, messages, ...(useTools ? { tools, tool_choice: "auto" } : {}), temperature: 0.3, max_tokens: 3000 }),
+      const body = { model, messages, ...(useTools ? { tools, tool_choice: "auto" } : {}) };
+      // Gemini OpenAI compatibility documents only the shared chat/tools fields; avoid provider-specific
+      // generation fields that can cause a 400 on otherwise valid function-calling requests.
+      if (provider !== "google") Object.assign(body, { temperature: 0.3, max_tokens: 3000 });
+      payload = await fetchJSON(fetchImpl, endpoint || AGENT_PROVIDERS[provider].endpoint, {
+        method: "POST", headers: openAIHeaders(provider, apiKey), body: JSON.stringify(body),
       }, timeoutMs, deadline);
     } catch (error) {
       // โมเดลไม่รองรับเครื่องมือ (เช่น โมเดลฟรีบางตัวบน OpenRouter): ตอบแบบสนทนาล้วนแทนที่จะล้มทั้งงาน
@@ -592,51 +611,52 @@ async function runGemini({ model, apiKey, prompt, history, executor, fetchImpl, 
   throw new Error("AGENT_NO_FINAL_RESPONSE");
 }
 
-export async function runAgent({ provider, model, apiKey, prompt, history = [], query, userId, guildId, requestAction = null, extraTools = [], extraHandlers = null, systemExtra = "", onProgress = null, maxRounds = MAX_TOOL_ROUNDS, maxCalls = MAX_TOOL_CALLS, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS, totalTimeoutMs = DEFAULT_TOTAL_TIMEOUT_MS }) {
+export async function runAgent({ provider, model, apiKey, baseUrl = null, prompt, history = [], query, userId, guildId, requestAction = null, extraTools = [], extraHandlers = null, systemExtra = "", allowedToolNames = null, onProgress = null, maxRounds = MAX_TOOL_ROUNDS, maxCalls = MAX_TOOL_CALLS, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS, totalTimeoutMs = DEFAULT_TOTAL_TIMEOUT_MS }) {
   const providerId = String(provider || "").toLowerCase();
   if (!validateAgentProvider(providerId)) throw new Error("AGENT_PROVIDER_INVALID");
   if (!validateAgentModel(model)) throw new Error("AGENT_MODEL_INVALID");
   if (!apiKey) throw new Error("AGENT_KEY_MISSING");
+  const endpoint = providerId === "custom" ? normalizeAgentBaseUrl(baseUrl) : AGENT_PROVIDERS[providerId].endpoint;
   const question = redactAgentInput(String(prompt || "").trim());
   if (!question) throw new Error("AGENT_PROMPT_EMPTY");
   if (isAgentSensitiveRequest(question)) {
     return { answer: "ส่วนข้อมูลลับ เกณฑ์ภายใน และวิธีคำนวณของระบบเปิดเผยไม่ได้ แต่ฉันช่วยอ่านผลที่ประกาศแล้ว วิเคราะห์ข้อมูลเศรษฐกิจที่เปิดเผย หรือช่วยร่างเอกสารให้ได้", model, toolCalls: 0, blocked: true };
   }
-  const executor = createAgentToolExecutor({ query, userId, guildId, requestAction, extraHandlers });
-  const tools = [...TOOLS, ...extraTools];
+  const rawExecutor = createAgentToolExecutor({ query, userId, guildId, requestAction, extraHandlers });
+  const allowed = Array.isArray(allowedToolNames) ? new Set(allowedToolNames) : null;
+  const executor = (name, args) => allowed && !allowed.has(name)
+    ? { ok: false, error: "เครื่องมือนี้ไม่ได้รับอนุญาตในงานประเภทนี้" }
+    : rawExecutor(name, args);
+  const tools = [...TOOLS, ...extraTools].filter(tool => !allowed || allowed.has(tool.function.name));
   const system = systemExtra ? `${SYSTEM_PROMPT}\n\n${systemExtra}` : SYSTEM_PROMPT;
   const loop = { tools, system, onProgress, maxRounds, maxCalls };
   const deadline = makeDeadline(totalTimeoutMs);
-  if (AGENT_PROVIDERS[providerId].protocol === "gemini") {
-    return runGemini({ model, apiKey, prompt: question, history, executor, fetchImpl, timeoutMs, deadline, ...loop });
-  }
-  return runOpenAIStyle({ provider: providerId, model, apiKey, prompt: question, history, executor, fetchImpl, timeoutMs, deadline, ...loop });
+  return runOpenAIStyle({ provider: providerId, model, apiKey, endpoint, prompt: question, history, executor, fetchImpl, timeoutMs, deadline, ...loop });
 }
 
-// ทดสอบการเชื่อมต่อจริงด้วยคำขอสั้นๆ ไม่ใช้เครื่องมือและไม่อ่านฐานข้อมูล ใช้ตอนบันทึกคีย์และใน /agent test
-export async function testAgentConnection({ provider, model, apiKey, fetchImpl = globalThis.fetch, timeoutMs = 20_000 }) {
+// ทดสอบ endpoint จริงด้วย function tool เปล่าที่ไม่มี side effect เพื่อยืนยันว่าโมเดลเรียกเครื่องมือได้ ใช้ตอนบันทึกคีย์และใน /agent test
+export async function testAgentConnection({ provider, model, apiKey, baseUrl = null, fetchImpl = globalThis.fetch, timeoutMs = 20_000 }) {
   const providerId = String(provider || "").toLowerCase();
   if (!validateAgentProvider(providerId)) throw new Error("AGENT_PROVIDER_INVALID");
   if (!validateAgentModel(model)) throw new Error("AGENT_MODEL_INVALID");
   if (!apiKey) throw new Error("AGENT_KEY_MISSING");
   const startedAt = Date.now();
   const deadline = makeDeadline(Math.max(5_000, timeoutMs));
-  const ping = "ตอบสั้นๆ ว่า OK";
-  if (AGENT_PROVIDERS[providerId].protocol === "gemini") {
-    const payload = await fetchJSON(fetchImpl, `${AGENT_PROVIDERS.google.endpoint}/${encodeURIComponent(String(model).replace(/^models\//, ""))}:generateContent`, {
-      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: ping }] }], generationConfig: { temperature: 0, maxOutputTokens: 64 } }),
-    }, timeoutMs, deadline);
-    const candidate = payload?.candidates?.[0];
-    if (!candidate && !payload?.promptFeedback) throw new Error("PROVIDER_EMPTY_RESPONSE");
-    return { ok: true, model, latencyMs: Date.now() - startedAt };
-  }
-  const payload = await fetchJSON(fetchImpl, AGENT_PROVIDERS[providerId].endpoint, {
-    method: "POST", headers: openAIHeaders(providerId, apiKey),
-    body: JSON.stringify({ model, messages: [{ role: "user", content: ping }], temperature: 0, max_tokens: 32 }),
+  const endpoint = providerId === "custom" ? normalizeAgentBaseUrl(baseUrl) : AGENT_PROVIDERS[providerId].endpoint;
+  const body = {
+    model,
+    messages: [{ role: "user", content: "ทดสอบระบบเครื่องมือ กรุณาเรียกฟังก์ชัน agent_connection_ping หนึ่งครั้ง แล้วจบด้วยคำตอบ OK" }],
+    tools: [{ type: "function", function: { name: "agent_connection_ping", description: "Connection test tool; call exactly once", parameters: { type: "object", properties: {}, additionalProperties: false } } }],
+    tool_choice: "auto",
+  };
+  if (providerId !== "google") Object.assign(body, { temperature: 0, max_tokens: 32 });
+  const payload = await fetchJSON(fetchImpl, endpoint, {
+    method: "POST", headers: openAIHeaders(providerId, apiKey), body: JSON.stringify(body),
   }, timeoutMs, deadline);
-  if (!payload?.choices?.length) throw new Error("PROVIDER_EMPTY_RESPONSE");
-  return { ok: true, model: payload.model || model, latencyMs: Date.now() - startedAt };
+  const message = payload?.choices?.[0]?.message;
+  const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+  if (!calls.some(call => call?.function?.name === "agent_connection_ping")) throw new Error("AGENT_MODEL_TOOL_CALLING_UNAVAILABLE");
+  return { ok: true, toolCalling: true, model: payload.model || model, latencyMs: Date.now() - startedAt };
 }
 
 // แปลงข้อผิดพลาดของผู้ให้บริการเป็นข้อความไทยที่บอกสาเหตุจริงและวิธีแก้ (ข้อความจากผู้ให้บริการผ่านการล้างคีย์แล้ว)
@@ -645,18 +665,21 @@ export function describeAgentError(error, providerLabel = "ผู้ให้บ
   const code = String(error?.message || "");
   const detail = sanitizeProviderMessage(error?.detail || "", 200);
   const suffix = detail ? `\nรายละเอียดจาก ${providerLabel}: ${detail}` : "";
+  if (code === "AGENT_QUEUE_FULL") return "คิว Personal Agent เต็มชั่วคราว งานยังไม่ถูกส่งไปยังผู้ให้บริการ กรุณาลองใหม่อีกครั้งเมื่อคิวว่าง";
+  if (code === "AGENT_QUEUE_WAIT_TIMEOUT") return "งานของ Personal Agent รอคิวเกินเวลาที่กำหนด จึงยังไม่ได้ส่งไปยังผู้ให้บริการ ลองส่งคำสั่งใหม่อีกครั้ง";
   if (code === "AGENT_DEADLINE_EXCEEDED" || code === "PROVIDER_TIMEOUT" || status === 408) return `${providerLabel} ตอบช้าเกินเวลาที่กำหนด ลองใหม่อีกครั้ง หรือเลือกโมเดลที่เร็วกว่าใน /agent setup`;
   if (code === "PROVIDER_NETWORK_ERROR") return `เชื่อมต่อ ${providerLabel} ไม่ได้จากเซิร์ฟเวอร์ของบอท (เครือข่ายขัดข้อง)${suffix}`;
   if (status === 401 || status === 403) return `${providerLabel} ปฏิเสธ API Key นี้ กรุณาตรวจสอบว่าคีย์ถูกต้อง ยังไม่หมดอายุ และมีสิทธิ์ใช้โมเดลนี้ แล้วกด “กรอก / เปลี่ยน API Key” ใหม่${suffix}`;
   if (status === 402) return `บัญชี ${providerLabel} ไม่มีเครดิตเพียงพอสำหรับโมเดลนี้ กรุณาเติมเครดิตหรือเลือกโมเดลฟรี${suffix}`;
   if (status === 404) return `ไม่พบโมเดลนี้ที่ ${providerLabel} กรุณาตรวจรหัสโมเดลให้ตรงกับเอกสารของผู้ให้บริการแล้วตั้งค่าใหม่ด้วย /agent setup${suffix}`;
   if (status === 429) return `${providerLabel} แจ้งว่าเกินโควตาหรือเรียกถี่เกินไป กรุณารอสักครู่แล้วลองใหม่ หรือตรวจเครดิตและ rate limit ของ API Key${suffix}`;
-  if (status === 400 || status === 422) return `${providerLabel} ปฏิเสธคำขอนี้ ตรวจรหัสโมเดลและลองใหม่${suffix}`;
+  if (status === 400 || status === 422) return `${providerLabel} ปฏิเสธรูปแบบคำขอหรือเครื่องมือ (HTTP ${status}) ตรวจชื่อโมเดลและสิทธิ์ function calling ของโมเดล แล้วใช้ /agent test เพื่อดูผลล่าสุด${suffix}`;
   if (status >= 500) return `${providerLabel} ขัดข้องชั่วคราว (HTTP ${status}) กรุณาลองใหม่ภายหลัง${suffix}`;
+  if (code === "AGENT_MODEL_TOOL_CALLING_UNAVAILABLE") return `โมเดลนี้ตอบข้อความได้ แต่ไม่เรียกใช้เครื่องมือของ Agent ในการทดสอบ กรุณาเลือกโมเดลที่รองรับ function calling / tool calling แล้วทดสอบใหม่${suffix}`;
   if (code === "PROVIDER_BLOCKED") return `${providerLabel} ปฏิเสธการตอบข้อความนี้ตามนโยบายความปลอดภัยของโมเดล ลองปรับถ้อยคำ${suffix}`;
   if (code === "PROVIDER_EMPTY_RESPONSE") return `${providerLabel} ตอบกลับว่างเปล่า ลองใหม่อีกครั้งหรือเปลี่ยนโมเดล${suffix}`;
   if (code === "AGENT_TOOL_ROUND_LIMIT" || code === "AGENT_TOOL_CALL_LIMIT") return "งานนี้ต้องใช้เครื่องมือหลายรอบเกินขอบเขตความปลอดภัยที่ตั้งไว้ ลองแบ่งเป็นงานย่อยนะ";
-  return `อานี Agent ติดต่อ ${providerLabel} ไม่สำเร็จ (${code.slice(0, 40) || "UNKNOWN"}) กรุณาลองอีกครั้ง${suffix}`;
+  return `Personal Agent ติดต่อ ${providerLabel} ไม่สำเร็จ (${code.slice(0, 40) || "UNKNOWN"}) กรุณาลองอีกครั้ง${suffix}`;
 }
 
 export const _agentCoreTest = { compactMessages, compactGeminiContents, MAX_CONTEXT_CHARS, encryptionKey, geminiToolCalls, toGeminiSchema, SYSTEM_PROMPT, TOOLS, MAX_TOOL_ROUNDS, MAX_TOOL_CALLS, DEFAULT_TIMEOUT_MS, DEFAULT_TOTAL_TIMEOUT_MS };

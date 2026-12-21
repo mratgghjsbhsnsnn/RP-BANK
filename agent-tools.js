@@ -73,7 +73,7 @@ function getOnce(url, { lookupImpl, requestImpl = https.request, timeoutMs = FET
       if (status >= 300 && status < 400 && res.headers.location) { res.resume(); return resolve({ redirect: new URL(res.headers.location, url).toString() }); }
       const type = String(res.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
       if (status !== 200) { res.resume(); return reject(new Error(`เว็บตอบกลับ HTTP ${status}`)); }
-      if (!/^(text\/|application\/(json|xml|xhtml\+xml|ld\+json))/.test(type)) { res.resume(); return reject(new Error(`ชนิดไฟล์ไม่รองรับ (${type || "ไม่ทราบ"})`)); }
+      if (!/^(text\/|application\/(json|xml|xhtml\+xml|ld\+json|[a-z0-9.+-]+\+xml))/.test(type)) { res.resume(); return reject(new Error(`ชนิดไฟล์ไม่รองรับ (${type || "ไม่ทราบ"})`)); }
       const chunks = []; let size = 0, truncated = false;
       res.on("data", chunk => {
         size += chunk.length;

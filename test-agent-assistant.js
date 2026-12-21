@@ -5,7 +5,8 @@ import { readFile } from "node:fs/promises";
 import { classify, needsApproval, buildCatalog, prepareCall, listCommands, describeCommand } from "./agent-policy.js";
 import { createCommandFacade, payloadToText, summarizeReplies } from "./agent-facade.js";
 import { isPrivateIp, validatePublicUrl, safeLookup, htmlToText, calculate, parseLocalTime, fetchPublicText, createAgentExtras, EXTRA_TOOL_DEFINITIONS } from "./agent-tools.js";
-import { runAgent, compactMessages, AGENT_TOOL_DEFINITIONS } from "./agent-core.js";
+import { runAgent, compactMessages, AGENT_TOOL_DEFINITIONS, AGENT_PROVIDERS, normalizeAgentBaseUrl, testAgentConnection } from "./agent-core.js";
+import { nextRoutineRun, parseNewsRss } from "./agent-runtime.js";
 import { commands as restCommands } from "./rest.js";
 import { commands as mineralCommands } from "./minerals.js";
 import { SlashCommandBuilder } from "discord.js";
@@ -229,15 +230,63 @@ function memoryDb() {
   assert.match(messages[1].content, /ย่อผลเก่า/);
 }
 
+// ---------- Google Gemini OpenAI-compatible tools + API URL validation ----------
+{
+  assert.equal(AGENT_PROVIDERS.google.endpoint, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+  assert.equal(normalizeAgentBaseUrl("https://api.example.com/v1"), "https://api.example.com/v1/chat/completions");
+  assert.throws(() => normalizeAgentBaseUrl("http://api.example.com/v1"), /AGENT_BASE_URL_UNSAFE/);
+  assert.throws(() => normalizeAgentBaseUrl("https://localhost/v1"), /AGENT_BASE_URL_UNSAFE/);
+  assert.throws(() => normalizeAgentBaseUrl("https://user:pw@example.com/v1"), /AGENT_BASE_URL_UNSAFE/);
+  const endpointCalls = [];
+  let turn = 0;
+  const fetchImpl = async (url, options) => {
+    endpointCalls.push({ url: String(url), headers: options.headers, body: JSON.parse(options.body) });
+    const payload = turn++ === 0
+      ? { choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "g1", type: "function", function: { name: "get_public_analysis", arguments: "{}" } }] } }] }
+      : { model: "gemini-3-flash-preview", choices: [{ message: { role: "assistant", content: "อ่านผลวิเคราะห์แล้ว" } }] };
+    return { ok: true, status: 200, json: async () => payload };
+  };
+  const result = await runAgent({ provider: "google", model: "gemini-3-flash-preview", apiKey: "AIza" + "x".repeat(35),
+    prompt: "อ่านผลวิเคราะห์ทั่วไป", query: async () => [], userId: "U1", guildId: "G", fetchImpl,
+    extraTools: [{ type: "function", function: { name: "get_public_analysis", description: "อ่านผลทั่วไป", parameters: { type: "object", properties: {}, additionalProperties: false } } }],
+    extraHandlers: { get_public_analysis: async () => ({ ok: true, run_id: 7 }) }, allowedToolNames: ["get_public_analysis"] });
+  assert.equal(result.answer, "อ่านผลวิเคราะห์แล้ว");
+  assert.equal(result.toolCalls, 1);
+  assert.equal(endpointCalls.length, 2);
+  assert.equal(endpointCalls[0].url, AGENT_PROVIDERS.google.endpoint);
+  assert.match(endpointCalls[0].headers.Authorization, /^Bearer AIza/);
+  assert.equal(endpointCalls[0].body.temperature, undefined);
+  assert.equal(endpointCalls[0].body.max_tokens, undefined);
+  assert.equal(endpointCalls[0].body.tools[0].function.name, "get_public_analysis");
+  assert.ok(endpointCalls[1].body.messages.some(m => m.role === "tool" && /run_id/.test(m.content)));
+  let testUrl = "";
+  let testBody;
+  const ping = await testAgentConnection({ provider: "google", model: "gemini-3-flash-preview", apiKey: "AIza" + "x".repeat(35),
+    fetchImpl: async (url, options) => { testUrl = String(url); testBody = JSON.parse(options.body); assert.match(options.headers.Authorization, /^Bearer /); return { ok: true, status: 200, json: async () => ({ choices: [{ message: { tool_calls: [{ id: "p1", type: "function", function: { name: "agent_connection_ping", arguments: "{}" } }] } }] }) }; } });
+  assert.equal(ping.ok, true);
+  assert.equal(ping.toolCalling, true);
+  assert.equal(testBody.tool_choice, "auto");
+  assert.equal(testBody.tools[0].function.name, "agent_connection_ping");
+  assert.equal(testUrl, AGENT_PROVIDERS.google.endpoint);
+}
+
 // ---------- การเชื่อมกับระบบเดิม ----------
 const read = f => readFile(new URL(`./${f}`, import.meta.url), "utf8");
-const [index, schema, agentJs, actions] = await Promise.all(["index.js", "schema.js", "agent.js", "agent-actions.js"].map(read));
+const [index, schema, agentJs, actions, core, queue] = await Promise.all(["index.js", "schema.js", "agent.js", "agent-actions.js", "agent-core.js", "agent-queue.js"].map(read));
 assert.match(index, /agentActions\.setCommandRunner\(\{ catalog: getAgentCatalog, run: runCommandAsUser \}\)/);
 assert.match(index, /setInterval\(G\(agent\.tickReminders\), 60e3\)/);
+assert.match(index, /setInterval\(G\(agentRuntime\.tickAgentRuntime\), 15e3\)/);
+assert.match(agentJs, /enqueueAgentTask/);
+assert.match(agentJs, /setName\("profile"\)/);
+assert.match(agentJs, /setName\("routine"\)/);
+assert.match(core, /AGENT_QUEUE_FULL/);
+assert.match(core, /tool_choice: "auto"/);
+assert.match(queue, /MAX_ACTIVE/);
+assert.match(queue, /MAX_WAITING/);
 assert.match(index, /serverAccess\.guildInteractionDecision\(base\.guildId, base\.user\?\.id, call\.command, policy\)/, "ผ่านด่านนโยบายเซิร์ฟเวอร์เดียวกับผู้ใช้");
 assert.match(index, /withTimeBudget\(aiBudgetMs, \(\) => onCommand\(i\)\)/);
-for (const table of ["agent_notes", "agent_reminders", "agent_prefs"]) assert.match(schema, new RegExp(`create table if not exists ${table}`));
+for (const table of ["agent_notes", "agent_reminders", "agent_prefs", "agent_api_settings", "agent_profiles", "agent_routines", "agent_jobs"]) assert.match(schema, new RegExp(`create table if not exists ${table}`));
 assert.match(agentJs, /needs|createAgentExtras/);
 assert.match(actions, /prepareCall\(commandRunner\.catalog\(\)/, "ตรวจคำสั่งซ้ำตอนอนุมัติ");
 assert.doesNotMatch(actions, /case "run_command": \{[^}]*skipChecks/);
-console.log("PASS agent assistant: risk policy, validated command calls, facade capture, SSRF-safe fetch, notes/reminders, multi-step loop with forced summary");
+console.log("PASS agent assistant: risk policy, validated command calls, Gemini OpenAI-compatible tools, custom API validation, profiles, routines, SSRF-safe fetch, notes/reminders and multi-step loop");

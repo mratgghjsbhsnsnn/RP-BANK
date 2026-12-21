@@ -42,7 +42,8 @@ import * as economy from "./economy.js";
 import * as ra from "./reanalysis.js";
 import * as aimodels from "./aimodels.js";
 import * as ani from "./ani.js";                  // อานี: ผู้ช่วยสนทนาแบบ @mention แยกจาก AI วิเคราะห์หลัก
-import * as agent from "./agent.js";                // อานี Agent: API Key รายผู้ใช้ เข้ารหัสก่อนเก็บใน D1
+import * as agent from "./agent.js";
+import * as agentRuntime from "./agent-runtime.js";       // Personal Agent: persistent job queue
 import * as recheck from "./currency-recheck.js";
 import * as featc from "./featcontract.js";          // v5.0 สัญญาระบบตลาดโลก/เศรษฐกิจขยาย (แยกจากสัญญาหลัก ไม่ลบของเดิม)
 import * as commerce from "./commerce.js";            // v5.0 ตลาดการค้าโลก ดีล เจรจา บอทกลาง และศุลกากร
@@ -87,19 +88,25 @@ async function pairPts(a, b) {
 }
 
 async function rateEmbed(c) {
+  const paused = await rest.isCurrencyFrozen(c.code).catch(() => false);
   const hs = await histPts(c.code, 30), pts = hs.map(h => h.rate), last = hs.at(-1), zero = !(c.rate > 0);
   const d = pts.length > 1 ? pct(c.rate, pts.at(-2)) : 0, tr = pts.length > 1 ? pct(c.rate, pts[0]) : 0;
   let det = null; try { det = last?.detail ? JSON.parse(last.detail) : null; } catch { /* ignore */ }
-  const e = new EmbedBuilder().setColor(zero ? COL.gray : d >= 0 ? COL.up : COL.down)
-    .setTitle(`รายงานอัตราแลกเปลี่ยน · ${c.code} (${c.name})`)
-    .setDescription(`**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(c.rate)} USD` +
-      (zero ? "\nสกุลเงินนี้สูญเสียมูลค่าทั้งหมด" : `\n1 USD เท่ากับ ${fmt(1 / c.rate)} ${c.code}`) +
-      (c.kind === "gold" ? "\nราคาตลาดโลกจริง (ต่อทรอยออนซ์) · ดูราคาท้องถิ่นด้วย /gold price" : c.locked ? "\nสถานะ: ผู้ดูแลระบบกำหนดอัตราคงที่" : ""))
-    .addFields(
+  const fields = paused
+    ? [{ name: "สถานะการดำเนินงาน", value: "(พัก) · ค่าเงินหยุดนิ่ง ณ เวลาที่เริ่มพัก ไม่มีการเปลี่ยนแปลงหรือวิเคราะห์ระหว่างพัก", inline: true }]
+    : [
       { name: "การเปลี่ยนแปลงเมื่อเทียบกับรอบก่อนหน้า", value: `${dir(d)} ${sgn(d)}`, inline: true },
       { name: "แนวโน้ม (30 รายการล่าสุด)", value: `${dir(tr)} ${sgn(tr)}`, inline: true },
-      { name: "ประเทศ", value: c.country || "-", inline: true });
-  if (det?.factors?.length) e.addFields({ name: "ปัจจัยสำคัญ", value: det.factors.slice(0, 3).map(f => `${SRC_TH[f.src] || f.src}: ${f.label} (${sgn(f.effect_pct)})`).join("\n").slice(0, 900) });
+    ];
+  fields.push({ name: "ประเทศ", value: c.country || "-", inline: true });
+  const e = new EmbedBuilder().setColor(zero ? COL.gray : d >= 0 ? COL.up : COL.down)
+    .setTitle(`รายงานอัตราแลกเปลี่ยน · ${c.code}${paused ? " (พัก)" : ""} (${c.name})`)
+    .setDescription(`**อัตราแลกเปลี่ยนปัจจุบัน**\n# ${fmt(c.rate)} USD` +
+      (paused ? "\nสถานะ: (พัก) · อัตราถูกตรึง ณ เวลาที่เริ่มพัก และจะเริ่มเดินต่อจากเวลาปัจจุบันเมื่อกลับมา" : "") +
+      (zero ? "\nสกุลเงินนี้สูญเสียมูลค่าทั้งหมด" : `\n1 USD เท่ากับ ${fmt(1 / c.rate)} ${c.code}`) +
+      (c.kind === "gold" ? "\nราคาตลาดโลกจริง (ต่อทรอยออนซ์) · ดูราคาท้องถิ่นด้วย /gold price" : c.locked ? "\nสถานะ: ผู้ดูแลระบบกำหนดอัตราคงที่" : ""))
+    .addFields(...fields);
+  if (!paused && det?.factors?.length) e.addFields({ name: "ปัจจัยสำคัญ", value: det.factors.slice(0, 3).map(f => `${SRC_TH[f.src] || f.src}: ${f.label} (${sgn(f.effect_pct)})`).join("\n").slice(0, 900) });
   if (c.owner_id) e.addFields({ name: "เจ้าของสกุลเงิน", value: `<@${c.owner_id}>`, inline: true });
   if (c.kind === "union") { const ms = await q("select country from union_members where union_code=? and status='active'", [c.code]); if (ms.length) e.addFields({ name: "ประเทศสมาชิก", value: ms.map(m => m.country).join(", ").slice(0, 900) }); }
   if (last?.reason) e.addFields({ name: "เหตุผลของการเปลี่ยนแปลงล่าสุด", value: last.reason.slice(0, 500) });
@@ -225,7 +232,8 @@ const fx = s => `${s.countries.length} ประเทศ${s.countries.length ? 
 async function evFloor(maxId) { const f = Number(await getMeta("ev_floor")) || 0; return f > maxId ? 0 : f; }   // ทุกข้อความที่ id ไม่เกินค่านี้วิเคราะห์ครบแล้ว: ไม่ต้องสแกนซ้ำ (กิน D1 น้อยลงมาก)
 async function collect(run, reps) {
   // โหมดวิเคราะห์ย้อนหลัง: ข้อความของรอบนี้ส่งมาในหน่วยความจำ (ไม่เขียนลง D1 เพื่อประหยัดโควตา)
-  const ev = run.mem ? run.mem.events : await q("select author,author_id,channel,channel_id,content,msg_id,ref_id,created_at from events where analyzed=0 and id>? and id<=? order by id", [await evFloor(run.to_id), run.to_id]);
+  const rawEvents = run.mem ? run.mem.events : await q("select author,author_id,channel,channel_id,content,msg_id,ref_id,created_at from events where analyzed=0 and id>? and id<=? order by id", [await evFloor(run.to_id), run.to_id]);
+  const ev = await rest.excludeEventsDuringRest(rawEvents).catch(e => { console.error("[rest] กรองข้อความระหว่างพักไม่สำเร็จ:", e.message); return rawEvents; });
   const idx = new Map(), items = [], info = new Map(), messageRefs = [];
   let n = 0, notes = 0, sys = 0;
   for (const e of ev) {
@@ -395,7 +403,9 @@ async function markReviewedMessages(refs = []) {
 async function processRun(run) {
   console.log(`[analysis] เริ่มรอบที่ ${run.id} (${run.key || ""})`);
   if (run.replay) await replayProgress(run, "กำลังเตรียมรอบวิเคราะห์", `เตรียมข้อมูล ${run.mem?.events?.length || 0} ข้อความ และรายการสกุลเงินที่เกี่ยวข้อง`);
-  const frozenAtStart = await rest.frozenCodesNow().catch(e => { console.error("[rest] อ่านสกุลเงินที่แช่แข็งไม่สำเร็จ:", e.message); return new Set(); });
+  const runStartedMs = Date.parse(String(run.started_at || "").replace(" ", "T") + "Z");
+  const runFromMs = Number.isFinite(runStartedMs) ? runStartedMs : Date.now();
+  const frozenAtStart = await rest.frozenCodesDuring(runFromMs, Date.now()).catch(e => { console.error("[rest] อ่านช่วงพักที่ทับรอบวิเคราะห์ไม่สำเร็จ:", e.message); return new Set(); });
   const all = (await q("select code,name,country,rate,coalesce(initial_rate,rate) as initial_rate,locked,coalesce(kind,'rp') as kind,created_at from currencies order by code"))
     .filter(c => !frozenAtStart.has(String(c.code).toUpperCase()))
     .filter(c => !run.replay || !c.created_at || Date.parse(String(c.created_at).replace(" ", "T") + "Z") <= run.replay.atMs);
@@ -421,6 +431,7 @@ async function processRun(run) {
   else {
     await replayProgress(run, "กำลังรวบรวมและคัดกรองข้อมูล", "จัดกลุ่มข้อความจากผู้เล่น บันทึกสถานการณ์ และปฏิกิริยาที่เกี่ยวข้อง");
     const reps = await loadReps(), collected = await collect(run, reps), inp0 = await filterInput(collected);
+    if (!run.replay) await rest.recordRollActivity(inp0.kept || []).catch(e => console.error("[rest] บันทึกกิจกรรมโรลรายเดือนไม่สำเร็จ:", e.message));
     console.log(`[analysis][pipeline] รอบ ${run.id}: รับ ${inp0.count.received || 0} ข้อความ · AI จัดประเภทแล้ว ${inp0.count.reviewed || 0}/${inp0.count.received || 0} · ส่งต่อวิเคราะห์เหตุการณ์ ${inp0.count.kept || 0} · OOC ที่ตรวจแล้ว ${inp0.count.chat || 0} · ข้อความถูกตัดก่อน AI ${inp0.count.omittedBeforeAi ?? "ไม่ทราบ"} · แรงสนับสนุน ${inp0.rlItems.length} ข้อความ`);
     // ประเมินการสวมบทบาทแก้สถานการณ์หลังเหตุการณ์ ข้อความที่ใช้แล้วถูกตัดออกจากข่าว (ใช้ครั้งเดียว)
     const rem = await assessRemedies(inp0.kept), inp = rem.used.size ? { ...inp0, ...rebuild(inp0, rem.used) } : inp0;
@@ -480,6 +491,28 @@ async function processRun(run) {
       if (world) await setMeta("world", world);
       await setMeta("issues_ongoing", JSON.stringify(issues.filter(x => x.ongoing).slice(0, 8)));
     }
+    // ถ้าประเทศเริ่มพักระหว่างรอบวิเคราะห์ ให้ตัดรหัสนั้นออกจากผลและรายงานทั้งรอบ
+    const frozenForRun = await rest.frozenCodesDuring(runFromMs, Date.now()).catch(() => new Set());
+    if (frozenForRun.size && issues.length) {
+      const keys = issue => [...new Set([...(issue.affected || []), ...(issue.related || []), ...(issue.parties || []), ...(issue.accepted_by || []),
+        issue.proposer, ...Object.keys(issue.panel?.direct || {}), ...(issue.panel?.spill || []).map(x => x.code)].filter(Boolean).map(x => String(x).toUpperCase()))];
+      issues = issues.map(issue => ({ source: issue, refs: keys(issue) }))
+        .filter(x => !x.refs.length || x.refs.some(code => !frozenForRun.has(code)))
+        .map(({ source: issue }) => {
+          const direct = Object.fromEntries(Object.entries(issue.panel?.direct || {}).filter(([code]) => !frozenForRun.has(String(code).toUpperCase())));
+          const panel = issue.panel ? { ...issue.panel, direct, spill: (issue.panel.spill || []).filter(x => !frozenForRun.has(String(x.code).toUpperCase())) } : issue.panel;
+          return { ...issue,
+            affected: (issue.affected || []).filter(code => !frozenForRun.has(String(code).toUpperCase())),
+            related: (issue.related || []).filter(code => !frozenForRun.has(String(code).toUpperCase())),
+            parties: (issue.parties || []).filter(code => !frozenForRun.has(String(code).toUpperCase())),
+            accepted_by: (issue.accepted_by || []).filter(code => !frozenForRun.has(String(code).toUpperCase())),
+            proposer: issue.proposer && frozenForRun.has(String(issue.proposer).toUpperCase()) ? undefined : issue.proposer,
+            panel,
+          };
+        });
+      world = worldSituationFromIssues(issues) || (issues.length ? world : "");
+      await setMeta("issues_ongoing", JSON.stringify(issues.filter(x => x.ongoing).slice(0, 8)));
+    }
     await q("update analysis_runs set issues=?, world=?, sources=? where id=?", [JSON.stringify(issues), world, JSON.stringify(counts), run.id]);
   }
   let failed = 0, ai = false;
@@ -488,7 +521,7 @@ async function processRun(run) {
   let aiFallbackBatches = 0;
   if (run.replay) await replayProgress(run, "กำลังประเมินผลต่อค่าเงิน", `เตรียมประเมิน ${todo.length} สกุลเงินที่เข้าเกณฑ์ โดยใช้ผลวิเคราะห์ข่าวชุดเดียวกัน`);
   for (let k = 0; k < todo.length; k += 8) {
-    const frozenNow = await rest.frozenCodesNow().catch(() => new Set());
+    const frozenNow = await rest.frozenCodesDuring(runFromMs, Date.now()).catch(() => new Set());
     const slice = todo.slice(k, k + 8).filter(c => !frozenNow.has(String(c.code).toUpperCase()));
     if (!slice.length) continue;
     const codes = new Set(slice.map(c => c.code));
@@ -655,7 +688,7 @@ async function processRun(run) {
       .setDescription(`เหตุการณ์ **${r.title}**\nคะแนนการแก้ไข **${Math.round(r.score * 100)}/100** · ค่าเงินฟื้นกลับ ${sgn(r.ch)} (แก้ไขสะสม ${Math.round(r.recovered * 100)}%)\n${r.reason}${r.gaps ? `\nสิ่งที่ยังไม่ได้แก้: ${r.gaps}` : ""}`).setFooter(foot())] }).catch(() => {});
     if ((counts.remedies || []).length) { counts.remedyNotified = true; await q("update analysis_runs set sources=? where id=?", [JSON.stringify(counts), run.id]); }
   }
-  const frozenBeforeReport = await rest.frozenCodesNow().catch(() => new Set());
+  const frozenBeforeReport = await rest.frozenCodesDuring(runFromMs, Date.now()).catch(() => new Set());
   const changes = (await q("select code,old_rate as o,new_rate as n,severity,confidence,reason,factors from analysis_log where run_id=?", [run.id]))
     .filter(x => !frozenBeforeReport.has(String(x.code).toUpperCase()));
   const evts = await q("select code,title,impact from awb_events where status='accepted' and decided_at >= datetime('now','-1 day') order by id desc limit 10");
@@ -1360,16 +1393,22 @@ async function onCommand(i) {
     if (n === "market") {
       const rs = await q("select c.code,c.name,c.rate,(select h.rate from rate_history h where h.code=c.code order by h.id desc limit 1 offset 1) as prev from currencies c where c.code!='USD' and coalesce(c.kind,'rp')!='gold'");
       if (!rs.length) return say("ยังไม่มีสกุลเงินในตลาด");
-      const ms = rs.map(r => ({ ...r, p: r.prev ? pct(r.rate, r.prev) : 0 })).sort((a, b) => b.p - a.p);
-      const top = [...ms.slice(0, 6), ...ms.slice(-6)].filter((x, k, arr) => arr.findIndex(y => y.code === x.code) === k);
-      const line = x => `${x.code} ${fmt(x.rate)} USD (${dir(x.p)} ${sgn(x.p)})`;
+      const frozen = await rest.frozenCodesNow().catch(() => new Set());
+      const ms = rs.map(r => ({ ...r, paused: frozen.has(String(r.code).toUpperCase()), p: r.prev ? pct(r.rate, r.prev) : 0 })).sort((a, b) => b.p - a.p);
+      const activeMarket = ms.filter(x => !x.paused);
+      const pausedMarket = ms.filter(x => x.paused);
+      const top = [...activeMarket.slice(0, 6), ...activeMarket.slice(-6)].filter((x, k, arr) => arr.findIndex(y => y.code === x.code) === k);
+      const line = x => `${x.code}${x.paused ? " (พัก)" : ""} ${fmt(x.rate)} USD${x.paused ? " · คงสภาพเดิม" : ` (${dir(x.p)} ${sgn(x.p)})`}`;
+      const valueTop = [...ms].sort((a, b) => b.rate - a.rate).slice(0, 5).map(line).join("\n") || "-";
       const e = new EmbedBuilder().setColor(COL.blue).setTitle("ภาวะตลาดสกุลเงิน AWB")
-        .setDescription(`จำนวนสกุลเงินในระบบ ${rs.length} สกุล (สูญเสียมูลค่าทั้งหมด ${rs.filter(r => !(r.rate > 0)).length} สกุล)`)
+        .setDescription(`จำนวนสกุลเงินในระบบ ${rs.length} สกุล (พัก ${pausedMarket.length} สกุล · สูญเสียมูลค่าทั้งหมด ${rs.filter(r => !(r.rate > 0)).length} สกุล)`)
         .addFields(
-          { name: "สกุลเงินที่แข็งค่าสูงสุด", value: ms.slice(0, 5).filter(x => x.p > 0).map(line).join("\n") || "-" },
-          { name: "สกุลเงินที่อ่อนค่าสูงสุด", value: ms.slice(-5).reverse().filter(x => x.p < 0).map(line).join("\n") || "-" },
-          { name: "สกุลเงินที่มีมูลค่าสูงสุด", value: [...rs].sort((a, b) => b.rate - a.rate).slice(0, 5).map(x => `${x.code} ${fmt(x.rate)} USD`).join("\n") })
-        .setImage(barURL(top.map(x => x.code), top.map(x => +x.p.toFixed(2)))).setFooter(foot()).setTimestamp();
+          { name: "สกุลเงินที่แข็งค่าสูงสุด", value: activeMarket.filter(x => x.p > 0).slice(0, 5).map(line).join("\n") || "-" },
+          { name: "สกุลเงินที่อ่อนค่าสูงสุด", value: activeMarket.filter(x => x.p < 0).slice(-5).reverse().map(line).join("\n") || "-" },
+          { name: "สกุลเงินที่มีมูลค่าสูงสุด", value: valueTop });
+      if (pausedMarket.length) e.addFields({ name: "สกุลเงินที่กำลังพัก", value: pausedMarket.slice(0, 15).map(line).join("\n").slice(0, 1000) || "-" });
+      if (top.length) e.setImage(barURL(top.map(x => x.code), top.map(x => +x.p.toFixed(2))));
+      e.setFooter(foot()).setTimestamp();
       if (E.SITE_URL) e.setURL(E.SITE_URL);
       return say({ embeds: [e] });
     }
@@ -1878,12 +1917,16 @@ async function finishStartup() {
     await countryForums.refresh();
     console.log(`พร้อมใช้งาน: ${bot.user.tag} | ห้องที่อ่าน ${watch.size} | Forum สถานการณ์โลก ${countryForums.mappingCount()} | ยกเว้น ${ignore.size}`);
   } catch (e) { console.error("เชื่อมฐานข้อมูลไม่สำเร็จ:", e.message); }
+  // ปลดช่วงพักที่หมดเวลา/กู้คืนงาน resumption ก่อนเริ่ม scheduler ใด ๆ เพื่อกัน catch-up ย้อนหลัง
+  await rest.sweepExpiredStints().catch(e => console.error("[rest] startup resume:", e.message));
   setTimeout(G(ensureDaily), 45000);
   setTimeout(G(roles.autoSyncAll), 60000);                        // ให้ยศย้อนหลังครบทุกสกุลเงินเองเมื่อบอทเริ่มทำงาน
   setTimeout(G(events.tick), 90000);
+  setTimeout(G(agentRuntime.tickAgentRuntime), 30000);
   setTimeout(G(contractMod.autoRollout), 150000);                 // ส่งสัญญาฉบับใหม่ให้ทุกคนย้อนหลังครั้งเดียวหลังอัปเกรด
   setTimeout(G(phases.tick), 20000);
-  setTimeout(G(rest.sendUpgradeOffers), 12000);                 // แจ้งผู้ที่กำลังพักจากระบบเดิมให้เลือกขยายถึง 3 เดือน
+  setTimeout(G(rest.sendUpgradeOffers), 12000);                 // แจ้งผู้ที่กำลังพักจากระบบเดิมให้เลือกขยายช่วงพัก
+  setTimeout(G(rest.sweepExpiredStints), 18000);                 // ปลดพักอัตโนมัติและเริ่มประเทศใหม่จากรอบปัจจุบัน
 }
 bot.on(Events.GuildCreate, g => {
   if (guildRegistryReady) handleGuildJoin(g);
@@ -2162,9 +2205,11 @@ bot.on(Events.InteractionCreate, async i => {
 
 cron.schedule("0 * * * *", G(ensureDaily), { timezone: TZN });           // วิเคราะห์ทุกต้นชั่วโมง
 setInterval(G(events.tick), 10 * 60e3);                                   // สุ่มเหตุการณ์ตามแผน (รัฐ/หลายประเทศ/ทุกประเทศ) ตรวจทุก 10 นาที
+setInterval(G(rest.sweepExpiredStints), 60e3);                            // ตรวจหมดเวลาพักและสะสมโบนัสรายปีโดยไม่ต้องรันคำสั่ง
 setInterval(G(phases.tick), 60e3);
 setInterval(G(union.tickTreasury), 60e3);                           // เรียกเก็บค่าธรรมเนียมสหภาพตามรอบปีอนิจิน (ต้องได้รับความยินยอมก่อน)
-setInterval(G(agent.tickReminders), 60e3);                               // เตือนความจำของผู้ช่วยส่วนตัว (/agent)
+setInterval(G(agent.tickReminders), 60e3);
+setInterval(G(agentRuntime.tickAgentRuntime), 15e3);                 // Persistent Personal Agent queue: daily routines and concurrent jobs
 setInterval(G(unionCooperation.tick), 10 * 60e3);                     // หมดอายุและปิดแผ่นสัญญาร่วมของสหภาพ
 setInterval(G(treasury.sweepPending), 60e3);
 setTimeout(G(() => cleanupInboxes()), 20e3);                                // ลบช่องส่วนตัวที่บอทเคยสร้างเกินจำเป็น (ครั้งแรกหลังอัปเดต)
