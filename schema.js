@@ -538,22 +538,6 @@ export const SCHEMA = [
      resumed_at text not null,
      processed_at text
    );`,
-  `create table if not exists rest_annual_rewards (
-     user_id text not null,
-     earned_year integer not null,
-     bonus_days integer not null default 10,
-     created_at text default (datetime('now')),
-     primary key (user_id,earned_year)
-   );`,
-  `create table if not exists rest_roll_months (
-     user_id text not null,
-     code text not null,
-     year integer not null,
-     month integer not null,
-     first_event_at text not null,
-     primary key (user_id,code,year,month)
-   );`,
-  `create index if not exists ix_rest_roll_months_year on rest_roll_months(user_id,code,year);`,
   // ห้อง Ticket จากปุ่มแผง: ใช้ตารางของตัวเอง เพราะฐานข้อมูลเดิมมี support_tickets โครงสร้างเก่า (subject NOT NULL)
   `create table if not exists ticket_rooms (
      id text primary key,
@@ -1262,7 +1246,7 @@ export async function ensureIndexes() {
   if (!existing.has("ix_rx_pending") && reactionColumns.has("created_at") && reactionColumns.has("analyzed")) {
     statements.push("create index if not exists ix_rx_pending on reactions(created_at) where analyzed=0");
   }
-  for (let offset = 0; offset < statements.length; offset += 18) await qBatch(statements.slice(offset, offset + 18));
+  if (statements.length) await qBatch(statements);
   if (statements.length) console.log("[schema] สร้างดัชนีเพื่อลดการสแกน D1:", statements.length);
   return statements.map(sql => sql.match(/index if not exists ([a-z0-9_]+)/i)?.[1]).filter(Boolean);
 }
@@ -1551,54 +1535,6 @@ async function verifyCriticalSchema() {
   if (!pendingOwnerIndex) throw new Error("ยังไม่ได้ติดตั้งดัชนีป้องกันคำขอเปิดสกุลเงินซ้อนกันของเจ้าของ (ux_contract_pending_owner)");
 }
 
-const REST_FREEZE_COLUMNS = Object.freeze({
-  economies: ["code"], econ_ext: ["code"], econ_debts: ["code", "lender"], econ_loans: ["borrower", "lender"],
-  econ_history: ["code"], econ_log: ["code"], treasury_ledger: ["code"], economy_fiscal_years: ["code"],
-  economy_tick_runs: ["code"], economy_lender_payments: ["debtor_code", "lender_code"], treasury_pending: ["code"],
-  treasury_investments: ["code"], economic_network_events: ["origin_node", "counterparty_node"],
-  economic_network_effects: ["target_code"], economic_network_edges: ["from_node", "to_node"],
-  pressures: ["code"], pressure_log: ["code"], pressure_state: ["code"], wb_log: ["code"],
-  fiscal_review_log: ["code"], bubble_contagion_log: ["origin_code", "target_code"], bubble_crisis: ["code"], war_ops: ["attacker_code", "target_code"],
-  event_remedy_log: ["code"], currency_bubble_events: ["code"], disputes: ["code"], drift_state: ["code"],
-  rate_phases: ["code"], strategic_shield_locks: ["code"], strategic_shields: ["code"],
-  strategic_plans: ["attacker_code", "target_code"], strategic_operations: ["attacker_code", "target_code"],
-  strategy_actions: ["code", "target_code"], attacks: ["attacker_code", "target_code"],
-  awb_events: ["code"], coop_proposals: ["proposer_code", "target_code"], contracts: ["code"],
-  gold_state: ["code"], gold_log: ["code"], bubble_trims: ["code"], bubble_admin_log: ["code"],
-  trade_listings: ["seller_code"], trade_deals: ["buyer_code", "seller_code"], trade_events: ["actor_code"],
-  trade_lots: ["code"], trades: ["code"], trade_flags: ["code"],
-  currency_regions: ["code"], account_admin_log: ["code"], history_archives: ["code"],
-  union_members: ["member_code"], union_cooperation_contracts: ["target_code"],
-  union_cooperation_signers: ["member_code"], union_economic_ledger: ["member_code"], union_rp_pending: ["member_code"],
-  currency_roles: ["code"], role_grants: ["code"], edit_log: ["code"],
-});
-
-function restFreezeTerm(alias, column) {
-  return `(${alias}.${column} is not null and exists (
-    select 1 from rest_stints r left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
-    where upper(coalesce(r.currency_code,c.code))=upper(${alias}.${column})
-      and r.started_at<=datetime('now') and r.ends_at>datetime('now')
-      and (r.ended_at is null or r.ended_at>datetime('now'))))`;
-}
-
-async function ensureRestWorldFreezeTriggers() {
-  const statements = [];
-  for (const [table, columns] of Object.entries(REST_FREEZE_COLUMNS)) {
-    const oldSet = `(${columns.map(c => restFreezeTerm("old", c)).join(" or ")})`;
-    const newSet = `(${columns.map(c => restFreezeTerm("new", c)).join(" or ")})`;
-    const safe = table.replace(/[^a-z0-9_]/gi, "_");
-    statements.push(
-      `create trigger if not exists trg_rest_world_stop_${safe}_insert before insert on ${table}
-       when ${newSet} begin select raise(ignore); end`,
-      `create trigger if not exists trg_rest_world_stop_${safe}_update before update on ${table}
-       when ${oldSet} or ${newSet} begin select raise(ignore); end`,
-      `create trigger if not exists trg_rest_world_stop_${safe}_delete before delete on ${table}
-       when ${oldSet} begin select raise(ignore); end`,
-    );
-  }
-  for (let offset = 0; offset < statements.length; offset += 18) await qBatch(statements.slice(offset, offset + 18));
-}
-
 export async function ensureSchema() {
   // สร้างตาราง/ดัชนีตามลำดับเดิมเป็นกลุ่ม ลดคำขอ HTTP จากหนึ่งครั้งต่อคำสั่ง
   // ทุก statement ในชุดนี้เป็น CREATE ... IF NOT EXISTS จึงเรียกซ้ำได้อย่างปลอดภัย
@@ -1759,7 +1695,6 @@ export async function ensureSchema() {
               and r.started_at<=datetime('now') and r.ends_at>datetime('now') and (r.ended_at is null or r.ended_at>datetime('now')));
       end`,
   ]);
-  await ensureRestWorldFreezeTriggers();
   await q("delete from currency_action_locks where locked_at <= datetime('now','-5 minutes')");
   // บันทึกข้อความ Discord แบบ idempotent: ถ้า request timeout หลัง D1 commit แล้ว
   // การส่ง batch เดิมซ้ำต้องไม่สร้าง event ซ้ำจาก msg_id เดิม

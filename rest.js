@@ -3,14 +3,10 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, EmbedBuilder } from "discord.js";
 import { q, qBatch, getMeta, setMeta, hasAdmin, sqlTime, TZN, COL, foot, dm, sq } from "./lib.js";
 import { RULES } from "./rules.js";
-import { slotNow } from "./anijin-time.js";
 
 export const DAY = 86400e3;
 const CFG = RULES.rest;
-const parseSql = s => {
-  const raw = String(s || "");
-  return Date.parse(/[zZ]$|[+-]\d\d:\d\d$/.test(raw) ? raw : raw.replace(" ", "T") + "Z");
-};
+const parseSql = s => Date.parse(String(s).replace(" ", "T") + "Z");
 
 /** ส่วนต่างของเวลาท้องถิ่นกับ UTC ณ เวลานั้น (มิลลิวินาที) */
 export function tzOffsetMs(ms, tz = "Asia/Bangkok") {
@@ -57,17 +53,16 @@ export const idleDaysAdjusted = (lastActiveMs, nowMs, stints) =>
 export const isRestingAt = (stints, nowMs) => (stints || []).some(s => s.from <= nowMs && nowMs < s.to);
 
 /** โควต้าสะสมในปีปฏิทิน: 7 เดือนต่อปี คิดสัดส่วนจากความยาวปีจริง */
-export function quotaState(stints, nowMs, quotaMonths = CFG.quotaMonths, tz = TZN, bonusDays = 0) {
+export function quotaState(stints, nowMs, quotaMonths = CFG.quotaMonths, tz = TZN) {
   const b = yearBounds(nowMs, tz), monthMs = (b.end - b.start) / 12;
-  const bonusMs = Math.max(0, Number(bonusDays) || 0) * DAY;
-  const baseQuotaMs = monthMs * quotaMonths, quotaMs = baseQuotaMs + bonusMs, usedMs = restedMs(stints, b.start, b.end);
+  const quotaMs = monthMs * quotaMonths, usedMs = restedMs(stints, b.start, b.end);
   const usedMonths = usedMs / monthMs, remainingMonths = Math.max(0, (quotaMs - usedMs) / monthMs);
-  return { ...b, monthMs, baseQuotaMs, bonusMs, bonusDays: bonusMs / DAY, quotaMs, usedMs, usedMonths, remainingMonths, quotaMonths,
+  return { ...b, monthMs, quotaMs, usedMs, usedMonths, remainingMonths, quotaMonths,
     usedDays: usedMs / DAY, remainingDays: Math.max(0, quotaMs - usedMs) / DAY, remainingMs: Math.max(0, quotaMs - usedMs) };
 }
 
 /** ตรวจเริ่มพักเป็นจำนวนวัน โดยเพดานจริงไม่เกิน 3 เดือนปฏิทิน และคิดโควต้าแยกตามปี */
-export function planStint(stints, nowMs, days, { quotaMonths = CFG.quotaMonths, maxStintMonths = CFG.maxStintMonths, maxStintDays = CFG.maxStintDays, bonusDays = 0 } = {}, tz = TZN) {
+export function planStint(stints, nowMs, days, { quotaMonths = CFG.quotaMonths, maxStintMonths = CFG.maxStintMonths, maxStintDays = CFG.maxStintDays } = {}, tz = TZN) {
   if (!Number.isInteger(days) || days < 1) return { ok: false, why: "ระยะเวลาพักต้องเป็นจำนวนวันเต็มตั้งแต่ 1 วันขึ้นไป" };
   if (days > maxStintDays) return { ok: false, why: `กรอกได้สูงสุด ${maxStintDays} วัน และต้องไม่เกิน ${maxStintMonths} เดือนปฏิทินต่อครั้ง` };
   if (isRestingAt(stints, nowMs)) return { ok: false, why: "ท่านกำลังพักสกุลเงินนี้อยู่แล้ว" };
@@ -77,25 +72,25 @@ export function planStint(stints, nowMs, days, { quotaMonths = CFG.quotaMonths, 
     return { ok: false, why: `ช่วงเวลานี้เกินเพดาน ${maxStintMonths} เดือนปฏิทิน จากวันนี้พักได้ไม่เกิน ${maxDays} วัน` };
   }
   for (let b = yearBounds(from, tz); b.start < to; b = yearBounds(b.end, tz)) {
-    const monthMs = (b.end - b.start) / 12, limit = monthMs * quotaMonths + Math.max(0, Number(bonusDays) || 0) * DAY;
+    const monthMs = (b.end - b.start) / 12, limit = monthMs * quotaMonths;
     const used = restedMs(stints, b.start, b.end), add = overlapMs(from, to, b.start, b.end);
     if (used + add > limit + 1) {
-      const leftDays = Math.max(0, (limit - used) / DAY);
-      return { ok: false, why: `โควต้าพักปี ${b.year} เหลือ ${leftDays.toFixed(1)} วัน (พื้นฐาน ${quotaMonths} เดือน + โบนัสสะสม ${Math.max(0, Number(bonusDays) || 0)} วัน) ลดจำนวนวัน หรือรอรับโบนัสปีถัดไป` };
+      const left = Math.max(0, (limit - used) / monthMs);
+      return { ok: false, why: `โควต้าพักปี ${b.year} เหลือ ${left.toFixed(1)} เดือน (กำหนด ${quotaMonths} เดือนต่อปี) ลดจำนวนวัน หรือใช้โควต้าปีถัดไปก่อน` };
     }
   }
   return { ok: true, from, to, days };
 }
 
 /** ตรวจโควต้าส่วนที่จะต่อเพิ่มจากวันสิ้นสุดเดิมไปถึงเพดาน 3 เดือน */
-export function planExtension(stints, oldEndMs, newEndMs, { quotaMonths = CFG.quotaMonths, bonusDays = 0 } = {}, tz = TZN) {
+export function planExtension(stints, oldEndMs, newEndMs, { quotaMonths = CFG.quotaMonths } = {}, tz = TZN) {
   if (!(newEndMs > oldEndMs)) return { ok: false, why: "ช่วงพักนี้ครบกำหนดสูงสุด 3 เดือนแล้ว" };
   for (let b = yearBounds(oldEndMs, tz); b.start < newEndMs; b = yearBounds(b.end, tz)) {
-    const monthMs = (b.end - b.start) / 12, limit = monthMs * quotaMonths + Math.max(0, Number(bonusDays) || 0) * DAY;
+    const monthMs = (b.end - b.start) / 12, limit = monthMs * quotaMonths;
     const used = restedMs(stints, b.start, b.end), add = overlapMs(oldEndMs, newEndMs, b.start, b.end);
     if (used + add > limit + 1) {
-      const left = Math.max(0, (limit - used) / DAY);
-      return { ok: false, why: `โควต้าปี ${b.year} ไม่พอสำหรับการขยายให้ครบ 3 เดือน (เหลือ ${left.toFixed(1)} วัน) วันสิ้นสุดเดิมจะไม่เปลี่ยน` };
+      const left = Math.max(0, (limit - used) / monthMs);
+      return { ok: false, why: `โควต้าปี ${b.year} ไม่พอสำหรับการขยายให้ครบ 3 เดือน (เหลือ ${left.toFixed(1)} เดือน) วันสิ้นสุดเดิมจะไม่เปลี่ยน` };
     }
   }
   return { ok: true };
@@ -144,123 +139,6 @@ export async function isCurrencyFrozen(code, nowMs = Date.now()) {
   return !!row;
 }
 
-/** สกุลเงินที่มีช่วงพักทับกับหน้าต่างเวลาของงานวิเคราะห์: กันงานค้างนำข้อมูลช่วงพักมาคำนวณหลังกลับมา */
-export async function frozenCodesDuring(fromMs, toMs = Date.now()) {
-  const from = sqlTime(fromMs), to = sqlTime(toMs);
-  const rows = await q(`select distinct coalesce(r.currency_code,c.code) as code from rest_stints r
-    left join currencies c on c.owner_id=r.user_id and coalesce(c.kind,'rp')='rp'
-    where coalesce(r.currency_code,c.code) is not null and coalesce(r.currency_code,c.code)!='USD'
-      and r.started_at<? and min(r.ends_at,coalesce(r.ended_at,r.ends_at))>?`, [to, from]);
-  return new Set(rows.map(r => String(r.code).toUpperCase()));
-}
-
-/** กรองข้อความโรลของเจ้าของและผู้แทนที่ส่งระหว่างพักออกถาวร */
-export async function excludeEventsDuringRest(events) {
-  if (!Array.isArray(events) || !events.length) return events || [];
-  const [rests, roles] = await Promise.all([
-    stintMap().catch(() => new Map()),
-    q(`select c.owner_id as country_owner,r.user_id as actor_id from representatives r
-       join currencies c on c.code=r.code where coalesce(c.kind,'rp')='rp' and c.owner_id is not null`).catch(() => []),
-  ]);
-  const ownersByActor = new Map();
-  for (const [owner] of rests) ownersByActor.set(String(owner), new Set([String(owner)]));
-  for (const r of roles) {
-    const set = ownersByActor.get(String(r.actor_id)) || new Set();
-    set.add(String(r.country_owner)); ownersByActor.set(String(r.actor_id), set);
-  }
-  return events.filter(e => {
-    if (!e?.author_id || !e?.created_at) return true;
-    const owners = ownersByActor.get(String(e.author_id));
-    if (!owners?.size) return true;
-    const when = parseSql(e.created_at);
-    if (!Number.isFinite(when)) return true;
-    return ![...owners].every(owner => isRestingAt(rests.get(owner), when));
-  });
-}
-
-const localYearMonth = (ms, tz = TZN) => {
-  const d = new Date(ms + tzOffsetMs(ms, tz));
-  return d.getUTCFullYear() * 12 + d.getUTCMonth();
-};
-
-/** เก็บเดือนที่มีโรลที่ผ่านตัวคัดกรองแล้วแบบถาวร ก่อน events เก่าถูกล้าง */
-export async function recordRollActivity(events) {
-  if (!Array.isArray(events) || !events.length) return 0;
-  const mappings = await q(`select owner_id as user_id,code from currencies
-      where owner_id is not null and coalesce(kind,'rp')='rp'
-    union
-    select c.owner_id as user_id,r.code from representatives r
-      join currencies c on c.code=r.code where c.owner_id is not null and coalesce(c.kind,'rp')='rp'`);
-  const byActor = new Map();
-  for (const m of mappings) {
-    const actors = new Set([String(m.user_id)]);
-    for (const r of await q("select user_id from representatives where code=?", [m.code]).catch(() => [])) actors.add(String(r.user_id));
-    for (const actor of actors) {
-      const a = byActor.get(actor) || [];
-      a.push({ owner: String(m.user_id), code: String(m.code).toUpperCase() });
-      byActor.set(actor, a);
-    }
-  }
-  const rests = await stintMap().catch(() => new Map()), values = new Map();
-  for (const event of events) {
-    const actor = String(event?.author_id || ""), when = parseSql(event?.created_at);
-    if (!actor || !Number.isFinite(when)) continue;
-    for (const link of byActor.get(actor) || []) {
-      if (isRestingAt(rests.get(link.owner), when)) continue;
-      const local = new Date(when + tzOffsetMs(when, TZN));
-      const year = local.getUTCFullYear(), month = local.getUTCMonth() + 1;
-      const key = `${link.owner}|${link.code}|${year}|${month}`;
-      if (!values.has(key)) values.set(key, [link.owner, link.code, year, month, sqlTime(when)]);
-    }
-  }
-  if (!values.size) return 0;
-  const statements = [...values.values()].map(v => ({
-    sql: "insert or ignore into rest_roll_months (user_id,code,year,month,first_event_at) values (?,?,?,?,?)", params: v,
-  }));
-  await qBatch(statements);
-  return values.size;
-}
-
-/** ให้โบนัส +10 วันต่อปีที่ไม่พักเลยและมีโรลที่ผ่านการคัดกรองอย่างน้อยเดือนละหนึ่งครั้ง */
-export async function syncAnnualRewards(userId, nowMs = Date.now()) {
-  const uid = String(userId || "");
-  if (!uid) return { bonusDays: 0, bonusYears: 0 };
-  const currentYear = yearBounds(nowMs, TZN).year;
-  let bonusStartYear = Number(await getMeta("rest_bonus_start_year")) || 0;
-  if (!bonusStartYear) {
-    bonusStartYear = currentYear + 1; // เริ่มนับตั้งแต่ปีเต็มถัดไป เพราะประวัติ events เก่าถูกล้างตามรอบ
-    await setMeta("rest_bonus_start_year", String(bonusStartYear));
-  }
-  const [currency] = await q("select code,created_at from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", [uid]);
-  if (!currency) return { bonusDays: 0, bonusYears: 0 };
-  const createdMs = parseSql(currency.created_at);
-  if (!Number.isFinite(createdMs)) return { bonusDays: 0, bonusYears: 0 };
-  const firstYear = Math.max(yearBounds(createdMs, TZN).year, bonusStartYear);
-  if (currentYear > firstYear) {
-    const stintRows = await q(`select started_at,ends_at,ended_at from rest_stints
-      where currency_code=? or (currency_code is null and user_id=?)`, [currency.code, uid]);
-    const stints = stintRows.map(toStint);
-    for (let y = firstYear; y < currentYear; y++) {
-      const b = yearBounds(Date.UTC(y, 6, 1), TZN);
-      if (restedMs(stints, b.start, b.end) > 0) continue;
-      const firstMonth = Math.max(y * 12, localYearMonth(createdMs, TZN));
-      const months = await q("select month from rest_roll_months where user_id=? and code=? and year=?", [uid, currency.code, y]);
-      const activeMonths = new Set(months.map(r => Number(r.month)));
-      let activeEveryMonth = true;
-      for (let mi = firstMonth; mi < (y + 1) * 12; mi++) {
-        const month = (mi % 12) + 1;
-        if (!activeMonths.has(month)) { activeEveryMonth = false; break; }
-      }
-      if (activeEveryMonth) {
-        await q("insert or ignore into rest_annual_rewards (user_id,earned_year,bonus_days) values (?,?,?)",
-          [uid, y, CFG.annualBonusDays || 10]);
-      }
-    }
-  }
-  const [sum] = await q("select coalesce(sum(bonus_days),0) as days,count(*) as years from rest_annual_rewards where user_id=? and earned_year<?", [uid, currentYear]);
-  return { bonusDays: Number(sum?.days || 0), bonusYears: Number(sum?.years || 0) };
-}
-
 /** วันที่เงียบจริง: ตัดช่วงพักเดิมและปัจจุบันออก */
 export async function idleDaysFor(ownerId, lastActive, nowMs = Date.now()) {
   const last = parseSql(lastActive);
@@ -271,9 +149,11 @@ export async function idleDaysFor(ownerId, lastActive, nowMs = Date.now()) {
 
 /** เลื่อนกำหนดตอบรับ/แผนที่ผูกกับสกุลเงินออกไปเท่ากับเวลาที่ถูกแช่แข็ง */
 async function processResumption(row) {
-  // Even a very short pause must reset the country's economic cursor so missed
-  // quarters are never replayed after an early resume.
   const seconds = Math.max(0, Math.floor((parseSql(row.resumed_at) - parseSql(row.started_at)) / 1000));
+  if (!seconds) {
+    await q("update rest_resumptions set processed_at=datetime('now') where stint_id=? and processed_at is null", [row.stint_id]);
+    return;
+  }
   const codes = (await q("select code from currencies where owner_id=? and coalesce(kind,'rp')='rp'", [row.user_id])).map(x => x.code);
   const inCodes = codes.length ? codes.map(sq).join(",") : "''";
   const exists = `exists (select 1 from rest_resumptions z where z.stint_id=${Number(row.stint_id)} and z.processed_at='processing')`;
@@ -282,41 +162,12 @@ async function processResumption(row) {
     `update rest_resumptions set processed_at='processing' where stint_id=${Number(row.stint_id)} and processed_at is null;`,
   ];
   if (codes.length) {
-    const resumedSlot = sq(slotNow(new Date()));
-    const started = sq(row.started_at), resumed = sq(row.resumed_at);
-    const startedSlot = sq(slotNow(new Date(parseSql(row.started_at))));
     batch.push(
-      // กำหนดเวลาถัดไปใหม่เพื่อให้ประเทศเริ่มเดินต่อจากรอบปัจจุบัน ไม่ไล่ประมวลผลไตรมาสที่พลาด
-      `update economies set last_tick=${resumedSlot} where code in (${inCodes});`,
-      `update economy_tick_runs set phase_done=1 where code in (${inCodes}) and cycle_key>=${startedSlot} and cycle_key<${resumedSlot} and phase_done=0;`,
-      // เฟส/กำหนดตอบรับที่ค้างก่อนพักเลื่อนออกไปเท่ากับเวลาที่ถูกหยุด
-      `update rate_phases set due_at=datetime(due_at,'+${seconds} seconds') where code in (${inCodes}) and status in ('pending','applying');`,
       `update awb_events set expires_at=${addTime} where code in (${inCodes}) and status='pending' and expires_at is not null and ${exists};`,
       `update coop_proposals set expires_at=${addTime} where (proposer_code in (${inCodes}) or target_code in (${inCodes})) and status='pending' and expires_at is not null and ${exists};`,
-      `update union_cooperation_contracts set expires_at=${addTime},updated_at=datetime('now')
-        where status='pending' and expires_at is not null and created_at<${started}
-          and (target_code in (${inCodes}) or exists(
-            select 1 from union_cooperation_signers s
-            where s.contract_id=union_cooperation_contracts.id and s.member_code in (${inCodes})
-          )) and ${exists};`,
       `update contracts set expires_at=${addTime} where code in (${inCodes}) and user_id=${sq(row.user_id)} and status='pending' and expires_at is not null and ${exists};`,
       `update strategic_plans set expires_at=${addTime},updated_at=datetime('now') where (attacker_code in (${inCodes}) or target_code in (${inCodes})) and stage not in ('completed','failed','expired','cancelled') and expires_at is not null and ${exists};`,
       `update strategic_shields set expires_at=${addTime} where code in (${inCodes}) and expires_at is not null and ${exists};`,
-      `update econ_loans set expires_at=${addTime} where (borrower in (${inCodes}) or lender in (${inCodes})) and status='pending' and expires_at is not null and created_at<${started};`,
-      `update treasury_pending set expires_at=${addTime} where code in (${inCodes}) and status='pending' and expires_at is not null and created_at<${started};`,
-      `update trade_deals set expires_at=${addTime},updated_at=datetime('now') where (buyer_code in (${inCodes}) or seller_code in (${inCodes})) and status in ('proposed','counter','agreed') and expires_at is not null and created_at<${started};`,
-      `update trade_listings set expires_at=datetime(expires_at,'+${seconds} seconds'),promo_until=case when promo_until is null then null else datetime(promo_until,'+${seconds} seconds') end,updated_at=datetime('now') where seller_code in (${inCodes}) and status='active' and created_at<${started};`,
-      `update treasury_investments set next_due_at=datetime(next_due_at,'+${seconds} seconds'),updated_at=datetime('now') where code in (${inCodes}) and status='active' and next_due_at is not null;`,
-      `update bubble_trims set next_due=datetime(next_due,'+${seconds} seconds') where code in (${inCodes}) and status='active' and next_due is not null;`,
-      `update bubble_crisis set last_step_at=datetime(last_step_at,'+${seconds} seconds') where code in (${inCodes}) and status='active' and last_step_at is not null;`,
-      `update strategic_shield_locks set locked_until=datetime(locked_until,'+${seconds} seconds') where code in (${inCodes}) and locked_until is not null;`,
-      // งานที่เกิดขึ้นในช่วงพักให้ข้าม ไม่ส่งผลย้อนหลังหลังกลับมา
-      `update treasury_pending set status='expired',decided_at=${resumed},result='ข้ามรายการเนื่องจากประเทศอยู่ในช่วงพัก' where code in (${inCodes}) and status='pending' and created_at>=${started} and created_at<${resumed};`,
-      `update economic_network_effects set status='skipped',applied_at=${resumed} where target_code in (${inCodes}) and status='pending';`,
-      `update economic_network_events set status='skipped',processed_at=${resumed} where status='pending' and (origin_node in (${inCodes}) or counterparty_node in (${inCodes})) and created_at>=${started} and created_at<${resumed};`,
-      `update economy_lender_payments set applied=1 where applied=0
-        and (debtor_code in (${inCodes}) or lender_code in (${inCodes}))
-        and cycle_key>=${startedSlot} and cycle_key<${resumedSlot};`,
     );
   }
   batch.push(`update rest_resumptions set processed_at=datetime('now') where stint_id=${Number(row.stint_id)} and processed_at='processing';`);
@@ -327,7 +178,7 @@ async function processResumption(row) {
 async function recordResumption(stintId, userId, startedAt, resumedAt) {
   await q("insert or ignore into rest_resumptions (stint_id,user_id,started_at,resumed_at) values (?,?,?,?)",
     [stintId, userId, startedAt, sqlTime(resumedAt)]);
-  const [row] = await q("select * from rest_resumptions where stint_id=? and (processed_at is null or processed_at='processing')", [stintId]);
+  const [row] = await q("select * from rest_resumptions where stint_id=? and processed_at is null", [stintId]);
   if (row) await processResumption(row);
 }
 
@@ -341,22 +192,15 @@ export async function sweepExpiredStints(nowMs = Date.now()) {
     [r.id, r.user_id, r.started_at, r.ends_at]);
   // ทำเครื่องหมายเวลาจบจริง เพื่อให้ trigger นำเฟสที่ค้างในสถานะ applying กลับเข้า queue หลังพ้นช่วงพัก
   if (expired.length) await q("update rest_stints set ended_at=ends_at where ended_at is null and ends_at<=?", [now]);
-  const pending = await q("select * from rest_resumptions where processed_at is null or processed_at='processing' order by stint_id limit 100");
+  const pending = await q("select * from rest_resumptions where processed_at is null order by stint_id limit 100");
   for (const r of pending) await processResumption(r);
-  const localNow = new Date(nowMs + tzOffsetMs(nowMs, TZN));
-  const rewardDay = `${localNow.getUTCFullYear()}-${String(localNow.getUTCMonth()+1).padStart(2,"0")}-${String(localNow.getUTCDate()).padStart(2,"0")}`;
-  if (await getMeta("rest_reward_sweep_day") !== rewardDay) {
-    const owners = await q("select owner_id from currencies where owner_id is not null and coalesce(kind,'rp')='rp'");
-    for (const x of owners) await syncAnnualRewards(x.owner_id, nowMs).catch(e => console.error("rest.annualReward:", x.owner_id, e.message));
-    await setMeta("rest_reward_sweep_day", rewardDay);
-  }
   return { expired: expired.length, resumed: pending.length };
 }
 
 const ts = ms => `<t:${Math.floor(ms / 1000)}:f>`, rel = ms => `<t:${Math.floor(ms / 1000)}:R>`;
 const card = (color, title, text) => ({ embeds: [new EmbedBuilder().setColor(color).setTitle(title).setDescription(text.slice(0, 4000)).setFooter(foot())] });
 const d1 = n => (Math.round(n * 10) / 10).toLocaleString("en-US", { maximumFractionDigits: 1 });
-const frozenText = "ระหว่างพัก ประเทศจะหยุดนิ่งทั้งระบบ: ค่าเงิน GDP เงินคลัง หนี้ ดอกเบี้ย การลงทุน และธุรกรรมไม่เพิ่มหรือลด ไม่มีการวิเคราะห์หรือรายงานรายประเทศ และไม่นำข้อมูลช่วงพักไปประมวลผลย้อนหลัง เมื่อกลับมาจะเริ่มจากเวลาปัจจุบันทันที";
+const frozenText = "ระหว่างพัก สกุลเงินจะถูกแช่แข็งที่อัตรา ณ ขณะเริ่มพัก ไม่รับความผันผวนจากตลาดโลก ไม่เข้ารอบวิเคราะห์ ไม่รับผลจากเหตุการณ์หรือสงครามค่าเงิน และไม่มีเฟสหรือประวัติอัตราใหม่ จนกว่าจะสิ้นสุดการพัก";
 
 // ---------- แจ้งผู้ที่กำลังพักจากรุ่นเก่า ----------
 export async function sendUpgradeOffers() {
@@ -414,8 +258,7 @@ export async function onButton(i, act, arg) {
     await q("update rest_upgrade_offers set status='kept',responded_at=datetime('now') where id=?", [id]);
     return i.followUp({ content: "ช่วงพักนี้ครบเพดาน 3 เดือนอยู่แล้ว วันสิ้นสุดเดิมจึงไม่เปลี่ยน", flags: 64 });
   }
-  const reward = await syncAnnualRewards(i.user.id, now);
-  const quota = planExtension(await stintsOf(i.user.id), oldEnd, proposedEnd, { bonusDays: reward.bonusDays }, TZN);
+  const quota = planExtension(await stintsOf(i.user.id), oldEnd, proposedEnd, {}, TZN);
   if (!quota.ok) {
     await q("update rest_upgrade_offers set status='insufficient_quota',responded_at=datetime('now') where id=?", [id]);
     return i.followUp({ content: `${quota.why}\nคงวันสิ้นสุดเดิมไว้ตามเดิม`, flags: 64 });
@@ -442,9 +285,9 @@ export const commands = [
 ];
 
 const BENEFITS = [
-  "ค่าเงินและข้อมูลเศรษฐกิจ/คลัง/หนี้/การลงทุนหยุดนิ่ง ไม่มีเงินเพิ่มหรือเงินลด",
-  "ประเทศไม่เข้ารอบวิเคราะห์ เหตุการณ์ ธุรกรรม และรายงานรายประเทศ",
-  "ข้อความหรือรายการที่เกิดระหว่างพักจะไม่ถูกนำมาคำนวณย้อนหลังเมื่อกลับมา",
+  "อัตราแลกเปลี่ยนจะหยุดนิ่ง ณ เวลาที่เริ่มพัก",
+  "ไม่ถูกวิเคราะห์ ไม่รับผลจากตลาดโลก เหตุการณ์ หรือสงครามค่าเงิน",
+  "เฟสการปรับค่าเงินและประวัติอัตราใหม่จะหยุดทำงานกับสกุลเงินนี้",
 ].map(x => `• ${x}`).join("\n");
 
 export async function handle(i, say) {
@@ -475,16 +318,14 @@ export async function handle(i, say) {
   }
 
   const [own] = await q("select code,name,rate from currencies where owner_id=? and coalesce(kind,'rp')='rp' limit 1", [uid]);
-  const stints = await stintsOf(uid), reward = await syncAnnualRewards(uid, now);
-  const bonusDays = reward.bonusDays;
-  const quota = quotaState(stints, now, CFG.quotaMonths, TZN, bonusDays);
+  const stints = await stintsOf(uid), quota = quotaState(stints, now);
 
   if (sub === "status") {
     const active = stints.find(s => s.from <= now && now < s.to);
     const head = active ? `**กำลังแช่แข็งอยู่** จนถึง ${ts(active.to)} (${rel(active.to)})` : "ตอนนี้ **ไม่ได้พัก**";
     const frozen = own ? `\nอัตราปัจจุบัน: **${Number(own.rate).toLocaleString("en-US")} USD**` : "";
     return say(card(active ? COL.blue : COL.gray, "สถานะพักสกุลเงิน",
-      `${head}${frozen}\n\nโควต้าปี ${quota.year}: ใช้ไป **${d1(quota.usedDays)} วัน** · เหลือ **${d1(quota.remainingDays)} วัน**\nพื้นฐาน ${CFG.quotaMonths} เดือน + โบนัสสะสม **${reward.bonusDays} วัน** จาก ${reward.bonusYears} ปีที่ไม่พักและโรลครบทุกเดือน\nโบนัสจะเพิ่มให้เมื่อสิ้นปีที่ไม่พักเลยและมีข้อความโรลอย่างน้อยเดือนละ 1 ครั้ง\n\n**ระหว่างพัก**\n${BENEFITS}\n\nกรอกระยะเวลาเป็นวัน ครั้งละไม่เกิน ${CFG.maxStintMonths} เดือนปฏิทิน และไม่มีคูลดาวน์`));
+      `${head}${frozen}\n\nโควต้าปี ${quota.year}: ใช้ไป **${d1(quota.usedMonths)}** จาก **${CFG.quotaMonths} เดือน** · เหลือ **${d1(quota.remainingMonths)} เดือน**\nโควต้าจะรีเซ็ตต้นปี ${quota.year + 1}\n\n**ระหว่างพัก**\n${BENEFITS}\n\nกรอกระยะเวลาเป็นวัน ครั้งละไม่เกิน ${CFG.maxStintMonths} เดือนปฏิทิน และไม่มีคูลดาวน์`));
   }
 
   if (sub === "end") {
@@ -498,15 +339,15 @@ export async function handle(i, say) {
       await q("update rest_stints set ended_at=? where id=?", [sqlTime(now), row.id]);
       await recordResumption(row.id, uid, row.started_at, now);
     }
-    const after = quotaState(await stintsOf(uid), now, CFG.quotaMonths, TZN, bonusDays);
-    return say(card(COL.up, "ยุติการแช่แข็งแล้ว", `สกุลเงินกลับเข้าสู่ระบบตามปกติจากเวลาปัจจุบัน โดยไม่ประมวลผลช่วงที่พักย้อนหลัง\nโควต้าปีนี้เหลือ **${d1(after.remainingDays)} วัน** (โบนัสสะสม ${bonusDays} วัน)`));
+    const after = quotaState(await stintsOf(uid), now);
+    return say(card(COL.up, "ยุติการแช่แข็งแล้ว", `สกุลเงินกลับเข้าสู่ระบบตามปกติ อัตราแลกเปลี่ยนจะเริ่มเปลี่ยนแปลงได้อีกครั้ง\nโควต้าปีนี้เหลือ **${d1(after.remainingMonths)} เดือน**`));
   }
 
   if (sub !== "start") return say("ไม่รู้จักคำสั่งย่อยของ /rest");
   if (!(await enabledNow())) return say("ระบบพักสกุลเงินปิดใช้งานอยู่ในขณะนี้");
   if (!own) return say("ระบบพักใช้ได้เฉพาะเจ้าของสกุลเงินประเทศ RP");
   const days = i.options.getInteger("days");
-  const plan = planStint(stints, now, days, { bonusDays }, TZN);
+  const plan = planStint(stints, now, days, {}, TZN);
   if (!plan.ok) return say(plan.why);
   const [snapshot] = await q(`insert into rest_stints (user_id,started_at,ends_at,currency_code,frozen_rate)
     select ?,?,?,c.code,c.rate from currencies c
@@ -518,7 +359,7 @@ export async function handle(i, say) {
   if (!snapshot) return say("ไม่สามารถเริ่มพักได้ เนื่องจากข้อมูลสกุลเงินเปลี่ยนแปลงหรือมีช่วงพักที่กำลังใช้งานอยู่ กรุณาตรวจ /rest status แล้วลองอีกครั้ง");
   const frozenRate = Number(snapshot.frozen_rate);
   const fromMs = parseSql(snapshot.started_at), toMs = parseSql(plan.to);
-  const after = quotaState([...stints, { from: fromMs, to: toMs }], now, CFG.quotaMonths, TZN, bonusDays);
+  const after = quotaState([...stints, { from: fromMs, to: toMs }], now);
   return say(card(COL.blue, `เริ่มแช่แข็ง ${snapshot.currency_code} แล้ว · ${days} วัน`,
-    `อัตราแลกเปลี่ยนถูกตรึง ณ **${frozenRate.toLocaleString("en-US")} USD** ตั้งแต่นี้จนถึง ${ts(toMs)} (${rel(toMs)})\nระยะเวลาที่เลือก **${days} วัน** · โควต้าปี ${after.year} เหลือ **${d1(after.remainingDays)} วัน** (โบนัสสะสม ${bonusDays} วัน)\n\n**ระหว่างพัก**\n${BENEFITS}\n\nยุติการพักก่อนกำหนดได้ด้วย /rest end`));
+    `อัตราแลกเปลี่ยนถูกตรึง ณ **${frozenRate.toLocaleString("en-US")} USD** ตั้งแต่นี้จนถึง ${ts(toMs)} (${rel(toMs)})\nระยะเวลาที่เลือก **${days} วัน** · โควต้าปี ${after.year} เหลือ **${d1(after.remainingMonths)} เดือน** จากทั้งหมด ${CFG.quotaMonths} เดือน\n\n**ระหว่างพัก**\n${BENEFITS}\n\nยุติการพักก่อนกำหนดได้ด้วย /rest end`));
 }

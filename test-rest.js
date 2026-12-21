@@ -53,11 +53,7 @@ assert.equal(planStint([], at, 1.5, cfg, BKK).ok, false);
   assert.equal(planStint(usedFiveMonths, at, 60, cfg, BKK).ok, true);
   const over = planStint(usedFiveMonths, at, 90, cfg, BKK);
   assert.equal(over.ok, false);
-  assert.match(over.why, /เหลือ .* วัน/);
-  const base = quotaState([], at, 7, BKK, 0);
-  const withBonus = quotaState([], at, 7, BKK, 10);
-  assert.ok(Math.abs((withBonus.remainingDays - base.remainingDays) - 10) < 1e-6);
-  assert.equal(planStint(usedFiveMonths, at, 70, { ...cfg, bonusDays: 10 }, BKK).ok, true);
+  assert.match(over.why, /เหลือ 2\.0 เดือน/);
   assert.match(planStint([{ from: at - DAY, to: at + DAY }], at, 1, cfg, BKK).why, /กำลังพัก/);
 }
 
@@ -113,10 +109,9 @@ assert.match(schema, /trg_rest_freeze_analysis_log/);
 assert.match(schema, /trg_rest_freeze_phase_claim/);
 assert.match(schema, /rest_upgrade_cutoff/);
 assert.match(rules, /quotaMonths: 7/);
-assert.match(rules, /annualBonusDays: 10/);
 assert.match(rules, /maxStintMonths: 3/);
 assert.match(rules, /maxStintDays: 92/);
 assert.match(locales, /rest\/start\/days/);
 assert.match(rest, /setName\("days"\)/);
 assert.match(rest, /กรอกระยะเวลาเป็นวัน/);
-console.log("PASS rest: day input, 7-month annual quota + accrued 10-day bonus, max 3 calendar months, no cooldown, legacy continuity, freeze guards and upgrade DM route");
+console.log("PASS rest: day input, annual 7-month quota, max 3 calendar months, no cooldown, legacy continuity, freeze guards and upgrade DM route");
