@@ -536,6 +536,11 @@ async function stats(i, say) {
 export async function handle(i, say) {
   if (i.commandName !== "commerce") return false;
   const sub = i.options.getSubcommand();
+  // ประเทศที่พัก: ฐานข้อมูลจะเพิกเฉยการเขียนแบบเงียบ จึงต้องแจ้งผู้ใช้ก่อน ไม่รายงานว่าสำเร็จ
+  if (["post", "open", "close", "edit", "remove"].includes(sub)) {
+    const own = await ownCountry(i.user.id);
+    if (own && await rest.isCurrencyFrozen(own.code)) return say(`ประเทศ ${own.code} อยู่ในสถานะ (พัก) จึงยังแก้ไขรายการสินค้าไม่ได้จนกว่าจะสิ้นสุดการพัก`);
+  }
   switch (sub) {
     case "post": return await post(i, say);
     case "list": return await listCmd(i, say);
