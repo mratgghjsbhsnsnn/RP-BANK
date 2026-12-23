@@ -91,7 +91,7 @@ assert.match(drift, /frozenCodes\.has\(String\(c\.code\)/);
 assert.match(attack, /isCurrencyFrozen\(attacker\.code\)/);
 assert.match(attack, /isCurrencyFrozen\(target\.code\)/, "สกุลเงินที่พักไม่ถูกโจมตี");
 assert.match(attack, /isCurrencyFrozen\(plan\.attacker_code\)/, "แผนโจมตีค้างถูกหยุด");
-assert.match(worldbank, /frozenCodes\.has\(String\(c\.code\)/);
+assert.match(worldbank, /frozen(Codes)?\.has\(String\(c\.code\)/);
 assert.match(pressure, /frozen\.has\(code\)/);
 assert.match(events, /isCurrencyFrozen\(ev\.code\)/);
 assert.match(events, /r\.currency_code=awb_events\.code/);

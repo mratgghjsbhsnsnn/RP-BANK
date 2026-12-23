@@ -45,6 +45,13 @@ export async function queueAndExpireCommerceRecords({ qBatch, logTrade = async (
           and expires_at < datetime('now')
         returning id`,
     },
+    // ถ้าฐานข้อมูลปฏิเสธการเปลี่ยนสถานะแบบเงียบ (เช่น ประเทศถูกแช่แข็ง) ให้ลบแจ้งเตือนที่ยังไม่จริงออก
+    // เพื่อให้แจ้งได้หนึ่งครั้งเมื่อหมดอายุจริงภายหลัง
+    {
+      sql: `delete from commerce_expiry_notices where status='pending' and (
+        (entity_type='listing' and exists (select 1 from trade_listings l where l.id=entity_id and l.status='active'))
+        or (entity_type='deal' and exists (select 1 from trade_deals d where d.id=entity_id and d.status in ('proposed','counter','agreed'))))`,
+    },
   ]);
 
   const expiredListings = results?.[1] || [];

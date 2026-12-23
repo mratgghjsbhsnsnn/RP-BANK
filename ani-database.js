@@ -256,7 +256,7 @@ async function eventsContext() {
 
 async function marketContext() {
   const rows = await safeQuery(`select seller_code,title,detail,spec,category,unit,price,qty,qty_sold,promo,created_at
-    from trade_listings where status='active' and coalesce(secret,0)=0 and qty>qty_sold
+    from trade_listings where status='active' and coalesce(secret,0)=0 and (expires_at is null or expires_at>datetime('now')) and qty>coalesce(qty_sold,0)
     order by promo desc,created_at desc limit 10`);
   if (!rows.length) return "ตลาดการค้า: ไม่พบประกาศขายสาธารณะที่กำลังเปิดอยู่";
   return `ประกาศขายสินค้า/บริการสาธารณะที่เปิดอยู่:\n${rows.map(r => `- ${clean(r.title, 100)} · ผู้ขาย ${clean(r.seller_code, 12)} · ${money(r.price)}/${clean(r.unit, 18) || "หน่วย"} · คงเหลือ ${number(Number(r.qty || 0) - Number(r.qty_sold || 0))} · ${clean(r.category, 30)}${r.promo ? " · โปรโมชัน" : ""}${r.detail ? ` · ${clean(r.detail, 130)}` : ""}${r.spec ? ` · สเปก ${clean(r.spec, 120)}` : ""}`).join("\n")}`;

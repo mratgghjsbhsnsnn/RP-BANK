@@ -1103,6 +1103,32 @@ export const SCHEMA = [
    );`,
   `create index if not exists ix_agent_approvals_owner on agent_action_approvals(guild_id,requester_id,status,id);`,
   `create index if not exists ix_agent_approvals_expiry on agent_action_approvals(status,expires_at);`,
+  // Durable one-time notices for expired listings/deals; unique per recipient and expiry cycle.
+  `create table if not exists commerce_expiry_notices (
+     id integer primary key autoincrement,
+     entity_type text not null check(entity_type in ('listing','deal')),
+     entity_id integer not null,
+     recipient_id text not null,
+     expiry_key text not null,
+     content text not null,
+     status text not null default 'pending' check(status in ('pending','sending','sent','failed','cancelled')),
+     attempts integer not null default 0,
+     next_attempt_at text not null default (datetime('now')),
+     locked_at text,
+     sent_at text,
+     last_error text,
+     created_at text default (datetime('now')),
+     updated_at text default (datetime('now')),
+     unique(entity_type,entity_id,recipient_id,expiry_key)
+   );`,
+  `create index if not exists ix_commerce_expiry_due on commerce_expiry_notices(status,next_attempt_at,id);`,
+  // A delivery can update seller stock only once, even after a crash/retry.
+  `create table if not exists trade_stock_settlements (
+     deal_id integer primary key,
+     listing_id integer not null,
+     quantity real not null,
+     created_at text default (datetime('now'))
+   );`,
 
 ];
 

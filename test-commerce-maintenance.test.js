@@ -17,7 +17,7 @@ test("expiry transition and outbox creation are batched atomically", async () =>
     },
     logTrade: async (kind, detail, meta) => logs.push({ kind, detail, meta }),
   });
-  assert.equal(batch.length, 4);
+  assert.equal(batch.length, 5);
   assert.match(batch[0].sql, /insert or ignore into commerce_expiry_notices/);
   assert.match(batch[1].sql, /returning id,title,seller_id,seller_code/i);
   assert.match(batch[2].sql, /union all/i);

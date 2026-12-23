@@ -18,6 +18,7 @@ import { calculateInterestFlows, moneySupplyAfter, reservesAfterFlows, tickCycle
 import { weightedFiscalBenchmarks } from "./fiscal-benchmarks.js";
 import { fiscalQuarterPlan } from "./fiscal-model.js";
 import { recordEconomicNetworkEvent, economicNetworkEventSql, sweepEconomicNetworkEvents } from "./economic-network.js";
+import * as rest from "./rest.js";
 
 const EC = RULES.economy;
 const eph = { flags: 64 };
@@ -293,7 +294,8 @@ export async function tick({ force = false } = {}) {
 async function runCycle(day, { force = false, quiet = false, catchUp = false } = {}) {
   try {
     const priorDay = await getMeta("eco_day");
-    const es = await q("select * from economies");
+    const frozenCodes = await rest.frozenCodesNow();
+    const es = (await q("select * from economies")).filter(row => !frozenCodes.has(String(row.code).toUpperCase()));
     if (!es.length) { await setMeta("eco_day", day); return { n: 0 }; }
     const debtsAll = await q("select * from econ_debts where status='active'");
     const byCode = new Map();
@@ -468,6 +470,7 @@ async function notifyAndReport(results, day) {
 export async function shock(code, impactPct, kind = "event") {
   try {
     code = String(code || "").trim().toUpperCase();
+    if (await rest.isCurrencyFrozen(code)) return false;
     if (!hasProfile(code)) await loadProfiled();
     if (!hasProfile(code)) return false;
     const v = clamp(Number(impactPct) * 0.4, -6, 6);
@@ -577,6 +580,7 @@ export async function handle(i, say) {
   if (sub === "setup") return setup(i, say);
   const me = await ownEco(i.user.id);
   if (me.error) return say(me.error);
+  if (await rest.isCurrencyFrozen(me.c.code)) return say(`ประเทศ ${me.c.code} อยู่ในสถานะ (พัก) ระบบเศรษฐกิจ คลัง และธุรกรรมหยุดชั่วคราวจนกว่าจะกลับมา`);
   if (me.c.locked) return say("สกุลเงินของท่านถูกล็อกโดยผู้ดูแลระบบ");
   if (sub === "budget") return budget(i, say, me);
   if (sub === "rate") return policyRate(i, say, me);
@@ -596,12 +600,15 @@ async function overview(i, say) {
   if (!c) return say(code ? `ไม่พบสกุลเงิน RP รหัส ${code}` : "ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์");
   const e = await loadEco(c.code);
   if (!e) return say(code ? `${c.code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ` : "ประเทศของท่านยังไม่ได้ตั้งค่า ใช้ /economy setup เลือกพรีเซ็ตได้ในคลิกเดียว");
-  return say({ embeds: [overviewEmbed(c, e, await loadDebts(c.code))] });
+  const overview = overviewEmbed(c, e, await loadDebts(c.code));
+  if (await rest.isCurrencyFrozen(c.code)) overview.setTitle(`${c.country || c.code} (${c.code}) (พัก) · เศรษฐกิจ`);
+  return say({ embeds: [overview] });
 }
 
 async function setup(i, say) {
   const [c] = await q("select code,country,rate,locked from currencies where owner_id=? and coalesce(kind,'rp')='rp' order by created_at limit 1", [i.user.id]);
   if (!c) return say("ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์");
+  if (await rest.isCurrencyFrozen(c.code)) return say(`ประเทศ ${c.code} อยู่ในสถานะ (พัก) จึงไม่สามารถตั้งค่าหรือแก้ไขเศรษฐกิจได้จนกว่าจะสิ้นสุดการพัก`);
   const old = await loadEco(c.code);
   if (old) {
     const hrs = (Date.now() - Date.parse(String(old.setup_at).replace(" ", "T") + "Z")) / 3600e3;
@@ -674,6 +681,7 @@ async function borrow(i, say, { c, e, debts }) {
 
 async function borrowFromCountry(i, say, { c, e, rating, amount, purpose }) {
   const lenderIn = (i.options.getString("lender") || "").trim().toUpperCase();
+  if (await rest.isCurrencyFrozen(c.code) || await rest.isCurrencyFrozen(lenderIn)) return say("ผู้กู้หรือผู้ให้กู้อยู่ในสถานะ (พัก) จึงสร้างข้อเสนอเงินกู้ไม่ได้");
   if (!lenderIn) return say("กู้จากประเทศอื่นต้องระบุรหัสสกุลเงินของประเทศผู้ให้กู้ในช่อง lender");
   const [l] = await q("select code,country,owner_id,locked from currencies where upper(code)=? and coalesce(kind,'rp')='rp'", [lenderIn]);
   if (!l || !l.owner_id || l.locked || l.code === c.code) return say("ไม่พบประเทศผู้ให้กู้ หรือประเทศนั้นให้กู้ไม่ได้");
@@ -704,6 +712,7 @@ async function repay(i, say, { c, e, debts }) {
     st.push(d.principal - p < 1 ? `update econ_debts set principal=0,status='repaid' where id=${d.id};` : `update econ_debts set principal=${num(d.principal - p)} where id=${d.id};`);
     if (d.lender) byLender.set(d.lender, (byLender.get(d.lender) || 0) + p);
   }
+  for (const [l] of byLender) if (await rest.isCurrencyFrozen(l)) return say(`เจ้าหนี้ ${l} อยู่ในสถานะ (พัก) จึงยังไถ่ถอนหนี้ข้ามประเทศไม่ได้`);
   for (const [l, p] of byLender) st.push(`update economies set reserves=reserves+${num(p)} where code=${sq(l)};`);
   st.push(`update economies set cash=${num(e.cash - want)} where code=${sq(c.code)};`, logSQL(c.code, "repay", want, source));
   await q(st.join("\n"));
@@ -788,6 +797,7 @@ const COMMERCE_RESERVE_SHARE = Number(RULES.commerce?.reserveShare ?? 15);
 // บันทึกการชำระราคาสินค้าระหว่างประเทศ: ผู้ซื้อจ่ายเงินสดและเสียศุลกากรเข้าคลังรัฐ · ผู้ขายรับเงินและสะสมทุนสำรอง
 // คืนผลเพื่อให้โมดูลตลาดการค้าโลก (commerce.js) แจ้งสรุปแก่ทั้งสองฝ่าย
 export async function applyTradeFlow(sellerCode, buyerCode, totalUsd, opts = {}) {
+  if (await rest.isCurrencyFrozen(sellerCode) || await rest.isCurrencyFrozen(buyerCode)) return { error: "คู่ค้าฝ่ายหนึ่งอยู่ในสถานะ (พัก) จึงยังส่งมอบหรือโอนเงินไม่ได้" };
   const tariffPct = Number(opts.tariffPct ?? COMMERCE_TARIFF), feePct = Number(opts.feePct ?? COMMERCE_FEE);
   const reserveShare = Number(opts.reserveShare ?? COMMERCE_RESERVE_SHARE);
   totalUsd = Number(totalUsd) || 0;
@@ -824,12 +834,15 @@ export async function applyTradeFlow(sellerCode, buyerCode, totalUsd, opts = {})
 
 // สรุปเศรษฐกิจโลกทั้งระบบ (ใช้ทั้ง /economy world และรายงานของตลาดการค้าโลก)
 export async function worldSummary() {
+  const frozen = await rest.frozenCodesNow();
+  const exclusion = frozen.size ? ` where code not in (${[...frozen].map(sq).join(",")})` : "";
   const [agg] = await q(`select coalesce(sum(gdp),0) gdp, coalesce(sum(cash),0) cash, coalesce(sum(reserves),0) reserves,
     coalesce(sum(money),0) money, coalesce(sum(treasury),0) treasury, coalesce(sum(tax_year),0) tax_year,
     coalesce(sum(tariff_year),0) tariff_year, coalesce(sum(export_year),0) export_year, coalesce(sum(import_year),0) import_year,
-    count(*) n from economies`);
-  const byKind = await q("select kind,coalesce(sum(principal),0) d from econ_debts where status='active' group by kind");
-  return { ...agg, debts: byKind, debtTotal: byKind.reduce((a, x) => a + Number(x.d), 0) };
+    count(*) n from economies${exclusion}`);
+  const debtExclusion = frozen.size ? ` and code not in (${[...frozen].map(sq).join(",")})` : "";
+  const byKind = await q(`select kind,coalesce(sum(principal),0) d from econ_debts where status='active'${debtExclusion} group by kind`);
+  return { ...agg, debts: byKind, debtTotal: byKind.reduce((a, x) => a + Number(x.d), 0), paused: frozen.size };
 }
 
 async function treasury(i, say) {
@@ -844,7 +857,8 @@ async function treasury(i, say) {
   const net = (e.treasury || 0) - m.debt;
   const byKind = Object.keys(KIND_TH).filter(k => debtSum(debts, d => d.kind === k) > 0)
     .map(k => `${KIND_TH[k]} ${usd(debtSum(debts, d => d.kind === k))}`).join(" · ") || "ไม่มีหนี้";
-  const e2 = new EmbedBuilder().setColor(net >= 0 ? COL.up : COL.down).setTitle(`คลังเงินและภาษี · ${c.code}${c.country ? ` (${c.country})` : ""}`)
+  const paused = await rest.isCurrencyFrozen(c.code);
+  const e2 = new EmbedBuilder().setColor(net >= 0 ? COL.up : COL.down).setTitle(`คลังเงินและภาษี · ${c.code}${paused ? " (พัก)" : ""}${c.country ? ` (${c.country})` : ""}`)
     .addFields(
       { name: "เงินของรัฐแยกตามที่มา", value: `**เงินคลังสุทธิ (ไม่รวมเงินกู้/เงินพิมพ์)** ${usd(e.treasury || 0)}\nเงินสดในบัญชีทั้งหมด (รวมเงินกู้และพิมพ์แล้ว) ${usd(e.cash || 0)}\nทุนสำรองระหว่างประเทศ ${usd(e.reserves || 0)}\nปริมาณเงินในระบบ ${usd(e.money || 0)}`, inline: true },
       { name: "หนี้สาธารณะ", value: `**หนี้รวม ${usd(m.debt)}** (${f1(m.debtPct)}% GDP)\nดอกเบี้ย ${usd(m.interest)}/ปี\n${byKind}\nสุทธิคลังหลังหักหนี้: **${usd(net)}**`, inline: true },
@@ -859,7 +873,7 @@ async function world(i, say) {
   const exp = await q("select code,coalesce(export_year,0) v from economies order by export_year desc limit 6");
   const imp = await q("select code,coalesce(import_year,0) v from economies order by import_year desc limit 6");
   const emb = new EmbedBuilder().setColor(COL.blue).setTitle("เศรษฐกิจโลกเชื่อมโยงถึงกัน · ภาพรวมทุกประเทศ")
-    .setDescription(`${w.n} ประเทศที่ตั้งค่าเศรษฐกิจ · ทุกตัวเลขหน่วย USD (ดอลลาร์กลาง)`)
+    .setDescription(`${w.n} ประเทศที่เดินระบบ · (พัก ${w.paused || 0} ประเทศ ไม่รวมในยอดรวม) · ทุกตัวเลขหน่วย USD (ดอลลาร์กลาง)`)
     .addFields(
       { name: "มูลค่าและสภาพคล่องรวมโลก", value: `GDP รวม **${usd(w.gdp)}**\nเงินสดรัฐรวม ${usd(w.cash)} · ปริมาณเงินรวม ${usd(w.money)}\nทุนสำรองระหว่างประเทศรวม ${usd(w.reserves)}\nเงินคลังสุทธิรวม (ไม่รวมกู้) ${usd(w.treasury)}`, inline: true },
       { name: "หนี้สินและรายได้ประจำปี", value: `หนี้สาธารณะรวม **${usd(w.debtTotal)}**\nภาษีสรรพากรสะสมปีรวม ${usd(w.tax_year)}\nศุลกากรขาเข้าสะสมปีรวม ${usd(w.tariff_year)}\n${w.debts.map(d => `${KIND_TH[d.kind] || d.kind} ${usd(d.d)}`).join(" · ").slice(0, 300)}`, inline: true },
@@ -873,6 +887,7 @@ async function world(i, say) {
 async function admin(i, say) {
   if (!hasAdmin(i)) return say("คำสั่งนี้สงวนสิทธิ์สำหรับผู้ดูแลระบบ");
   const action = i.options.getString("action"), code = (i.options.getString("code") || "").trim().toUpperCase();
+  if (code && await rest.isCurrencyFrozen(code)) return say(`ประเทศ ${code} อยู่ในสถานะ (พัก) ผู้ดูแลระบบไม่สามารถเปลี่ยนข้อมูลระหว่างพักได้`);
   if (action === "on" || action === "off") { await setMeta("economy_on", action === "on" ? "1" : "0"); return say(action === "on" ? "เปิดระบบเศรษฐกิจแล้ว" : "ปิดระบบเศรษฐกิจแล้ว (ไม่บังคับตั้งค่าประเทศ และไม่รันไตรมาส)"); }
   if (action === "tick") { await say("กำลังรันไตรมาส"); const r = await tick({ force: true }); return i.followUp({ content: `รันไตรมาสแล้ว: ${JSON.stringify(r)}`, ...eph }); }
   if (action === "broadcast") {
@@ -902,6 +917,7 @@ export async function onSelect(i) {                       // ec:preset:<code>
   const [, , code] = i.customId.split(":");
   const [c] = await q("select code,country,rate,owner_id,locked from currencies where code=? and coalesce(kind,'rp')='rp'", [code]);
   if (!c || c.owner_id !== i.user.id) return i.reply({ content: "สกุลเงินนี้ไม่ใช่ของท่าน", ...eph });
+  if (await rest.isCurrencyFrozen(code)) return i.reply({ content: `ประเทศ ${code} อยู่ในสถานะ (พัก) จึงตั้งค่าเศรษฐกิจไม่ได้`, ...eph });
   if (!(await isSigned(i.user.id))) return i.reply({ content: gateText, ...eph });
   if (await loadEco(code)) return i.reply({ content: "ประเทศนี้ตั้งค่าเศรษฐกิจแล้ว ปรับรายละเอียดด้วย /economy setup ภายใน 24 ชั่วโมงแรก", ...eph });
   const e = await createProfile(c, { preset: i.values?.[0] });
@@ -915,6 +931,7 @@ export async function onButton(i, act, kind, id) {           // ec:ln:y|n:<loanI
   await i.deferUpdate().catch(() => {});
   const [ln] = await q("select * from econ_loans where id=?", [Number(id)]);
   if (!ln || ln.status !== "pending") return i.followUp({ content: "ข้อเสนอนี้ถูกตอบแล้วหรือหมดอายุ", ...eph });
+  if (await rest.isCurrencyFrozen(ln.borrower) || await rest.isCurrencyFrozen(ln.lender)) return i.followUp({ content: "ประเทศผู้กู้หรือผู้ให้กู้อยู่ในสถานะ (พัก) จึงยอมรับ ปฏิเสธ หรือหมดอายุข้อเสนอนี้ไม่ได้ระหว่างพัก", ...eph });
   const [lc] = await q("select owner_id,country from currencies where code=?", [ln.lender]);
   if (!lc || lc.owner_id !== i.user.id) return i.followUp({ content: "ข้อเสนอนี้ไม่ใช่ของท่าน", ...eph });
   if (Date.parse(String(ln.expires_at).replace(" ", "T") + "Z") < Date.now()) { await q("update econ_loans set status='expired' where id=?", [ln.id]); return i.editReply({ content: "ข้อเสนอหมดอายุแล้ว", embeds: [], components: [] }); }

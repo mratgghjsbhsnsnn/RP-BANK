@@ -16,6 +16,7 @@
 import { isCodeSigned } from "./contract.js";
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits } from "discord.js";
 import { q, sq, dm, getMeta, COL, foot, fmt, pct, sgn, unix, ADMIN, E, hasAdmin } from "./lib.js";
+import * as rest from "./rest.js";
 
 const num = (k, d) => (Number(E[k]) > 0 ? Number(E[k]) : d);
 export const CFG = {
@@ -100,6 +101,7 @@ const ageMs = s => Date.now() - new Date(String(s).replace(" ", "T") + "Z").getT
 
 // เหตุผลที่ระงับการเทรดสกุลเงินนี้ในขณะนี้ (null = เทรดได้)
 async function freezeReason(c) {
+  if (await rest.isCurrencyFrozen(c.code)) return "สกุลเงินนี้อยู่ในสถานะ (พัก) ตลาดซื้อขายจึงหยุดทำงานจนกว่าจะกลับมา";
   if (c.kind !== "rp") return "ตลาดนี้เปิดเทรดเฉพาะสกุลเงินในโลกโรลเพลย์";
   if (c.locked) return "สกุลเงินนี้ถูกล็อกโดยผู้ดูแลระบบ";
   if (c.owner_id && !(await isCodeSigned(c.code))) return "เจ้าของสกุลเงินนี้ยังไม่ยอมรับสัญญาฉบับปัจจุบัน จึงเทรดสกุลเงินนี้ไม่ได้ (ดู /terms)";
@@ -286,6 +288,7 @@ async function doBuy(uid, code, usd) {
 async function doSell(uid, code, qtyReq, all) {
   const pm = await priceMap(), c = pm.get(code);
   if (!c) return { err: "ไม่พบสกุลเงินที่ระบุ" };
+  if (await rest.isCurrencyFrozen(code)) return { err: "สกุลเงินนี้อยู่ในสถานะ (พัก) จึงซื้อขายไม่ได้จนกว่าจะกลับมา" };
   const lots = await q("select id,qty,price,bought_at from trade_lots where user_id=? and code=? order by id", [uid, code]);
   const total = lots.reduce((a, l) => a + l.qty, 0);
   if (!lots.length) return { err: `ถือ ${code} ไม่อยู่` };

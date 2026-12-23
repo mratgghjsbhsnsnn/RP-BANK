@@ -8,6 +8,7 @@ import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
 import { localSpendingFlow } from "./economy-accounting.js";
 import { recordEconomicNetworkEvent, economicNetworkEventSql } from "./economic-network.js";
+import * as rest from "./rest.js";
 
 const R = RULES.treasury.rp, usd = economy.usd;
 const sqn = v => (v == null ? "NULL" : sq(String(v)));
@@ -19,6 +20,7 @@ const POOL = { infra: 0.4, edu: 0.35, health: 0.3, defense: 0.1, welfare: 0.1, a
 // ตั้งยอดเงินในคลังเป็นจำนวนจริงตามที่เจ้าของกรอก (ไม่ผ่านกรอบ GDP/ภาษีหรือ cooldown)
 export async function setBalance(code, target, by, purpose = "เจ้าของประเทศแก้ไขยอดเงินในคลัง") {
   code = String(code || "").trim().toUpperCase();
+  if (await rest.isCurrencyFrozen(code)) return { ok: false, why: `ประเทศ ${code} อยู่ในสถานะ (พัก) จึงแก้ยอดเงินคลังไม่ได้` };
   target = Number(target);
   if (!code || !Number.isFinite(target) || target < 0 || target > 1e18) {
     return { ok: false, why: "ยอดเงินในคลังต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป และไม่เกิน 1e18 USD" };
@@ -75,6 +77,7 @@ async function withCurrencyWriteLock(code, work) {
 // รายการเดียว: ปรับเงินคลัง + บันทึกบัญชี (+ ผลต่อเศรษฐกิจกรณีรายจ่าย) ใน D1 batch transaction
 async function postEntryUnlocked({ code, kind, signed, category = null, purpose = "", counter = null, by = "", source = "cmd", ref = null, overdraft = false, sets = "", spend = false }) {
   code = String(code).toUpperCase();
+  if (await rest.isCurrencyFrozen(code)) return { ok: false, why: `ประเทศ ${code} อยู่ในสถานะ (พัก) จึงทำธุรกรรมคลังไม่ได้` };
   signed = Number(signed);
   if (!Number.isFinite(signed)) return { ok: false, why: "จำนวนเงินของธุรกรรมไม่ถูกต้อง" };
   const e = await economy.loadEco(code);
@@ -150,6 +153,7 @@ async function postRpSpend(row, byId) {
   const amount = Number(row.amount);
   const ref = String(row.ref || "");
   if (!code || !(amount > 0) || !Number.isFinite(amount) || !ref) return { ok: false, why: "ข้อมูลรายจ่ายจากโรลไม่ครบหรือจำนวนเงินไม่ถูกต้อง" };
+  if (await rest.isCurrencyFrozen(code)) return { ok: false, why: `ประเทศ ${code} อยู่ในสถานะ (พัก) จึงหักเงินจากโรลไม่ได้` };
   return withCurrencyWriteLock(code, async () => {
     const e = await economy.loadEco(code);
     if (!e) return { ok: false, why: `${code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ (/economy setup)` };
@@ -208,6 +212,7 @@ export async function withdrawTreasuryToCash(code, amount, by) {
   if (!code || !Number.isFinite(amount) || amount <= 0 || amount > 1e18) {
     return { ok: false, why: "จำนวนเงินที่ถอนต้องมากกว่า 0 และไม่เกิน 1e18 USD" };
   }
+  if (await rest.isCurrencyFrozen(code)) return { ok: false, why: `ประเทศ ${code} อยู่ในสถานะ (พัก) จึงถอนเงินจากคลังไม่ได้` };
   return withCurrencyWriteLock(code, async () => {
     const e = await economy.loadEco(code);
     if (!e) return { ok: false, why: `${code} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ (/economy setup)` };
@@ -258,6 +263,7 @@ export async function depositTo(code, target, amount, by) {
 // ธุรกรรม FX แยกจากเงินคลัง: รับเงินตราต่างประเทศเข้าทุนสำรอง หรือใช้ USD ซื้อคืนสกุลเงินและดูดซับปริมาณเงิน
 export async function fxOperation(code, action, amount, purpose, by) {
   code = String(code || "").toUpperCase();
+  if (await rest.isCurrencyFrozen(code)) return { ok: false, why: `ประเทศ ${code} อยู่ในสถานะ (พัก) จึงทำ FX intervention ไม่ได้` };
   amount = Number(amount);
   if (!(amount > 0) || !Number.isFinite(amount)) return { ok: false, why: "จำนวนเงินต้องมากกว่า 0 USD" };
   const e = await economy.loadEco(code);
@@ -299,6 +305,7 @@ export async function fxOperation(code, action, amount, purpose, by) {
 export async function transfer(from, to, amount, purpose, by) {
   from = String(from).toUpperCase(); to = String(to).toUpperCase();
   if (from === to) return { ok: false, why: "โอนให้ตัวเองไม่ได้" };
+  if (await rest.isCurrencyFrozen(from) || await rest.isCurrencyFrozen(to)) return { ok: false, why: "ประเทศผู้โอนหรือผู้รับอยู่ในสถานะ (พัก) จึงโอนเงินข้ามประเทศไม่ได้" };
   const eTo = await economy.loadEco(to); if (!eTo) return { ok: false, why: `${to} ยังไม่ได้ตั้งค่าข้อมูลเศรษฐกิจ รับเงินโอนไม่ได้` };
   const a = await postEntry({ code: from, kind: "transfer_out", signed: -amount, category: "transfer", purpose, counter: to, by });
   if (!a.ok) return a;
@@ -323,6 +330,8 @@ export async function refund(id, by) {
 }
 // ชำระหนี้จากโรล: หักเงินคลังแล้วลดเงินต้นจริง (ในประเทศดอกเบี้ยสูงสุดก่อน แล้วค่อยต่างประเทศ)
 export async function payDown(code, amount) {
+  code = String(code || "").toUpperCase();
+  if (await rest.isCurrencyFrozen(code)) return 0;
   const debts = (await economy.loadDebts(code)).filter(d => d.status !== "repaid").sort((a, b) => (a.kind === "domestic" ? 0 : 1) - (b.kind === "domestic" ? 0 : 1) || b.rate - a.rate);
   let left = amount, paid = 0; const st = [];
   for (const d of debts) {
@@ -803,8 +812,10 @@ async function applyUnionSpendImpact(unionCode, amount, category, purpose, ref) 
   if (!ref) return { members: 0, gdp: 0, invest: 0, skipped: true };
   const marker = (await q("select status from union_rp_impacts where ref=?", [ref]))[0];
   if (!marker || marker.status !== "pending") return { members: 0, gdp: 0, invest: 0, duplicate: marker?.status === "applied" };
-  const members = await q(`select distinct e.code,e.gdp from union_members m join economies e on e.code=m.member_code
+  const allMembers = await q(`select distinct e.code,e.gdp from union_members m join economies e on e.code=m.member_code
     where m.union_code=? and m.status='active' and e.gdp>0`, [unionCode]);
+  const members = [];
+  for (const member of allMembers) if (!(await rest.isCurrencyFrozen(member.code))) members.push(member);
   const totalGdp = members.reduce((sum, m) => sum + Number(m.gdp || 0), 0);
   const investShare = UNION_POOL[category] ?? UNION_POOL.other;
   const statements = [];

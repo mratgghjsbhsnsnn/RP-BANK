@@ -4,9 +4,11 @@
 // เจรจาได้ 2 โหมด: direct (เจรจาเองผ่านข้อเสนอ/ข้อความ) · bot (บอทตัวกลางรับ-ส่งใน DM เสนอจุดกึ่งกลางอัตโนมัติ)
 // กฎเหล็ก: ไม่ลบฟีเจอร์เดิม — โมดูลนี้เพิ่มทับระบบเดิมทั้งหมด
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
-import { q, sq, dm, sendPrivate, COL, foot, sgn, fmt, getMeta, setMeta, today } from "./lib.js";
+import { q, qBatch, sq, dm, sendPrivate, COL, foot, sgn, fmt, getMeta, setMeta, today } from "./lib.js";
+import { queueAndExpireCommerceRecords, deliverCommerceExpiryNotices, settleTradeStockOnce, recoverExecutingDeals } from "./commerce-maintenance.js";
 import { RULES } from "./rules.js";
 import * as economy from "./economy.js";
+import * as rest from "./rest.js";
 import { isSigned } from "./contract.js";
 import * as feed from "./feed.js";
 import * as featc from "./featcontract.js";
@@ -19,7 +21,7 @@ const usd = n => `$${fmt(n)}`;
 const CATS = [["เกษตรและอาหารสัตว์พืชผล", "agri"], ["พลังงานเชื้อเพลิง", "energy"], ["แร่โลหะและวัตถุดิบ", "mining"], ["เครื่องจักรและอุตสาหกรรม", "industrial"], ["เทคโนโลยีและดิจิทัล", "tech"], ["บริการ สัญญา และสิทธิ์", "service"], ["สินค้าทั่วไปและอื่นๆ", "other"]];
 const CAT_TH = Object.fromEntries(CATS.map(([th, v]) => [v, th]));
 const UNIT_TH = ["ชิ้น", "ตัน", "ลัง", "หน่วย", "เครื่อง", "สัญญา/หน่วยบริการ"];
-const DEAL_TH = { proposed: "รอผู้ขายตอบรับ", counter: "กำลังเจรจาต่อรอง", agreed: "ตกลงราคาแล้ว รอเซ็นสัญญา", signed: "เซ็นสัญญาแล้ว รอส่งมอบ", executed: "ส่งมอบเสร็จสมบูรณ์", declined: "ปฏิเสธข้อเสนอ", cancelled: "ยกเลิกแล้ว", expired: "หมดอายุอัตโนมัติ" };
+const DEAL_TH = { proposed: "รอผู้ขายตอบรับ", counter: "กำลังเจรจาต่อรอง", agreed: "ตกลงราคาแล้ว รอเซ็นสัญญา", signed: "เซ็นสัญญาแล้ว รอส่งมอบ", executing: "กำลังบันทึกการส่งมอบ", executed: "ส่งมอบเสร็จสมบูรณ์", declined: "ปฏิเสธข้อเสนอ", cancelled: "ยกเลิกแล้ว", expired: "หมดอายุอัตโนมัติ" };
 const MODE_TH = { direct: "เจรจาเอง (direct)", bot: "บอทตัวกลางเจรจา (bot)" };
 
 // ================= ผู้ใช้และเกทสิทธิ์ =================
@@ -49,8 +51,8 @@ export const commands = [
   new SlashCommandBuilder().setName("commerce").setDescription("ตลาดการค้าโลก: ประกาศสินค้า เสนอซื้อ เจรจา เซ็นสัญญา ส่งมอบ")
     .addSubcommand(s => s.setName("post").setDescription("ประกาศสินค้าขายในตลาดโลก (รูปเก็บเป็น URL)")
       .addStringOption(o => o.setName("title").setDescription("ชื่อสินค้า/บริการ").setRequired(true).setMaxLength(120))
-      .addNumberOption(o => o.setName("price").setDescription("ราคาต่อหน่วย (USD)").setRequired(true).setMinValue(0.01))
-      .addNumberOption(o => o.setName("qty").setDescription("จำนวนคงเหลือที่ขายได้").setRequired(true).setMinValue(0.01))
+      .addNumberOption(o => o.setName("price").setDescription("ราคาต่อหน่วย (USD)").setRequired(true).setMinValue(0.01).setMaxValue(RC.maxPrice))
+      .addNumberOption(o => o.setName("qty").setDescription("จำนวนคงเหลือที่ขายได้").setRequired(true).setMinValue(0.01).setMaxValue(RC.maxQty))
       .addStringOption(o => o.setName("detail").setDescription("รายละเอียดสินค้า").setMaxLength(1000))
       .addStringOption(o => o.setName("spec").setDescription("สเปคสินค้า (รายการคุณสมบัติ)").setMaxLength(1500))
       .addStringOption(o => o.setName("image_url").setDescription("ลิงก์รูปภาพสินค้า (https://...)").setMaxLength(300))
@@ -73,15 +75,15 @@ export const commands = [
       .addBooleanOption(o => o.setName("secret").setDescription("สลับสถานะความลับใหม่")))
     .addSubcommand(s => s.setName("remove").setDescription("ลบรายการประกาศของท่าน").addIntegerOption(o => o.setName("id").setDescription("รหัสรายการสินค้า").setRequired(true)))
     .addSubcommand(s => s.setName("offer").setDescription("เสนอซื้อสินค้า เลือกโหมดเจรจาได้").addIntegerOption(o => o.setName("id").setDescription("รหัสสินค้า").setRequired(true))
-      .addNumberOption(o => o.setName("qty").setDescription("จำนวนที่ต้องการ").setRequired(true).setMinValue(0.01))
-      .addNumberOption(o => o.setName("price").setDescription("ราคาต่อหน่วยที่เสนอ (เว้นว่าง = ราคาประกาศ)").setMinValue(0.01))
+      .addNumberOption(o => o.setName("qty").setDescription("จำนวนที่ต้องการ").setRequired(true).setMinValue(0.01).setMaxValue(RC.maxQty))
+      .addNumberOption(o => o.setName("price").setDescription("ราคาต่อหน่วยที่เสนอ (เว้นว่าง = ราคาประกาศ)").setMinValue(0.01).setMaxValue(RC.maxPrice))
       .addStringOption(o => o.setName("mode").setDescription("โหมดการเจรจา").addChoices({ name: "เจรจาเอง (direct)", value: "direct" }, { name: "บอทตัวกลาง (bot)", value: "bot" }))
       .addStringOption(o => o.setName("message").setDescription("ข้อความ/เงื่อนไขแรกถึงผู้ขาย").setMaxLength(600)))
     .addSubcommand(s => s.setName("deals").setDescription("ดีลการค้าทั้งหมดของท่าน"))
     .addSubcommand(s => s.setName("deal").setDescription("ดูสถานะดีลและบันทึกการเจรจา").addIntegerOption(o => o.setName("id").setDescription("รหัสดีล").setRequired(true)))
     .addSubcommand(s => s.setName("counter").setDescription("เสนอราคา/จำนวนใหม่ในการเจรจา").addIntegerOption(o => o.setName("id").setDescription("รหัสดีล").setRequired(true))
-      .addNumberOption(o => o.setName("price").setDescription("ราคาเสนอต่อหน่วย").setRequired(true).setMinValue(0.01))
-      .addNumberOption(o => o.setName("qty").setDescription("จำนวนใหม่").setMinValue(0.01)).addStringOption(o => o.setName("message").setDescription("ข้อความถึงคู่สัญญา").setMaxLength(600)))
+      .addNumberOption(o => o.setName("price").setDescription("ราคาเสนอต่อหน่วย").setRequired(true).setMinValue(0.01).setMaxValue(RC.maxPrice))
+      .addNumberOption(o => o.setName("qty").setDescription("จำนวนใหม่").setMinValue(0.01).setMaxValue(RC.maxQty)).addStringOption(o => o.setName("message").setDescription("ข้อความถึงคู่สัญญา").setMaxLength(600)))
     .addSubcommand(s => s.setName("note").setDescription("บันทึกข้อความ/เงื่อนไขในดีล (ส่งถึงคู่สัญญา)").addIntegerOption(o => o.setName("id").setDescription("รหัสดีล").setRequired(true)).addStringOption(o => o.setName("message").setDescription("ข้อความถึงคู่สัญญา").setRequired(true).setMaxLength(800)))
     .addSubcommand(s => s.setName("sign").setDescription("เซ็นสัญญาการค้าของท่านในดีลที่ตกลงราคาแล้ว").addIntegerOption(o => o.setName("id").setDescription("รหัสดีล").setRequired(true)))
     .addSubcommand(s => s.setName("execute").setDescription("ผู้ขายส่งมอบสินค้าและรับเงิน (ระบบบันทึกเศรษฐกิจทันที)").addIntegerOption(o => o.setName("id").setDescription("รหัสดีล").setRequired(true)))
@@ -103,7 +105,8 @@ function listingEmbed(r, { viewer = null, buttons = false } = {}) {
   if (r.detail) e.addFields({ name: "รายละเอียด", value: r.detail.slice(0, 1200) });
   if (r.image_url && /^https?:\/\//i.test(r.image_url)) e.setImage(r.image_url);
   e.setFooter({ text: `ตลาดการค้าโลก · #${r.id} · ${r.secret ? "รายการลับ — ไม่ประกาศช่องอัตโนมัติ" : "เปิดเผย — ประกาศช่องอัตโนมัติ"}` }).setTimestamp();
-  if (buttons && viewer && viewer.id !== r.seller_id && r.status === "active") {
+  const notExpired = !r.expires_at || Date.parse(String(r.expires_at).replace(" ", "T") + "Z") > Date.now();
+  if (buttons && viewer && viewer.id !== r.seller_id && r.status === "active" && notExpired && remain > 0) {
     e.setDescription(`เสนอซื้อด้วย \`/commerce offer id:${r.id}\` เลือกโหมดเจรจาได้ (direct/bot) หรือกดปุ่มด้านล่าง`);
   }
   return e;
@@ -148,6 +151,8 @@ async function post(i, say) {
   const active = (await q("select count(*) n from trade_listings where seller_id=? and status in ('active','closed')", [i.user.id]))[0].n;
   if (active >= RC.maxOpenListings) return say(`ท่านมีรายการเปิด/พักแล้ว ${active} รายการ (เพดาน ${RC.maxOpenListings}) ปิดหรือลบรายการเดิมก่อน`);
   const price = i.options.getNumber("price"), qty = i.options.getNumber("qty");
+  if (!Number.isFinite(price) || price < 0.01 || price > RC.maxPrice) return say(`ราคาต้องอยู่ระหว่าง 0.01 ถึง ${fmt(RC.maxPrice)} USD`);
+  if (!Number.isFinite(qty) || qty < 0.01 || qty > RC.maxQty) return say(`จำนวนต้องอยู่ระหว่าง 0.01 ถึง ${fmt(RC.maxQty)}`);
   const url = (i.options.getString("image_url") || "").trim();
   if (url && !/^https?:\/\//i.test(url)) return say("ลิงก์รูปภาพต้องขึ้นต้นด้วย http:// หรือ https:// (วางลิงก์ตรงของรูปที่ต้องการแสดงได้)");
   const secret = i.options.getBoolean("secret") ? 1 : 0, promo = i.options.getBoolean("promo") ? 1 : 0;
@@ -169,7 +174,7 @@ async function listCmd(i, say) {
   if (!(await featc.isFeatSigned(i.user.id))) return say(featc.gateText);
   const cat = i.options.getString("category"), kw = (i.options.getString("search") || "").trim();
   const page = Math.max(1, i.options.getInteger("page") || 1), per = 6;
-  const where = ["status='active'", "secret=0"];
+  const where = ["status='active'", "secret=0", "(expires_at is null or expires_at>datetime('now'))", "qty>coalesce(qty_sold,0)"];
   const args = [];
   if (cat) { where.push("category=?"); args.push(cat); }
   if (kw) { where.push("(title like ? or spec like ? or detail like ?)"); args.push(`%${kw}%`, `%${kw}%`, `%${kw}%`); }
@@ -187,6 +192,10 @@ async function view(i, say) {
   const id = i.options.getInteger("id");
   const r = (await q("select * from trade_listings where id=?", [id]))[0];
   if (!r) return say("ไม่พบรายการสินค้านี้");
+  if (r.status === "active" && r.expires_at && Date.parse(String(r.expires_at).replace(" ", "T") + "Z") <= Date.now()) {
+    if (r.seller_id === i.user.id) return say("ประกาศนี้หมดอายุแล้ว ใช้ /commerce open เพื่อเปิดขายใหม่");
+    return say("ประกาศนี้หมดอายุแล้ว จึงไม่สามารถเสนอซื้อได้");
+  }
   if (r.secret && r.seller_id !== i.user.id) return say("รายการนี้เป็นความลับทางการค้าและไม่เปิดเผยต่อสาธารณะ (เจ้าของประกาศต่อคู่ค้าโดยตรงเท่านั้น)");
   const mine = r.seller_id === i.user.id;
   const comps = [];
@@ -210,24 +219,43 @@ async function setStatus(i, say, status) {
   const id = i.options.getInteger("id");
   const r = (await q("select * from trade_listings where id=? and seller_id=?", [id, i.user.id]))[0];
   if (!r) return say("ไม่พบรายการของท่านด้วยรหัสนี้");
-  if (status === "active") {
-    await q("update trade_listings set status='active', expires_at=datetime('now', ?), updated_at=datetime('now') where id=?", [`+${RC.listDays} days`, id]); // เปิดใหม่รีเซ็ตอายุประกาศ
-  } else {
-    await q("update trade_listings set status='closed', updated_at=datetime('now') where id=?", [id]);
+  // A listing can pass its expiry time before the 10-minute worker runs.
+  if (r.status === "active" && r.expires_at && Date.parse(String(r.expires_at).replace(" ", "T") + "Z") <= Date.now()) {
+    const expired = await q("update trade_listings set status='expired',updated_at=datetime('now') where id=? and status='active' and expires_at<=datetime('now') returning id", [id]);
+    if (expired.length) r.status = "expired";
   }
-  await logTrade("listing_" + status, `#${id} เปลี่ยนสถานะเป็น ${status}`, { listingId: id, actorCode: g.c.code, actorId: i.user.id });
-  return say(`รายการ #${id} ${status === "active" ? "กลับมาเปิดขายแล้ว" : "หยุดขายชั่วคราวแล้ว"}${status === "active" && !r.secret ? " · แจ้งช่องตลาดตามรอบอัตโนมัติถัดไป" : ""}`);
-}
 
-async function edit(i, say) {
+  if (status === "active") {
+    if (["sold", "removed"].includes(r.status)) return say(r.status === "sold" ? "รายการนี้ขายหมดแล้ว ไม่สามารถเปิดซ้ำได้ · ใช้ /commerce post เพื่อประกาศสินค้าใหม่" : "รายการนี้ถูกลบแล้ว ไม่สามารถเปิดซ้ำได้ · ใช้ /commerce post เพื่อประกาศใหม่");
+    if (!["closed", "expired"].includes(r.status)) return say(r.status === "active" ? "รายการนี้เปิดขายอยู่แล้ว" : "สถานะ " + r.status + " ไม่สามารถเปิดขายได้");
+    const changed = await q("update trade_listings set status='active',expires_at=datetime('now',?),updated_at=datetime('now') where id=? and seller_id=? and status in ('closed','expired') and coalesce(qty_sold,0)<qty and qty-coalesce(qty_sold,0)>(select coalesce(sum(qty),0) from trade_deals where listing_id=trade_listings.id and status in ('proposed','counter','agreed','signed','executing')) returning id", ["+" + RC.listDays + " days", id, String(i.user.id)]);
+    if (!changed.length) return say("เปิดขายไม่สำเร็จ เพราะสถานะหรือจำนวนสินค้าถูกเปลี่ยนระหว่างดำเนินการ หรือไม่มีสต็อกที่จัดสรรได้");
+    await q("update commerce_expiry_notices set status='cancelled',locked_at=null,updated_at=datetime('now') where entity_type='listing' and entity_id=? and status in ('pending','sending')", [id]).catch(() => {});
+    await logTrade("listing_active", "#" + id + " เปลี่ยนสถานะเป็น active", { listingId: id, actorCode: g.c.code, actorId: i.user.id });
+    const renewed = (await q("select * from trade_listings where id=?", [id]))[0];
+    if (renewed && !renewed.secret) await feed.post("commerce", { embeds: [listingEmbed(renewed)] });
+    return say("รายการ #" + id + " กลับมาเปิดขายแล้ว · ต่ออายุประกาศอีก " + RC.listDays + " วัน");
+  }
+
+  if (status !== "closed") return say("สถานะรายการไม่ถูกต้อง");
+  const changed = await q("update trade_listings set status='closed',updated_at=datetime('now') where id=? and seller_id=? and status='active' returning id", [id, String(i.user.id)]);
+  if (!changed.length) return say("รายการนี้ไม่ได้อยู่ในสถานะเปิดขายแล้ว จึงไม่ต้องหยุดขายซ้ำ");
+  await logTrade("listing_closed", "#" + id + " เปลี่ยนสถานะเป็น closed", { listingId: id, actorCode: g.c.code, actorId: i.user.id });
+  return say("รายการ #" + id + " หยุดขายชั่วคราวแล้ว");
+}async function edit(i, say) {
   const g = await gate(i, say, { needEco: false }); if (g.err) return say(g.err);
   const id = i.options.getInteger("id");
   const r = (await q("select * from trade_listings where id=? and seller_id=?", [id, i.user.id]))[0];
   if (!r) return say("ไม่พบรายการของท่านด้วยรหัสนี้");
+  if (["sold", "removed"].includes(r.status)) return say("รายการที่ขายหมดหรือลบแล้วแก้ไขไม่ได้");
   const sets = [], args = [];
   const newQty = i.options.getNumber("qty");
+  const newImage = i.options.getString("image_url");
+  if (newQty != null && (!Number.isFinite(newQty) || newQty < 0.01 || newQty > RC.maxQty)) return say(`จำนวนต้องอยู่ระหว่าง 0.01 ถึง ${fmt(RC.maxQty)}`);
+  if (newImage != null && newImage.trim() && !/^https?:\/\//i.test(newImage.trim())) return say("ลิงก์รูปภาพต้องขึ้นต้นด้วย http:// หรือ https://");
+  if (i.options.getNumber("price") != null && (!Number.isFinite(i.options.getNumber("price")) || i.options.getNumber("price") < 0.01 || i.options.getNumber("price") > RC.maxPrice)) return say(`ราคาต้องอยู่ระหว่าง 0.01 ถึง ${fmt(RC.maxPrice)} USD`);
   if (newQty != null) {
-    const reserved = Number((await q("select coalesce(sum(qty),0) n from trade_deals where listing_id=? and status in ('proposed','counter','agreed','signed')", [id]))[0]?.n || 0);
+    const reserved = Number((await q("select coalesce(sum(qty),0) n from trade_deals where listing_id=? and status in ('proposed','counter','agreed','signed','executing')", [id]))[0]?.n || 0);
     const minimum = Number(r.qty_sold || 0) + reserved;
     if (newQty < minimum) return say(`ลดจำนวนต่ำกว่า ${fmt(minimum)} ${r.unit} ไม่ได้ เพราะเป็นจำนวนที่ขายแล้วหรือถูกจองไว้ในดีลค้าง`);
   }
@@ -249,7 +277,7 @@ async function remove(i, say) {
   const id = i.options.getInteger("id");
   const r = (await q("select * from trade_listings where id=? and seller_id=?", [id, i.user.id]))[0];
   if (!r) return say("ไม่พบรายการของท่านด้วยรหัสนี้");
-  const locked = await q("select 1 x from trade_deals where listing_id=? and status in ('signed','executed') limit 1", [id]);
+  const locked = await q("select 1 x from trade_deals where listing_id=? and status in ('signed','executing','executed') limit 1", [id]);
   if (locked.length) return say("รายการนี้มีสัญญาที่เซ็น/ส่งมอบแล้ว จึงลบไม่ได้ (บันทึกการค้าต้องคงไว้)");
   await q("update trade_listings set status='removed', updated_at=datetime('now') where id=?", [id]);
   await logTrade("listing_remove", `ลบรายการ #${id}`, { listingId: id, actorCode: g.c.code, actorId: i.user.id });
@@ -260,24 +288,25 @@ async function remove(i, say) {
 async function makeDeal(i, say, { mode, qtyOverride = null, priceOverride = null, note = null, listingId = null, requirePublic = false } = {}) {
   const g = await gate(i, say); if (g.err) return say(g.err);
   const id = listingId ?? i.options.getInteger("id");
-  const l = (await q("select * from trade_listings where id=? and status='active' and (?=0 or secret=0)", [id, requirePublic ? 1 : 0]))[0];
+  const l = (await q("select * from trade_listings where id=? and status='active' and (?=0 or secret=0) and (expires_at is null or expires_at>datetime('now')) and qty>coalesce(qty_sold,0)", [id, requirePublic ? 1 : 0]))[0];
   if (!l) return say("ไม่พบรายการที่เปิดขายด้วยรหัสนี้");
+  if (await rest.isCurrencyFrozen(l.seller_code) || await rest.isCurrencyFrozen(g.c.code)) return say("ประเทศผู้ซื้อหรือผู้ขายอยู่ในสถานะ (พัก) จึงเปิดดีลใหม่ไม่ได้");
   if (l.seller_id === i.user.id) return say("ไม่สามารถเสนอซื้อสินค้าของตนเองได้");
   // รายการลับ: ไม่ขึ้นในตลาดสาธารณะ แต่ผู้ขายเชิญคู่ค้าเฉพาะเจาะจงผ่าน /commerce offer รหัสรายการได้ (ทุกขั้นตอนไม่ลงฟีด)
   const block = await featc.pairFeatBlock(l.seller_code, g.c.code);
   if (block) return say(block);
   const qty = qtyOverride ?? i.options.getNumber("qty");
-  if (!(qty > 0)) return say("จำนวนต้องมากกว่า 0");
-  const reserved = Number((await q("select coalesce(sum(qty),0) n from trade_deals where listing_id=? and status in ('proposed','counter','agreed','signed')", [l.id]))[0]?.n || 0);
+  if (!Number.isFinite(qty) || qty < 0.01 || qty > RC.maxQty) return say(`จำนวนต้องอยู่ระหว่าง 0.01 ถึง ${fmt(RC.maxQty)}`);
+  const reserved = Number((await q("select coalesce(sum(qty),0) n from trade_deals where listing_id=? and status in ('proposed','counter','agreed','signed','executing')", [l.id]))[0]?.n || 0);
   const remain = Math.max(0, Number(l.qty || 0) - Number(l.qty_sold || 0) - reserved);
   if (qty > remain) return say(`สินค้าที่จัดสรรได้เหลือ ${fmt(remain)} ${l.unit} เท่านั้น (หักจำนวนที่ถูกจองในดีลค้างแล้ว)`);
   const unitPrice = priceOverride ?? i.options.getNumber("price") ?? l.price;
-  if (!(unitPrice > 0) || !Number.isFinite(unitPrice)) return say("ราคาต่อหน่วยต้องมากกว่า 0");
+  if (!Number.isFinite(unitPrice) || unitPrice < 0.01 || unitPrice > RC.maxPrice) return say(`ราคาต่อหน่วยต้องอยู่ระหว่าง 0.01 ถึง ${fmt(RC.maxPrice)} USD`);
   const total = qty * unitPrice;
   const buyerEco = g.e;
-  const committed = Number((await q("select coalesce(sum(total_usd),0) n from trade_deals where buyer_id=? and status in ('proposed','counter','agreed','signed')", [i.user.id]))[0]?.n || 0);
+  const committed = Number((await q("select coalesce(sum(total_usd),0) n from trade_deals where buyer_id=? and status in ('proposed','counter','agreed','signed','executing')", [i.user.id]))[0]?.n || 0);
   if (buyerEco.cash < committed + total) return say(`เงินคงคลังของ ${g.c.code} มี ${usd(buyerEco.cash)} · มีภาระจากดีลค้าง ${usd(committed)} · ข้อเสนอใหม่นี้ต้องใช้ ${usd(total)} จึงยังไม่พอ`);
-  const openDeals = (await q("select count(*) n from trade_deals where buyer_id=? and status in ('proposed','counter','agreed','signed')", [i.user.id]))[0].n;
+  const openDeals = (await q("select count(*) n from trade_deals where buyer_id=? and status in ('proposed','counter','agreed','signed','executing')", [i.user.id]))[0].n;
   if (openDeals >= RC.maxOpenDeals) return say(`ท่านมีดีลค้าง ${openDeals} รายการ (เพดาน ${RC.maxOpenDeals}) ปิดดีลเดิมก่อน`);
   const ins = await q(`insert into trade_deals (listing_id,buyer_code,buyer_id,seller_code,seller_id,qty,unit_price,total_usd,mode,secret,status,terms,buyer_ok,seller_ok,expires_at,created_at) values (?,?,?,?,?,?,?,?,?,?,?,?,1,0,datetime('now','+${RC.offerHours} hours'),datetime('now'))`,
     [l.id, g.c.code, i.user.id, l.seller_code, l.seller_id, qty, unitPrice, total, mode || "direct", l.secret, "proposed", note]);
@@ -316,22 +345,25 @@ async function counter(i, say) {
   const id = i.options.getInteger("id");
   const d = (await q("select * from trade_deals where id=? and (buyer_id=? or seller_id=?)", [id, i.user.id, i.user.id]))[0];
   if (!d) return say("ไม่พบดีลนี้");
+  if (d.expires_at && Date.parse(String(d.expires_at).replace(" ", "T") + "Z") <= Date.now()) return say("ข้อเสนอนี้หมดอายุแล้ว ไม่สามารถต่อรองต่อได้");
   if (!["proposed", "counter"].includes(d.status)) return say(`ดีลสถานะ ${DEAL_TH[d.status]} ไม่สามารถเสนอราคาใหม่ได้แล้ว`);
   const price = i.options.getNumber("price"), qty = i.options.getNumber("qty") ?? d.qty;
   if (!(price > 0) || !(qty > 0)) return say("ราคาและจำนวนต้องมากกว่า 0");
   const listing = (await q("select * from trade_listings where id=?", [d.listing_id]))[0];
   if (!listing || ["removed", "sold", "expired"].includes(listing.status)) return say("รายการสินค้าต้นทางถูกลบ/ขายหมด/หมดอายุแล้ว จึงไม่สามารถแก้ข้อเสนอได้");
-  const otherReserved = Number((await q(`select coalesce(sum(qty),0) n from trade_deals where listing_id=? and id<>? and status in ('proposed','counter','agreed','signed')`, [d.listing_id, id]))[0]?.n || 0);
+  const otherReserved = Number((await q(`select coalesce(sum(qty),0) n from trade_deals where listing_id=? and id<>? and status in ('proposed','counter','agreed','signed','executing')`, [d.listing_id, id]))[0]?.n || 0);
   const remain = Number(listing.qty || 0) - Number(listing.qty_sold || 0) - otherReserved;
   if (qty > remain) return say(`จำนวนที่ยังจัดสรรได้เหลือ ${fmt(Math.max(0, remain))} ${listing.unit} เท่านั้น (รวมดีลค้างอื่นแล้ว)`);
   const total = price * qty;
   const party = d.buyer_id === i.user.id ? "buyer" : "seller";
   const buyerEco = d.buyer_id === i.user.id ? g.e : await economy.loadEco(d.buyer_code);
-  const otherCommitments = Number((await q("select coalesce(sum(total_usd),0) n from trade_deals where buyer_id=? and id<>? and status in ('proposed','counter','agreed','signed')", [d.buyer_id, id]))[0]?.n || 0);
+  const otherCommitments = Number((await q("select coalesce(sum(total_usd),0) n from trade_deals where buyer_id=? and id<>? and status in ('proposed','counter','agreed','signed','executing')", [d.buyer_id, id]))[0]?.n || 0);
   if (!buyerEco || Number(buyerEco.cash) < otherCommitments + total) return say(`เงินคงคลังของผู้ซื้อ ${d.buyer_code} ไม่พอเมื่อรวมภาระดีลค้าง ${usd(otherCommitments)} และข้อเสนอใหม่นี้ ${usd(total)}`);
   const msg = i.options.getString("message") || `${party === "buyer" ? "ผู้ซื้อ" : "ผู้ขาย"}เสนอใหม่ ${fmt(qty)} หน่วย ที่ ${usd(price)}/หน่วย รวม ${usd(total)}`;
   const accepted = counterAcceptance(d, i.user.id);
-  await q("update trade_deals set unit_price=?,qty=?,total_usd=?,buyer_ok=?,seller_ok=?,status='counter',updated_at=datetime('now') where id=?", [price, qty, total, accepted.buyerOk, accepted.sellerOk, id]);
+  if (!Number.isFinite(price) || price < 0.01 || price > RC.maxPrice || !Number.isFinite(qty) || qty < 0.01 || qty > RC.maxQty) return say(`ราคา/จำนวนเกินขอบเขตที่ระบบรองรับ (ราคาไม่เกิน ${fmt(RC.maxPrice)} USD · จำนวนไม่เกิน ${fmt(RC.maxQty)})`);
+  const changed = await q(`update trade_deals set unit_price=?,qty=?,total_usd=?,buyer_ok=?,seller_ok=?,status='counter',updated_at=datetime('now') where id=? and status in ('proposed','counter') returning id`, [price, qty, total, accepted.buyerOk, accepted.sellerOk, id]);
+  if (!changed.length) return say("สถานะดีลเปลี่ยนไปแล้ว กรุณาเปิด /commerce deal เพื่อตรวจสอบก่อนเสนอใหม่");
   await q("insert into trade_chat (deal_id,party,via,message,price,qty) values (?,?,?,?,?,?)", [id, party, d.mode, msg, price, qty]);
   await logTrade("deal_counter", `เสนอราคาใหม่ ${party}`, { dealId: id, actorCode: g.c.code, actorId: i.user.id, amount: total });
   let botNote = null;
@@ -375,12 +407,15 @@ async function signDeal(i, say) {
   const id = i.options.getInteger("id");
   const d = (await q("select * from trade_deals where id=? and (buyer_id=? or seller_id=?)", [id, i.user.id, i.user.id]))[0];
   if (!d) return say("ไม่พบดีลนี้");
+  if (d.expires_at && Date.parse(String(d.expires_at).replace(" ", "T") + "Z") <= Date.now()) return say("ดีลหมดอายุแล้ว ไม่สามารถลงนามย้อนหลังได้");
+  if (await rest.isCurrencyFrozen(d.buyer_code) || await rest.isCurrencyFrozen(d.seller_code)) return say("คู่สัญญาฝ่ายหนึ่งอยู่ในสถานะ (พัก) จึงเซ็นหรือเปลี่ยนสถานะดีลไม่ได้");
   if (d.status !== "agreed") return say(`ดีลต้องตกลงราคาแล้ว (${DEAL_TH.agreed}) ก่อนเซ็นได้ · สถานะปัจจุบัน: ${DEAL_TH[d.status]}`);
   const signatureColumn = String(d.buyer_id) === String(i.user.id) ? "buyer_signed" : "seller_signed";
   const alreadySigned = Number(d[signatureColumn] || 0) === 1;
   if (alreadySigned) return say("ระบบบันทึกลายเซ็นของท่านแล้ว กำลังรออีกฝ่ายลงนาม");
   // อัปเดตเฉพาะลายเซ็นของผู้กด ป้องกันการลงนามพร้อมกันแล้วค่าอีกฝ่ายถูกเขียนทับ
-  await q(`update trade_deals set ${signatureColumn}=1,updated_at=datetime('now') where id=? and status='agreed'`, [id]);
+  const signed = await q(`update trade_deals set ${signatureColumn}=1,updated_at=datetime('now') where id=? and status='agreed' and coalesce(${signatureColumn},0)=0 returning id`, [id]);
+  if (!signed.length) return say("ระบบยังไม่ได้บันทึกลายเซ็น เพราะสถานะดีลถูกเปลี่ยนหรือท่านลงนามไปแล้ว กรุณาเปิด /commerce deal ตรวจสอบ");
   await q("insert into trade_chat (deal_id,party,via,message) values (?,?,?,?)", [id, d.buyer_id === i.user.id ? "buyer" : "seller", "direct", "✍️ เซ็นสัญญาการค้าแล้ว"]);
   let nd = (await q("select * from trade_deals where id=?", [id]))[0];
   if (nd.buyer_signed && nd.seller_signed) {
@@ -411,41 +446,65 @@ async function execute(i, say) {
   const id = i.options.getInteger("id");
   const d = (await q("select * from trade_deals where id=? and seller_id=?", [id, i.user.id]))[0];
   if (!d) return say("ดีลนี้ไม่ใช่ของท่านในฐานะผู้ขาย");
-  if (d.status !== "signed") return say(`ต้องเซ็นสัญญาครบก่อนส่งมอบ · สถานะ: ${DEAL_TH[d.status] || d.status}`);
+  if (d.status !== "signed") return say("ต้องเซ็นสัญญาครบก่อนส่งมอบ · สถานะ: " + (DEAL_TH[d.status] || d.status));
   const listing = (await q("select * from trade_listings where id=?", [d.listing_id]))[0];
   if (!listing) return say("ไม่พบระเบียนสินค้าต้นทาง จึงหยุดการส่งมอบไว้เพื่อป้องกันการตัดเงินโดยไม่มีสต็อก");
-  const otherReserved = Number((await q("select coalesce(sum(qty),0) n from trade_deals where listing_id=? and id<>? and status in ('proposed','counter','agreed','signed')", [d.listing_id, id]))[0]?.n || 0);
+  const claimed = await q("update trade_deals set status='executing',updated_at=datetime('now') where id=? and seller_id=? and status='signed' returning id", [id, String(i.user.id)]);
+  if (!claimed.length) return say("มีคำขอส่งมอบดีลนี้กำลังดำเนินการอยู่ หรือดีลถูกเปลี่ยนสถานะแล้ว กรุณาตรวจสอบ /commerce deal");
+
+  const otherReserved = Number((await q("select coalesce(sum(qty),0) n from trade_deals where listing_id=? and id<>? and status in ('proposed','counter','agreed','signed','executing')", [d.listing_id, id]))[0]?.n || 0);
   const available = Math.max(0, Number(listing.qty || 0) - Number(listing.qty_sold || 0) - otherReserved);
-  if (Number(d.qty) > available) return say(`สต็อกที่จัดสรรให้ดีลนี้ไม่พอ (พร้อมส่ง ${fmt(available)} ${listing.unit} · ดีลนี้ต้องส่ง ${fmt(d.qty)}) กรุณาให้ผู้ขายตรวจสอบรายการสินค้า`);
-  const flow = await economy.applyTradeFlow(d.seller_code, d.buyer_code, d.total_usd, { ref: `deal:${d.id}` });
-  if (flow.error) return say(flow.error);
-  await q("update trade_deals set status='executed',exec_at=datetime('now'),updated_at=datetime('now') where id=? and status='signed'", [id]);
-  // ปรับยอดขายแม้ผู้ขายปิด/ลบประกาศหลังเปิดดีลไว้; การปิดประกาศไม่ยกเลิกสัญญาที่ลงนามแล้ว
-  const stockUpdate = await q("update trade_listings set qty_sold=coalesce(qty_sold,0)+?,updated_at=datetime('now') where id=? and coalesce(qty_sold,0)+?<=qty returning id", [d.qty, d.listing_id, d.qty]);
-  if (!stockUpdate.length) console.error(`[commerce] ดีล #${id} บันทึกการชำระแล้ว แต่ตัดสต็อก #${d.listing_id} ไม่สำเร็จ กรุณาตรวจสอบบัญชีการค้า`);
-  const l = (await q("select * from trade_listings where id=?", [d.listing_id]))[0];
-  if (l && l.status === "active" && l.qty - (l.qty_sold || 0) <= 0) await q("update trade_listings set status='sold' where id=? and status='active'", [d.listing_id]);
-  await logTrade("deal_executed", `ส่งมอบดีล #${id}`, { dealId: id, listingId: d.listing_id, actorCode: d.seller_code, actorId: i.user.id, amount: d.total_usd });
+  if (Number(d.qty) > available) {
+    await q("update trade_deals set status='signed',updated_at=datetime('now') where id=? and status='executing'", [id]);
+    return say("สต็อกที่จัดสรรให้ดีลนี้ไม่พอ (พร้อมส่ง " + fmt(available) + " " + listing.unit + " · ดีลนี้ต้องส่ง " + fmt(d.qty) + ") กรุณาให้ผู้ขายตรวจสอบรายการสินค้า");
+  }
+
+  let flow = null;
+  try {
+    flow = await economy.applyTradeFlow(d.seller_code, d.buyer_code, d.total_usd, { ref: "deal:" + d.id });
+  } catch (error) {
+    const [prior] = await q("select id from treasury_ledger where ref=? limit 1", ["trade:deal:" + d.id]).catch(() => []);
+    if (!prior) {
+      await q("update trade_deals set status='signed',updated_at=datetime('now') where id=? and status='executing'", [id]).catch(() => {});
+      throw error;
+    }
+  }
+  if (!flow || flow.error) {
+    const [prior] = await q("select id from treasury_ledger where ref=? limit 1", ["trade:deal:" + d.id]);
+    if (!prior) {
+      await q("update trade_deals set status='signed',updated_at=datetime('now') where id=? and status='executing'", [id]);
+      return say((flow && flow.error) || "ระบบยังไม่ยืนยันธุรกรรมการเงิน จึงยังไม่ส่งมอบสินค้า");
+    }
+    const feePct = Number(RC.feePct ?? 1), tariffPct = Number(RC.tariffPct ?? 8), reserveShare = Number(RC.reserveShare ?? 15);
+    flow = { sellerNet: Number(d.total_usd) * (1 - feePct / 100), reserveAdd: Number(d.total_usd) * reserveShare / 100,
+      tariff: Number(d.total_usd) * tariffPct / 100, tariffPct, feePct, recovered: true };
+  }
+
+  const stockReady = await settleTradeStockOnce({ q, qBatch, deal: d });
+  if (!stockReady) return say("ระบบบันทึกการชำระเงินแล้ว แต่ยังปรับสต็อกไม่สำเร็จ ระบบจะตรวจและกู้คืนสถานะให้อัตโนมัติ กรุณาอย่ากดส่งมอบซ้ำ");
+  const executed = await q("update trade_deals set status='executed',exec_at=coalesce(exec_at,datetime('now')),updated_at=datetime('now') where id=? and status='executing' returning id", [id]);
+  if (!executed.length) return say("ธุรกรรมนี้ถูกปิดสถานะโดยระบบอื่นแล้ว กรุณาตรวจสอบ /commerce deal ก่อนดำเนินการอีกครั้ง");
+
+  await logTrade("deal_executed", "ส่งมอบดีล #" + id, { dealId: id, listingId: d.listing_id, actorCode: d.seller_code, actorId: i.user.id, amount: d.total_usd });
   const chat = await q("select * from trade_chat where deal_id=? order by id", [id]);
   const done = (await q("select * from trade_deals where id=?", [id]))[0];
-  const summary = new EmbedBuilder().setColor(COL.up).setTitle(`📦 ส่งมอบดีล #${id} เสร็จสมบูรณ์`)
+  const summary = new EmbedBuilder().setColor(COL.up).setTitle("📦 ส่งมอบดีล #" + id + " เสร็จสมบูรณ์")
     .addFields(
-      { name: "มูลค่าการค้า", value: `${usd(d.total_usd)} (${fmt(d.qty)} หน่วย × ${usd(d.unit_price)})`, inline: true },
-      { name: "ผู้ขายได้รับสุทธิ", value: `${usd(flow.sellerNet)} · เพิ่มทุนสำรอง ${usd(flow.reserveAdd)}`, inline: true },
-      { name: "ผู้ซื้อเสียศุลกากร", value: `${usd(flow.tariff)} (${flow.tariffPct}%) เข้าคลังรัฐ`, inline: true },
+      { name: "มูลค่าการค้า", value: usd(d.total_usd) + " (" + fmt(d.qty) + " หน่วย × " + usd(d.unit_price) + ")", inline: true },
+      { name: "ผู้ขายได้รับสุทธิ", value: usd(flow.sellerNet) + " · เพิ่มทุนสำรอง " + usd(flow.reserveAdd), inline: true },
+      { name: "ผู้ซื้อเสียศุลกากร", value: usd(flow.tariff) + " (" + flow.tariffPct + "%) เข้าคลังรัฐ", inline: true },
     ).setFooter({ text: "บันทึกส่งออก/นำเข้าและเศรษฐกิจของทั้งสองประเทศเรียบร้อยแล้ว" }).setTimestamp();
   for (const uid of [done.buyer_id, done.seller_id]) await dm(uid, { embeds: [dealEmbed(done, chat), summary], components: dealButtons(done, uid) }, true);
-  if (!done.secret) await feed.post("commerce", { embeds: [summary.setDescription(`${done.seller_code} ส่งออกให้ ${done.buyer_code} · ดีล #${id}`)] });
+  if (!done.secret) await feed.post("commerce", { embeds: [summary.setDescription(done.seller_code + " ส่งออกให้ " + done.buyer_code + " · ดีล #" + id)] });
   return say({ embeds: [summary, dealEmbed(done, chat)] });
-}
-
-async function cancel(i, say) {
+}async function cancel(i, say) {
   const g = await gate(i, say, { needEco: false }); if (g.err) return say(g.err);
   const id = i.options.getInteger("id");
   const d = (await q("select * from trade_deals where id=? and (buyer_id=? or seller_id=?)", [id, i.user.id, i.user.id]))[0];
   if (!d) return say("ไม่พบดีลนี้");
   if (["executed", "declined", "cancelled", "expired", "signed"].includes(d.status)) return say("ดีลนี้ปิด/เซ็นแล้ว ไม่สามารถยกเลิกได้ในขั้นตอนนี้");
-  await q("update trade_deals set status='cancelled',updated_at=datetime('now') where id=?", [id]);
+  const cancelled = await q("update trade_deals set status='cancelled',updated_at=datetime('now') where id=? and status in ('proposed','counter','agreed') returning id", [id]);
+  if (!cancelled.length) return say("ดีลถูกเปลี่ยนสถานะไปแล้ว กรุณาเปิด /commerce deal เพื่อตรวจสอบ");
   await q("insert into trade_chat (deal_id,party,via,message) values (?,?,?,?)", [id, d.buyer_id === i.user.id ? "buyer" : "seller", "direct", "ยกเลิกดีลก่อนส่งมอบ"]);
   await logTrade("deal_cancel", `ยกเลิกดีล #${id}`, { dealId: id });
   const updated = (await q("select * from trade_deals where id=?", [id]))[0];
@@ -458,9 +517,9 @@ async function cancel(i, say) {
 async function stats(i, say) {
   if (!(await featc.isFeatSigned(i.user.id))) return say(featc.gateText);
   const w = await economy.worldSummary();
-  const pub = (await q("select count(*) n from trade_listings where status='active' and secret=0"))[0].n;
-  const sec = (await q("select count(*) n from trade_listings where status='active' and secret=1"))[0].n;
-  const open = (await q("select count(*) n from trade_deals where status in ('proposed','counter','agreed','signed')"))[0].n;
+  const pub = (await q("select count(*) n from trade_listings where status='active' and secret=0 and (expires_at is null or expires_at>datetime('now')) and qty>coalesce(qty_sold,0)"))[0].n;
+  const sec = (await q("select count(*) n from trade_listings where status='active' and secret=1 and (expires_at is null or expires_at>datetime('now')) and qty>coalesce(qty_sold,0)"))[0].n;
+  const open = (await q("select count(*) n from trade_deals where status in ('proposed','counter','agreed','signed','executing')"))[0].n;
   const done = (await q("select count(*) n, coalesce(sum(total_usd),0) v from trade_deals where status='executed'"))[0];
   const topExp = await q("select code,coalesce(export_year,0) v from economies order by export_year desc limit 5");
   const e = new EmbedBuilder().setColor(COL.blue).setTitle("ภาพรวมตลาดการค้าโลกเชื่อมเศรษฐกิจ")
@@ -506,7 +565,7 @@ export async function onButton(i, act, a1) {
 
   if (act === "od" || act === "ob") {
     // ปุ่มเสนอซื้อจากหน้าสินค้า: ตอบรับแบบ Ephemeral ก่อนทำงานกับ D1
-    const l = (await q("select * from trade_listings where id=? and status='active'", [id]))[0];
+    const l = (await q("select * from trade_listings where id=? and status='active' and (expires_at is null or expires_at>datetime('now')) and qty>coalesce(qty_sold,0)", [id]))[0];
     if (!l) return i.reply({ content: "สินค้านี้ปิดขายแล้ว", flags: 64 });
     if (l.secret) return i.reply({ content: "รายการนี้เป็นความลับทางการค้า: ผู้ขายจะเชิญคู่ค้าโดยตรง และจะไม่ปรากฏในช่องสาธารณะ", flags: 64 });
     if (l.seller_id === i.user.id) return i.reply({ content: "ไม่สามารถเสนอซื้อสินค้าของตนเองได้", flags: 64 });
@@ -518,6 +577,7 @@ export async function onButton(i, act, a1) {
 
   const d = (await q("select * from trade_deals where id=?", [id]))[0];
   if (!d) return i.reply({ content: "ไม่พบดีลนี้", flags: 64 });
+  if (await rest.isCurrencyFrozen(d.buyer_code) || await rest.isCurrencyFrozen(d.seller_code)) return i.reply({ content: "คู่สัญญาฝ่ายหนึ่งอยู่ในสถานะ (พัก) การเปลี่ยนสถานะหรือส่งมอบดีลจะหยุดชั่วคราว", flags: 64 });
   const isParty = [String(d.buyer_id), String(d.seller_id)].includes(String(i.user.id));
   const privateSay = async p => i.followUp({ ...(typeof p === "string" ? { content: p } : p), flags: 64 }).catch(() => {});
   const fakeCommand = () => ({
@@ -538,6 +598,7 @@ export async function onButton(i, act, a1) {
     case "ok": {
       if (String(d.seller_id) !== String(i.user.id)) return i.reply({ content: "เฉพาะผู้ขายเท่านั้นที่กดตกลงราคาได้", flags: 64 });
       if (!["proposed", "counter"].includes(d.status)) return i.reply({ content: `สถานะ ${DEAL_TH[d.status] || d.status} ไม่สามารถตกลงราคาได้`, flags: 64 });
+      if (d.expires_at && Date.parse(String(d.expires_at).replace(" ", "T") + "Z") <= Date.now()) return i.reply({ content: "ข้อเสนอนี้หมดอายุแล้ว ไม่สามารถตอบรับย้อนหลังได้", flags: 64 });
       if (!d.buyer_ok || d.seller_ok) return i.reply({ content: "ข้อเสนอนี้ถูกยอมรับ/เปลี่ยนสถานะแล้ว กรุณาเปิด /commerce deal เพื่อตรวจสอบล่าสุด", flags: 64 });
       await i.deferUpdate();
       const accepted = await q("update trade_deals set status='agreed',buyer_ok=1,seller_ok=1,updated_at=datetime('now') where id=? and status in ('proposed','counter') and buyer_ok=1 and coalesce(seller_ok,0)=0 returning id", [id]);
@@ -623,23 +684,14 @@ export async function onButton(i, act, a1) {
 // ================= รอบอัตโนมัติ (auto channel) =================
 export async function tick() {
   try {
-    // 1) หมดอายุประกาศสินค้า
-    const expiredL = await q("select * from trade_listings where status='active' and expires_at is not null and expires_at < datetime('now')");
-    for (const r of expiredL) {
-      await q("update trade_listings set status='expired',updated_at=datetime('now') where id=?", [r.id]);
-      await dm(r.seller_id, { content: `รายการสินค้า #${r.id} (${r.title}) หมดอายุประกาศแล้ว · ใช้ /commerce open id:${r.id} เพื่อต่ออายุใหม่` }, true);
-    }
-    // 2) ดีลหมดอายุก่อนตกลง
-    const expiredD = await q("select * from trade_deals where status in ('proposed','counter','agreed') and expires_at is not null and expires_at < datetime('now')");
-    for (const d of expiredD) {
-      await q("update trade_deals set status='expired',updated_at=datetime('now') where id=?", [d.id]);
-      await logTrade("deal_expired", `ดีล #${d.id} หมดอายุ`, { dealId: d.id });
-      for (const uid of [d.buyer_id, d.seller_id]) await dm(uid, { content: `ดีล #${d.id} หมดอายุโดยไม่ถึงขั้นเซ็นสัญญา จึงไม่มีผลทางการเงิน` }, true);
-    }
+    // เปลี่ยนสถานะหมดอายุและสร้าง outbox ใน D1 transaction เดียว; การส่งแจ้งเตือนมี lease/retry จึงไม่ยิงซ้ำทุกรอบ
+    await recoverExecutingDeals({ q, qBatch, dm, logTrade });
+    await queueAndExpireCommerceRecords({ qBatch, logTrade });
+    await deliverCommerceExpiryNotices({ q, dm });
     // 3) สรุปรายวันลงช่อง commerce (ไม่ลับ)
     const day = today();
     if ((await getMeta("commerce_digest")) !== day) {
-      const pub = await q("select * from trade_listings where status='active' and secret=0 order by promo desc, id desc limit 8");
+      const pub = await q("select * from trade_listings where status='active' and secret=0 and (expires_at is null or expires_at>datetime('now')) and qty>coalesce(qty_sold,0) order by promo desc,id desc limit 8");
       const deals = (await q("select count(*) n, coalesce(sum(total_usd),0) v from trade_deals where status='executed' and secret=0"))[0];
       if (pub.length || deals.n > 0) {
         const e = new EmbedBuilder().setColor(COL.blue).setTitle("สรุปรายวันตลาดการค้าโลก")
@@ -649,7 +701,7 @@ export async function tick() {
       }
       await setMeta("commerce_digest", day);
       // โปรโมชั่นประจำวัน
-      const promos = await q("select * from trade_listings where status='active' and secret=0 and promo=1 order by id desc limit 6");
+      const promos = await q("select * from trade_listings where status='active' and secret=0 and promo=1 and (expires_at is null or expires_at>datetime('now')) and qty>coalesce(qty_sold,0) order by id desc limit 6");
       if (promos.length) await feed.post("promo", { embeds: [new EmbedBuilder().setColor(COL.gold).setTitle("โปรโมชั่นประจำวัน · ตลาดการค้าโลก")
         .setDescription(promos.map(r => `**#${r.id}** ${r.title} · ${usd(r.price)}/${r.unit} · ผู้ขาย ${r.seller_code}`).join("\n").slice(0, 2000))
         .setFooter({ text: "ดูรายละเอียดด้วย /commerce view" }).setTimestamp()] });

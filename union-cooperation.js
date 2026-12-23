@@ -9,6 +9,7 @@ import {
   buildSignerRoster, selectSourceMembers, decideSigner, summarizeSigners,
   collectiveOutcome, beneficiaryCodes,
 } from "./union-cooperation-core.js";
+import * as rest from "./rest.js";
 
 const EXPIRES_HOURS = 72;
 const e = value => String(value || "").replace(/[<>]/g, "").slice(0, 100);
@@ -25,6 +26,12 @@ async function loadContract(id) {
 }
 async function loadSigners(id) {
   return q("select * from union_cooperation_signers where contract_id=? order by case side when 'source' then 0 when 'both' then 1 else 2 end, country, signer_id", [id]);
+}
+async function contractHasPausedParticipant(contract) {
+  if (await rest.isCurrencyFrozen(contract.target_code)) return true;
+  const members = await q("select member_code from union_cooperation_signers where contract_id=? and member_code is not null", [contract.id]);
+  for (const member of members) if (await rest.isCurrencyFrozen(member.member_code)) return true;
+  return false;
 }
 function statusText(status) {
   return ({ pending: "รอลงนาม", accepted: "มีผลแล้ว", declined: "ไม่ผ่าน/ไม่มีผู้เข้าร่วม", expired: "หมดอายุ", cancelled: "ถอนข้อเสนอแล้ว" })[status] || status;
@@ -370,6 +377,7 @@ export async function onButton(i, action, idValue) {
   await i.deferUpdate();
   const contract = await loadContract(id);
   if (!contract) return i.followUp({ content: "ไม่พบสัญญาความร่วมมือนี้", ...eph });
+  if (await contractHasPausedParticipant(contract)) return i.followUp({ content: "ประเทศหนึ่งในสัญญานี้อยู่ในสถานะ (พัก) การลงนามและการหมดอายุของสัญญาจะหยุดจนกว่าประเทศนั้นจะกลับมา", ...eph });
   if (contract.status !== "pending") {
     await refreshSheet(id, i.message);
     return i.followUp({ content: `สัญญานี้ปิดแล้ว: ${statusText(contract.status)}`, ...eph });
@@ -405,6 +413,8 @@ export async function tick() {
   try {
     const expired = await q("select id,signing_scope from union_cooperation_contracts where status='pending' and expires_at<datetime('now') order by id limit 30");
     for (const row of expired) {
+      const contract = await loadContract(row.id);
+      if (contract && await contractHasPausedParticipant(contract)) continue;
       const outcome = await resolveContract(row.id, row.signing_scope, true);
       if (outcome === "accepted") await syncAcceptedNetwork(row.id);
       await refreshSheet(row.id);

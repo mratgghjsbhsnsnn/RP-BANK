@@ -14,6 +14,7 @@ import { paginateEmbedFields } from "./discord-embed-utils.js";
 import { parseAmount } from "./treasury-amount.js";
 export { parseAmount } from "./treasury-amount.js";
 import * as ledger from "./treasury-ledger.js";
+import * as rest from "./rest.js";
 import { slotNow, fiscalOf, ANI, flowRates, fmtReal, msToNextQuarter } from "./anijin-time.js";
 import { weightedFiscalBenchmarks } from "./fiscal-benchmarks.js";
 import { annualFiscalEstimate, FISCAL_CATEGORY_LABELS, FISCAL_REVENUE_LABELS } from "./fiscal-model.js";
@@ -351,7 +352,8 @@ export async function summaryEmbeds() {
     x.resource_year,x.soe_year,x.fees_year,x.aid_in_year,x.customs_year
     from economies e left join currencies c on c.code=e.code left join econ_ext x on x.code=e.code order by e.gdp desc`);
   if (!es.length) return [];
-  const benchmarks = weightedFiscalBenchmarks(es);
+  const frozen = await rest.frozenCodesNow();
+  const benchmarks = weightedFiscalBenchmarks(es.filter(e => !frozen.has(String(e.code).toUpperCase())));
   const debts = await q("select code,sum(principal) as d, sum(principal*rate) as ir from econ_debts where status='active' group by code");
   const dm_ = new Map(debts.map(r => [r.code, r]));
   const rows = es.map(e => {
@@ -362,7 +364,7 @@ export async function summaryEmbeds() {
     const customs = clean.customs_year ?? Number(e.tariff_year || 0) * 4 / quarter;
     const revenue = fiscal.taxAnnual + fiscal.otherRevenueAnnual + customs;
     const balance = revenue - fiscal.spendAnnual - ir;
-    return { code: e.code, rating: e.rating, treasury: e.treasury, gdp: e.gdp, debt: d,
+    return { code: e.code, paused: frozen.has(String(e.code).toUpperCase()), rating: e.rating, treasury: e.treasury, gdp: e.gdp, debt: d,
       revenue, spending: fiscal.spendAnnual, balance, tax: fiscal.taxAnnual };
   });
   // ตารางตัวอักษรกว้างคงที่ (ASCII ล้วน) อ่านบนมือถือได้ง่ายกว่าข้อความยาวคั่นด้วย ·
@@ -370,11 +372,13 @@ export async function summaryEmbeds() {
   const pct = r => sg(r.balance / Math.max(1, r.gdp) * 100) + "%";
   const mark = r => r.revenue < Number(r.gdp || 0) * 0.005 ? "?" : (Number(r.treasury || 0) <= 0 && r.balance < 0 ? "!" : (r.balance >= 0 ? "+" : "-"));
   const block = lines => "```\n" + lines.join("\n") + "\n```";
-  const tableA = list => block([` ${padR("CODE", 4)} ${padR("RT", 3)} ${padL("TREASURY", 8)} ${padL("BAL", 7)} ${padL("DEBT", 6)}`,
-    ...list.map(r => `${mark(r)}${padR(r.code, 4)} ${padR(r.rating, 3)} ${padL(usd(r.treasury), 8)} ${padL(pct(r), 7)} ${padL(f1(r.debt / Math.max(1, r.gdp) * 100) + "%", 6)}`)]);
-  const tableB = list => block([`${padR("CODE", 4)}  ${padL("REV/YR", 9)} ${padL("SPEND/YR", 10)}`,
-    ...list.map(r => `${padR(r.code, 4)}  ${padL(usd(r.revenue), 9)} ${padL(usd(r.spending), 10)}`)]);
-  const tot = rows.reduce((a, r) => ({ gdp: a.gdp + Number(r.gdp || 0), tr: a.tr + Number(r.treasury || 0), rev: a.rev + r.revenue, spend: a.spend + r.spending }), { gdp: 0, tr: 0, rev: 0, spend: 0 });
+  const tableA = list => block([` ${padR("CODE/STATUS", 13)} ${padR("RT", 3)} ${padL("TREASURY", 8)} ${padL("BAL", 7)} ${padL("DEBT", 6)}`,
+    ...list.map(r => `${mark(r)}${padR(r.paused ? `${r.code}(พัก)` : r.code, 13)} ${padR(r.rating, 3)} ${padL(usd(r.treasury), 8)} ${padL(pct(r), 7)} ${padL(f1(r.debt / Math.max(1, r.gdp) * 100) + "%", 6)}`)]);
+  const tableB = list => block([`${padR("CODE/STATUS", 13)}  ${padL("REV/YR", 9)} ${padL("SPEND/YR", 10)}`,
+    ...list.map(r => `${padR(r.paused ? `${r.code}(พัก)` : r.code, 13)}  ${padL(usd(r.revenue), 9)} ${padL(usd(r.spending), 10)}`)]);
+  const activeRows = rows.filter(r => !r.paused);
+  const pausedCount = rows.length - activeRows.length;
+  const tot = activeRows.reduce((a, r) => ({ gdp: a.gdp + Number(r.gdp || 0), tr: a.tr + Number(r.treasury || 0), rev: a.rev + r.revenue, spend: a.spend + r.spending }), { gdp: 0, tr: 0, rev: 0, spend: 0 });
   const out = []; const per = 18;
   const pages = Math.ceil(rows.length / per);
   for (let k = 0; k < rows.length; k += per) {
@@ -384,7 +388,7 @@ export async function summaryEmbeds() {
       .addFields(
         { name: "💰 คลังสุทธิ · ดุล · หนี้ (ต่อ GDP)", value: tableA(list) },
         { name: "📊 รายรับ–รายจ่าย", value: tableB(list) });
-    if (k === 0) emb.setDescription(`**${es.length}** ประเทศ · GDP รวม **${usd(tot.gdp)}** · คลังสุทธิรวม **${usd(tot.tr)}**\nรายรับรวม ${usd(tot.rev)}/ปี · รายจ่ายรวม ${usd(tot.spend)}/ปี`);
+    if (k === 0) emb.setDescription(`**${es.length}** ประเทศ · พัก **${pausedCount}** ประเทศ (แสดง (พัก) และไม่รวมในยอดรวม)\nประเทศที่เดินระบบ: GDP รวม **${usd(tot.gdp)}** · คลังสุทธิรวม **${usd(tot.tr)}**\nรายรับรวม ${usd(tot.rev)}/ปี · รายจ่ายรวม ${usd(tot.spend)}/ปี`);
     out.push(emb);
   }
   const legend = "เครื่องหมายหน้ารหัส: + เกินดุล · - ขาดดุล · ! ขาดดุลจนคลังเป็น $0 · ? รายรับที่กรอกต่ำผิดปกติ (ตรวจหน่วย) · ดุล = รายรับ − รายจ่าย − ดอกเบี้ย";
@@ -585,6 +589,7 @@ async function actor(i, say, { sign = true } = {}) {
     else { await say("ท่านใช้ได้เฉพาะเงินคลังของสกุลเงินที่ท่านเป็นเจ้าของ (การระบุประเทศอื่นสงวนไว้ให้ผู้ดูแลระบบ)"); return null; }
   }
   if (!c) { await say(want ? `ไม่พบสกุลเงิน RP รหัส ${want}` : "ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์"); return null; }
+  if (await rest.isCurrencyFrozen(c.code)) { await say(`ประเทศ ${c.code} อยู่ในสถานะ (พัก) จึงไม่สามารถแก้ไขคลังหรือทำธุรกรรมได้`); return null; }
   if (sign && !admin && !(await isSigned(uid))) { await say(gateText); return null; }
   return c;
 }
@@ -598,6 +603,10 @@ const opEmbed = (title, desc, color = COL.blue) => ({ embeds: [new EmbedBuilder(
 export async function handle(i, say) {
   if (i.commandName !== "treasury") return false;
   const sub = i.options.getSubcommand();
+  if (!["report", "world", "mine", "notes", "status", "ledger"].includes(sub)) {
+    const own = await ownCurrency(i.user.id);
+    if (own && await rest.isCurrencyFrozen(own.code)) return say(`ประเทศ ${own.code} อยู่ในสถานะ (พัก) การแก้ไขคลังและธุรกรรมหยุดจนกว่าจะกลับมา`);
+  }
   if (sub === "report") {
     const code = (i.options.getString("code") || "").trim().toUpperCase();
     const c = code ? (await q("select code from currencies where upper(code)=? and coalesce(kind,'rp')='rp'", [code]))[0] : await ownCurrency(i.user.id);
@@ -763,6 +772,7 @@ export async function onButton(i, act, arg) {
   if (act === "rpok" || act === "rpno") return rpDecide(i, Number(arg)); // ปุ่มจากคำขออนุมัติรุ่นเก่า: ปิดการใช้งาน ป้องกันการหักซ้ำ
   const c = await ownCurrency(i.user.id);
   if (!c) return i.reply({ content: "ท่านยังไม่ได้เป็นเจ้าของสกุลเงินโลกโรลเพลย์", ...eph });
+  if (await rest.isCurrencyFrozen(c.code)) return i.reply({ content: `ประเทศ ${c.code} อยู่ในสถานะ (พัก) จึงแก้ไขคลังระหว่างพักไม่ได้`, ...eph });
   if (!(await isSigned(i.user.id))) return i.reply({ content: gateText, ...eph });
   if (act === "cash") {                                              // เปิดฟอร์มยอดเงินจริง และอนุญาตให้แก้ซ้ำได้ตลอดเวลา
     const [ext, current] = await Promise.all([loadExt(c.code), economy.loadEco(c.code)]);

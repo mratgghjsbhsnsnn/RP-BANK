@@ -7,6 +7,7 @@ import { q, qBatch, sq, dm, COL, foot, hasAdmin } from "./lib.js";
 import * as economy from "./economy.js";
 import * as nationalLedger from "./treasury-ledger.js";
 import { economicNetworkEventSql, recordEconomicNetworkEvent } from "./economic-network.js";
+import * as rest from "./rest.js";
 import { ANI } from "./anijin-time.js";
 
 const usd = economy.usd;
@@ -285,6 +286,7 @@ export async function handle(i, say) {
     if (!member.member_code) return say("บัญชีสมาชิกยังไม่ได้ผูกรหัสสกุลเงินประเทศ จึงไม่สามารถตัดเงินจากคลังประเทศได้");
     const cur = (await q("select code,owner_id from currencies where code=? and coalesce(kind,'rp')='rp'", [member.member_code]))[0];
     if (!cur || String(cur.owner_id) !== String(i.user.id)) return say("ไม่พบคลังประเทศที่ท่านมีสิทธิ์จัดการสำหรับสมาชิกนี้ จึงไม่สามารถตัดเงินได้");
+    if (await rest.isCurrencyFrozen(member.member_code)) return say(`ประเทศ ${member.member_code} อยู่ในสถานะ (พัก) จึงบริจาคจากคลังประเทศไม่ได้`);
     const ref = `union-donate:${code}:${randomUUID()}`;
     const debit = await nationalLedger.postEntry({ code: member.member_code, kind: "transfer_out", signed: -amount, category: "union", purpose: `บริจาคเข้าสหภาพ ${code}: ${i.options.getString("purpose")}`, counter: code, by: i.user.id, source: "union", ref });
     if (!debit.ok) return say(debit.why || "ตัดเงินจากคลังประเทศไม่สำเร็จ");
@@ -358,6 +360,7 @@ export async function handle(i, say) {
     if (!member || !member.member_code) return say("ผู้รับต้องเป็นสมาชิกที่ลงทะเบียนและมีรหัสสกุลเงินประเทศผูกไว้");
     const cur = (await q("select code,owner_id from currencies where code=? and coalesce(kind,'rp')='rp'", [member.member_code]))[0];
     if (!cur || String(cur.owner_id) !== String(recipient.id)) return say("ผู้รับไม่มีสิทธิ์รับเงินเข้าคลังประเทศที่ผูกไว้ หรือยังไม่มีสกุลเงินประเทศ");
+    if (await rest.isCurrencyFrozen(member.member_code)) return say(`ประเทศ ${member.member_code} อยู่ในสถานะ (พัก) จึงรับเงินสนับสนุนจากสหภาพไม่ได้`);
     const ref = `union-grant:${code}:${randomUUID()}`;
     const deb = await addLedger({ code, kind: "grant", signed: -amount, sourceType: "expenditure", sourceName: "เงินสนับสนุนประเทศสมาชิก", purpose, counter: member.member_code, by: i.user.id, ref: `${ref}:out` });
     if (!deb.ok) return say(deb.why);
@@ -432,6 +435,10 @@ export async function tickTreasury() {
         if (!member.member_code) {
           await q("insert or ignore into union_treasury_fee_runs (union_code,user_id,period_key,amount,national_code,status,note) values (?,?,?,?,?,'unpaid','ยังไม่ได้ผูกรหัสสกุลเงินประเทศ')", [code, member.user_id, period, account.fee_amount, null]);
           unpaid++; continue;
+        }
+        if (await rest.isCurrencyFrozen(member.member_code)) {
+          await q("insert or ignore into union_treasury_fee_runs (union_code,user_id,period_key,amount,national_code,status,note) values (?,?,?,?,?,'skipped','ประเทศอยู่ในสถานะพัก จึงไม่เรียกเก็บย้อนหลัง')", [code, member.user_id, period, account.fee_amount, member.member_code]);
+          skipped++; continue;
         }
         const cur = (await q("select owner_id from currencies where code=? and coalesce(kind,'rp')='rp'", [member.member_code]))[0];
         if (!cur || String(cur.owner_id) !== String(member.user_id)) {

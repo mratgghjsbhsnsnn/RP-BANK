@@ -334,7 +334,7 @@ export function createAgentToolExecutor({ query, userId, guildId, requestAction 
       const limit = Math.max(1, Math.min(8, Math.trunc(Number(args.limit) || 6)));
       const like = `%${escapeLikeTerm(term)}%`;
       const rows = await query(`select l.id,l.title,l.detail,l.spec,l.seller_code,l.price,l.qty,l.qty_sold,l.unit,l.category
-        from trade_listings l where l.status='active' and l.secret=0 and (l.title like ? escape '\\' or l.detail like ? escape '\\' or l.spec like ? escape '\\' or l.seller_code like ?)
+        from trade_listings l where l.status='active' and l.secret=0 and (l.expires_at is null or l.expires_at>datetime('now')) and l.qty>coalesce(l.qty_sold,0) and (l.title like ? escape '\\' or l.detail like ? escape '\\' or l.spec like ? escape '\\' or l.seller_code like ?)
         order by l.promo desc,l.id desc limit ?`, [like, like, like, like, limit]);
       return { found: rows.length, items: rows.map(row => ({ id: Number(row.id), title: row.title, detail: row.detail || null, specification: row.spec || null,
         seller_code: row.seller_code, unit_price_usd: safeNumber(row.price), available_quantity: Math.max(0, safeNumber(row.qty) - safeNumber(row.qty_sold)), unit: row.unit, category: row.category })) };

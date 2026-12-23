@@ -15,6 +15,7 @@ import { syncEconomicNetworkEdges } from "./economic-network.js";
 import { diminishTreatyImpact, TREATY } from "./treaty-diminish.js";
 import { TYPES, TYPE_KEYS, SIZE, SIZE_TH, SECTORS, DURATIONS, DURATION_TH, FLOW_TH, normalizeTerms, describeTerms, estimateTreaty } from "./treaty-terms.js";
 import { parseAmount } from "./treasury-amount.js";
+import * as rest from "./rest.js";
 
 const U = x => String(x || "").toUpperCase();
 const row = (...b) => new ActionRowBuilder().addComponents(...b);
@@ -254,6 +255,7 @@ export async function onButton(i, act, id) {
   await i.deferUpdate();
   const [p] = await q("select *, (expires_at < datetime('now')) as late from coop_proposals where id=?", [id]);
   if (!p) return i.followUp({ content: "ไม่พบข้อเสนอที่ระบุ", ...eph() });
+  if (await rest.isCurrencyFrozen(p.target_code) || await rest.isCurrencyFrozen(p.proposer_code)) return i.followUp({ content: "ประเทศคู่สัญญาฝ่ายหนึ่งอยู่ในสถานะ (พัก) ข้อเสนอนี้จะยังไม่ถูกยอมรับ ปฏิเสธ หรือหมดอายุระหว่างพัก", ...eph() });
   if (i.user.id !== p.target_owner) return i.followUp({ content: "ข้อเสนอนี้ไม่ใช่ของท่าน", ...eph() });
   if (p.status !== "pending") return i.followUp({ content: "ข้อเสนอนี้ได้รับการดำเนินการแล้ว", ...eph() });
   const old = i.message.embeds.map(e => EmbedBuilder.from(e));
@@ -338,8 +340,10 @@ export async function tick() {
   try {
     let expiredCount = 0;
     for (const p of await q("select * from coop_proposals where status='pending' and expires_at < datetime('now')")) {
+      // แจ้งเฉพาะเมื่อฐานข้อมูลเปลี่ยนสถานะจริง (ประเทศที่พักถูก trigger ระงับการเปลี่ยนสถานะ)
+      const changed = await q("update coop_proposals set status='expired', decided_at=datetime('now') where id=? and status='pending' returning id", [p.id]);
+      if (!changed.length) continue;
       expiredCount++;
-      await q("update coop_proposals set status='expired', decided_at=datetime('now') where id=? and status='pending'", [p.id]);
       const [pr] = await q("select owner_id from currencies where code=?", [p.proposer_code]);
       if (pr?.owner_id) dm(pr.owner_id, { content: `ข้อเสนอความร่วมมือ "${p.title}" ถึง ${p.target_code} หมดเวลาโดยไม่มีการตอบรับ จึงไม่มีผลต่อค่าเงิน` }).catch(() => {});
     }
