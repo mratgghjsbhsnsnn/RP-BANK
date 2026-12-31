@@ -2060,6 +2060,9 @@ bot.on(Events.InteractionCreate, async i => {
     // แบบฟอร์มคลังมีการเรียก AI/D1 นานเกิน 3 วินาทีได้ ต้องตอบรับ Discord ก่อน (กัน 10062 Unknown interaction)
     if (i.isModalSubmit?.() && i.customId.startsWith("trm:") && !i.deferred && !i.replied) await i.deferReply(eph);
 
+    // ปุ่มเหตุการณ์: ตอบรับก่อนอ่าน D1 เพื่อไม่ให้เกินเส้นตาย 3 วินาทีของ Discord
+    if (i.isButton?.() && i.customId.startsWith("ev:") && databaseReady && !ra.isBusy()) await i.deferUpdate();
+
     // ป้องกันคำสั่ง/ปุ่มที่ค้างอยู่ใน Discord จากการเข้าถึงตารางระหว่าง migration
     if (!databaseReady) {
       const trace = dbErrorCode(databaseStartupError);

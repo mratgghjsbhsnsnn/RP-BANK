@@ -567,7 +567,7 @@ export async function tick() {
 
 // ================= กดยอมรับ/ปฏิเสธ =================
 export async function onButton(i, act, id) {
-  await i.deferUpdate();
+  if (!i.deferred && !i.replied) await i.deferUpdate();
   const [ev] = await q("select *, (expires_at < datetime('now')) as late from awb_events where id=?", [id]);
   if (!ev) return i.followUp({ content: "ไม่พบเหตุการณ์ที่ระบุ", ...eph() });
   if (await isCurrencyFrozen(ev.code))
