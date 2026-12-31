@@ -2204,12 +2204,13 @@ setInterval(G(featc.tick), 6 * 3600e3);
 setTimeout(G(featc.autoRollout), 240000);
 setInterval(G(bw.tick), 15 * 60e3);                                   // v5.2 ฟองสบู่ลับ + แผนลดค่าเงินลับ (ทุก 15 นาที)
 setTimeout(G(bw.tick), 300000);
+let loginError = null;
 http.createServer((req, res) => {
   if (String(req.url || "").split("?", 1)[0] === "/ready") {
     const ready = databaseReady && bot.isReady();
     res.statusCode = ready ? 200 : 503;
     res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify({ ready, databaseReady, discordReady: bot.isReady(), databaseError: databaseReady ? null : (databaseStartupError ? dbErrorCode(databaseStartupError) : null) }));
+    res.end(JSON.stringify({ ready, databaseReady, discordReady: bot.isReady(), loginError, databaseError: databaseReady ? null : (databaseStartupError ? dbErrorCode(databaseStartupError) : null) }));
     return;
   }
   res.statusCode = 200;
@@ -2217,7 +2218,29 @@ http.createServer((req, res) => {
 }).listen(E.PORT || 3000);
 process.on("unhandledRejection", e => console.error(e));
 process.on("SIGTERM", async () => { await flush().catch(() => {}); process.exit(0); });
-bot.login(E.DISCORD_TOKEN);
+// เข้าสู่ระบบ Discord: แจ้งสาเหตุให้ชัด และลองใหม่เองเมื่อไม่สำเร็จ (เดิมถ้าล้มเหลว เว็บยังตอบ ok แต่บอทออฟไลน์เงียบ ๆ)
+function loginDiscord(attempt = 1) {
+  const token = String(E.DISCORD_TOKEN || "").trim().replace(/^["']|["']$/g, "").replace(/^Bot\s+/i, "");
+  console.log(`[login] กำลังเชื่อมต่อ Discord (ครั้งที่ ${attempt}) | token ${token ? "ตั้งค่าแล้ว" : "ไม่ได้ตั้งค่า DISCORD_TOKEN"}`);
+  const slow = setTimeout(() => {
+    if (!bot.isReady()) console.error("[login] ผ่านไป 60 วินาทีแล้วยังเชื่อมต่อไม่ได้: อาจถูก Discord จำกัดการเชื่อมต่อ (429) หรือเครือข่ายของโฮสต์มีปัญหา");
+  }, 60000);
+  slow.unref?.();
+  bot.login(token).then(() => { loginError = null; }).catch(e => {
+    clearTimeout(slow);
+    loginError = String(e?.code || e?.message || e);
+    const hint = /TokenInvalid|invalid token/i.test(loginError) ? "โทเคนผิดหรือถูกรีเซ็ต: ออกโทเคนใหม่ใน Developer Portal แล้วใส่ใน DISCORD_TOKEN"
+      : /disallowed intents/i.test(String(e?.message)) ? "เปิด Message Content Intent ใน Developer Portal > Bot"
+      : "ตรวจเครือข่ายของโฮสต์และสถานะ Discord";
+    const wait = Math.min(900, 30 * 2 ** Math.min(attempt - 1, 5));
+    console.error(`[login] เข้าสู่ระบบไม่สำเร็จ (${loginError}): ${hint} | ลองใหม่ใน ${wait} วินาที`);
+    setTimeout(() => loginDiscord(attempt + 1), wait * 1000);
+  });
+}
+bot.on(Events.Error, e => console.error("[discord]", e?.message || e));
+bot.on(Events.ShardDisconnect, ev => console.error(`[discord] หลุดการเชื่อมต่อ รหัส ${ev?.code}`));
+bot.rest.on("rateLimited", r => console.warn(`[discord] ถูกจำกัดคำขอ ${r.route} รอ ${r.retryAfter}ms`));
+loginDiscord();
 
 // สำหรับการทดสอบอัตโนมัติ
 export const _test = { processRun, runAnalysis, collect };
