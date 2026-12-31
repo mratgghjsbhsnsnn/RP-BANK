@@ -525,7 +525,7 @@ async function askGemini(prompt, json = true, opts = {}) {          // ชื่
           if (left <= 0) throw budgetError();
           let timer;
           try {
-            return await Promise.race([p.call(prompt, jsonMode, !!opts.deep), new Promise((_, reject) => { timer = setTimeout(() => reject(budgetError()), left); })]);
+            return await Promise.race([p.call(prompt, jsonMode, !!opts.deep), new Promise((_, reject) => { if (Number.isFinite(left)) timer = setTimeout(() => reject(budgetError()), left); })]);
           } finally {
             clearTimeout(timer); if (aiState.active === p.name) { aiState.active = null; aiState.activeSince = 0; } }
         };

@@ -2226,6 +2226,14 @@ function loginDiscord(attempt = 1) {
     if (!bot.isReady()) console.error("[login] ผ่านไป 60 วินาทีแล้วยังเชื่อมต่อไม่ได้: อาจถูก Discord จำกัดการเชื่อมต่อ (429) หรือเครือข่ายของโฮสต์มีปัญหา");
   }, 60000);
   slow.unref?.();
+  // ตรวจคำตอบจาก Discord โดยตรง เพื่อให้รู้สาเหตุเมื่อการล็อกอินค้าง
+  fetch("https://discord.com/api/v10/gateway/bot", { headers: { Authorization: `Bot ${token}` }, signal: AbortSignal.timeout(15000) })
+    .then(async r => {
+      const body = await r.text();
+      let data = {}; try { data = JSON.parse(body); } catch {}
+      console.log(`[login-check] HTTP ${r.status} | retry-after=${r.headers.get("retry-after") ?? "-"} | scope=${r.headers.get("x-ratelimit-scope") ?? "-"} | sessions=${data.session_start_limit?.remaining ?? "-"} | ${r.ok ? "ok" : body.replace(/\s+/g, " ").slice(0, 200)}`);
+    })
+    .catch(e => console.error(`[login-check] ติดต่อ Discord ไม่ได้: ${e.cause?.code || e.message}`));
   bot.login(token).then(() => { loginError = null; }).catch(e => {
     clearTimeout(slow);
     loginError = String(e?.code || e?.message || e);
