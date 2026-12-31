@@ -1093,7 +1093,10 @@ async function inboxChannel(uid) {
   await setMeta(key, ch.id);
   return ch;
 }
+// ผู้รับที่ติดต่อไม่ได้ พักไว้ 6 ชั่วโมง ไม่ยิงคำขอที่ล้มเหลวซ้ำ
+const unreachable = new Map();
 async function sendPrivate(uid, payload, force = false) {
+  if (!force && unreachable.get(uid) > Date.now()) return { ok: false, fallbackUnavailable: true };
   try {
     if (!force && (await getMeta("dm:" + uid)) === "0") return { ok: false, optedOut: true };
     const message = await (await ctx.bot.users.fetch(uid)).send(payload);
@@ -1108,6 +1111,7 @@ async function sendPrivate(uid, payload, force = false) {
   try {
     const ch = await inboxChannel(uid);
     if (!ch) {
+      unreachable.set(uid, Date.now() + 6 * 3600e3);
       console.warn(`[private-message] สร้างกล่องแทน DM ให้ ${uid} ไม่ได้: ผู้ใช้ไม่ได้อยู่ในเซิร์ฟเวอร์หลัก หรือบอทไม่มีสิทธิ์ Manage Channels`);
       return { ok: false, fallbackUnavailable: true };
     }

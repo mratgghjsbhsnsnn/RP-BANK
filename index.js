@@ -1,7 +1,8 @@
+import { createDiscordGuard } from "./discord-guard.js";
 import http from "http";
 import crypto from "crypto";
 import cron from "node-cron";
-import { Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
+import { DefaultRestOptions, Client, GatewayIntentBits, Partials, Events, MessageFlags, ChannelType, EmbedBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
 import { withTimeBudget, applyUnverifiedBudget, unverifiedUsage, REAL_MULT, stricterReal, promptPanel, explainFields, fallbackFromIssues, ctx, slotKey, E, ADMIN, eph, FX, TZN, EVENT_DAYS, ALERT_PCT, OFFER_HOURS, CONTRACT_HOURS, CONTRACT_VERSION, COL, sleep, clamp, fmt, p8, rd, pct, sgn, dir, today, sq, sqlTime, unix, foot, rows, UPCAP, DOWNCAP, ROLE_W, PUBLIC_W, MAX_REACT_MSGS, ROLE_TH, SRC_TH, norm, SUP, OPP, q, getMeta, setMeta, chartURL, lineURL, barURL, donutURL, statURL, histPts, askGemini, promptIssues, promptBatch, promptHighImpactReview, decide, rowSQL, dm, announce, hasAdmin, addBotOwners, permConfig, cleanupInboxes, qBatch } from "./lib.js";
 import { ensureSchema } from "./schema.js";
@@ -1678,6 +1679,8 @@ async function onCommand(i) {
 bot = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMessageReactions],
   partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
+  // จำกัดความเร็วต่ำกว่าเพดาน 50 คำขอ/วินาที และให้ guard หยุดยิงเมื่อถูกจำกัด
+  rest: { globalRequestsPerSecond: 20, makeRequest: createDiscordGuard(DefaultRestOptions.makeRequest).request },
 });
 
 ctx.bot = bot;
@@ -2222,21 +2225,26 @@ http.createServer((req, res) => {
 process.on("unhandledRejection", e => console.error(e));
 process.on("SIGTERM", async () => { await flush().catch(() => {}); process.exit(0); });
 // เข้าสู่ระบบ Discord: แจ้งสาเหตุให้ชัด และลองใหม่เองเมื่อไม่สำเร็จ (เดิมถ้าล้มเหลว เว็บยังตอบ ok แต่บอทออฟไลน์เงียบ ๆ)
-function loginDiscord(attempt = 1) {
+async function loginDiscord(attempt = 1) {
   const token = String(E.DISCORD_TOKEN || "").trim().replace(/^["']|["']$/g, "").replace(/^Bot\s+/i, "");
   console.log(`[login] กำลังเชื่อมต่อ Discord (ครั้งที่ ${attempt}) | token ${token ? "ตั้งค่าแล้ว" : "ไม่ได้ตั้งค่า DISCORD_TOKEN"}`);
+  // ถามก่อนว่า Discord รับคำขอไหม: ถ้ายังบล็อกอยู่ ห้ามล็อกอิน ให้รอจนครบ retry-after
+  const check = await fetch("https://discord.com/api/v10/gateway/bot", { headers: { Authorization: `Bot ${token}` }, signal: AbortSignal.timeout(15000) })
+    .catch(e => { console.error(`[login-check] ติดต่อ Discord ไม่ได้: ${e.cause?.code || e.message}`); return null; });
+  if (check) console.log(`[login-check] HTTP ${check.status} | retry-after=${check.headers.get("retry-after") ?? "-"}`);
+  if (!check || !check.ok) {
+    loginError = check ? `HTTP ${check.status}` : "NETWORK";
+    const retryAfter = Number(check?.headers.get("retry-after")) || 0;
+    const wait = retryAfter ? retryAfter + 10 : check?.status === 401 ? 900 : Math.min(900, 30 * 2 ** Math.min(attempt - 1, 5));
+    if (check?.status === 401) console.error("[login] โทเคนไม่ถูกต้อง: ออกโทเคนใหม่แล้วใส่ใน DISCORD_TOKEN");
+    console.log(`[login] จะลองใหม่เองใน ${Math.ceil(wait)} วินาที (ไม่ต้อง Deploy หรือ Restart)`);
+    setTimeout(() => loginDiscord(attempt + 1), wait * 1000);
+    return;
+  }
   const slow = setTimeout(() => {
     if (!bot.isReady()) console.error("[login] ผ่านไป 60 วินาทีแล้วยังเชื่อมต่อไม่ได้: อาจถูก Discord จำกัดการเชื่อมต่อ (429) หรือเครือข่ายของโฮสต์มีปัญหา");
   }, 60000);
   slow.unref?.();
-  // ตรวจคำตอบจาก Discord โดยตรง เพื่อให้รู้สาเหตุเมื่อการล็อกอินค้าง
-  fetch("https://discord.com/api/v10/gateway/bot", { headers: { Authorization: `Bot ${token}` }, signal: AbortSignal.timeout(15000) })
-    .then(async r => {
-      const body = await r.text();
-      let data = {}; try { data = JSON.parse(body); } catch {}
-      console.log(`[login-check] HTTP ${r.status} | retry-after=${r.headers.get("retry-after") ?? "-"} | scope=${r.headers.get("x-ratelimit-scope") ?? "-"} | sessions=${data.session_start_limit?.remaining ?? "-"} | ${r.ok ? "ok" : body.replace(/\s+/g, " ").slice(0, 200)}`);
-    })
-    .catch(e => console.error(`[login-check] ติดต่อ Discord ไม่ได้: ${e.cause?.code || e.message}`));
   bot.login(token).then(() => { loginError = null; }).catch(e => {
     clearTimeout(slow);
     loginError = String(e?.code || e?.message || e);
